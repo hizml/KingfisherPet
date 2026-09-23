@@ -83,6 +83,10 @@ fn show_no_activate(app: tauri::AppHandle) {
 
 /// 诊断(主链路,Rust 一手包办,不依赖前端):Win32 实测写报告 + 记事本打开。
 /// 前端随后可用 diag_append 追加 webview 侧数据(追加不重开)。
+///
+/// v1.7.28 修复「关于窗诊断按钮点不动」:诊断从托盘菜单挪进关于窗(1bb4dd5)时迁移断链
+/// ——本函数从未暴露成 command,按钮只触发前端收集,主报告/记事本从未执行
+/// (与 set_lan_menu 在 v1.7.5 重构丢失同款事故:迁移只搬了 UI 没搬调用)。
 fn diag_run(app: &tauri::AppHandle) {
     let mut rpt = String::new();
     rpt.push_str("=== KingfisherPet 坐标诊断 ===\n");
@@ -164,6 +168,11 @@ fn assert_z_cmd(app: tauri::AppHandle) {
         crate::windows::raise_no_show(&w);
     }
 }
+
+/// 诊断入口(关于窗「诊断信息」按钮 → 主窗 menu 事件路由到这):主报告+记事本;
+/// 前端随后 diag_append 追加 webview 视角(顺序=先 cmd 后 append,追加不重开记事本)
+#[tauri::command]
+fn diag_cmd(app: tauri::AppHandle) { diag_run(&app); }
 
 /// 前端诊断数据追加(不重开记事本;主报告由 diag_run 保证落地)
 #[tauri::command]
@@ -673,7 +682,7 @@ pub fn run() {
         
 
 .invoke_handler(tauri::generate_handler![
-        open_url, get_dnd_state, set_lan_status, set_lan_menu, lan_config, lan::lan_start, lan::lan_stop, lan::lan_send, lan::lan_peers, set_update_badge, set_weather_status, set_growth_status, front_perch_cmd, cursor_pos_cmd, window_at_point_cmd, window_rect_cmd, surfaces_below_cmd, show_no_activate, stage_visibility, work_area_cmd, diag_append, assert_z_cmd, anim_guard])
+        open_url, get_dnd_state, set_lan_status, set_lan_menu, lan_config, lan::lan_start, lan::lan_stop, lan::lan_send, lan::lan_peers, set_update_badge, set_weather_status, set_growth_status, front_perch_cmd, cursor_pos_cmd, window_at_point_cmd, window_rect_cmd, surfaces_below_cmd, show_no_activate, stage_visibility, work_area_cmd, diag_cmd, diag_append, assert_z_cmd, anim_guard])
         .setup(|app| {
             crate::system::setup_power(app.handle().clone());   // 睡眠/锁屏/唤醒/会话 → emit sleep/wake/session-change
             // 设置窗主动拉状态(打开时):回语言/自启

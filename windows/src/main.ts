@@ -77,7 +77,10 @@ async function main() {
       else if (id === "feed") behavior.feedFish();   // 喂条鱼(成长系统)
       else if (id === "eat") behavior.doEat();
       else if (id === "fish") behavior.doFish();
-      else if (id === "diag") collectDiagnostics();   // 诊断信息(写文件+记事本打开,定位坐标问题)
+      else if (id === "diag") {   // 诊断信息:Rust 主报告+记事本 → 前端再追加(v1.7.28 修迁移断链:曾只跑前端半截=按钮"点不动")
+        void invoke("diag_cmd").catch((e) => emit("log", "diag_cmd err: " + String(e)));
+        collectDiagnostics();
+      }
       else if (id === "perch") behavior.doPerch();
       else if (id === "peck") behavior.doPeck();
       else if (id === "show") { behavior.isVisible() ? behavior.fallAway() : behavior.hatchIn(); }   // 显示/隐藏 toggle
@@ -323,6 +326,22 @@ async function main() {
     petWin.onScaleChanged(async () => {
       try { await petWin.setSize(new LogicalSize(160, 160)); } catch { /* */ }
     });
+    // 开机尺寸对账(v1.7.28 修"重启后贴图被裁只剩头部"):登录早期系统缩放常在自启应用
+    // 启动后才生效(如 100%→150%),窗口物理尺寸停在开机小值而页面 DPR 已按新 scale
+    // 渲染,160px 贴图溢出小窗被裁。onScaleChanged 此场景不总可靠——头 15 秒主动对账,
+    // 物理 outerSize ≠ 160×scale(±2px 容差)即重设;看门狗再周期兜底。
+    const assertWinSize = async () => {
+      try {
+        const sc = await petWin.scaleFactor();
+        const o = await petWin.outerSize();
+        if (Math.abs(o.width - 160 * sc) > 2 || Math.abs(o.height - 160 * sc) > 2) {
+          await petWin.setSize(new LogicalSize(160, 160));
+          emit("log", `size: 自愈 ${Math.round(o.width)}x${Math.round(o.height)}@${sc} → 160 逻辑(开机裁剪修复)`);
+        }
+      } catch { /* */ }
+    };
+    for (const t of [1500, 4000, 8000, 15000]) setTimeout(() => { void assertWinSize(); }, t);
+    winAssertSize = assertWinSize;   // 看门狗周期兜底(15s 一查,跨 DPI 拖拽/显示器热插也罩住)
     if (import.meta.env.DEV) {
       // 开发模式:启动 8s 自动收集诊断打到终端(坐标/舞台窗问题本机即可复现)
       setTimeout(async () => {
@@ -500,6 +519,9 @@ async function collectDiagnostics() {
 /// 3) 窗口数熔断:常驻 main/poop/crack(+settings),>8 或出现陌生窗 → 关掉(5min 冷却)
 let wdLastAlive = 0;
 let wdLeakCooldownUntil = 0;
+/// 窗口尺寸对账(启动时赋值;看门狗每 15s 调一次兜底)——开机缩放晚生效时窗口物理
+/// 尺寸停在开机小值,页面按新 DPR 渲染 → 贴图溢出被裁("只剩头部")
+let winAssertSize: (() => Promise<void>) | null = null;
 let wdLastZ = 0;
 function setupWatchdog() {
   wdLastAlive = performance.now();
@@ -542,6 +564,7 @@ function setupWatchdog() {
           wdLeakCooldownUntil = performance.now() + 300_000;
         }
       }
+      if (winAssertSize) { void winAssertSize(); }   // 尺寸对账兜底(开机缩放晚生效/显示器热插)
     } catch { /* */ }
   }, 15000);
 }
