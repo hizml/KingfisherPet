@@ -1,7 +1,7 @@
 import Foundation
 
 /// 昼夜节律(v1.5.0 天气批 A):按本地小时给 think() 的动作桶乘系数,纯本地零网络。
-/// 分段(初版参数,可调;docs/PLAN-v1.5.0-batch1.md):
+/// 分段(初版参数,可调;docs/history/PLAN-v1.5.0-batch1.md):
 /// 深夜 0–6 活跃×0.35 且唱/捕鱼/掠飞≈0 / 清晨 6–9 晨鸣 sing×1.5 / 白天 9–17 基准 /
 /// 黄昏 17–22 ×0.85 且日光浴 sun×1.3 / 夜 22–24 ×0.5。
 /// Windows 侧对称实现:windows/src/shared.mjs thinkBands(同一公式同一用例口径,

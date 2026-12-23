@@ -1,49 +1,115 @@
 # 测试 · 翡 KingfisherPet
 
-## 自动化(Mac,本机可跑)
+## 分层总览
+
+| 层 | 覆盖什么 | 命令 | 规模 | 在哪跑 |
+|---|---|---|---|---|
+| Mac 纯逻辑单测 | 版本比较、Settings clamp、语言回退、昼夜节律、天气映射、成长公式、局域网编解码 / 冷却 / 令牌、和风新版判定 | `swift run kf-tests` | 161 条 | 本机、`lint.yml`(mac-check)、`release.yml`(native-mac) |
+| Windows 纯逻辑单测 | 与 Mac 同口径的纯函数(`windows/src/*.mjs`) | `npm --prefix windows test` | 40 条 | 本机、`lint.yml`(windows-check)、`release.yml`(build) |
+| Rust 单测 | `lan.rs` 的纯函数:主机名派生、令牌判定、虚拟网卡判据、主题消毒 | `cd windows/src-tauri && cargo test` | 11 条 | 本机、`lint.yml`(windows-check) |
+| Mac 场景回归 | 真进程跑剧本,日志断言 + 快照像素校验 | `./tools/run_tests.sh [场景…]` | 7 个场景 | 仅本机(需图形会话) |
+| HTML 渲染冒烟 | headless 真渲染 `dist` 页面,断言按钮 / 控件存在 | `bash tools/render_smoke.sh` | update 全部状态 + settings 五控件 | 本机、`lint.yml`(windows-check) |
+| CI 静态门 | 见下 | 推送即跑 | — | `lint.yml` |
+
+**没被覆盖的**:两端的行为状态机本体(`Behavior.swift` / `behavior.ts`,合计约 2700 行)没有任何单元测试,
+只靠 Mac 场景回归和人工观察。睡眠 / 锁屏 / 勿扰 / 代际取消这些反复出事的地方都在这里。
+
+## 纯逻辑单测(三套)
+
+- **Mac**:`Tests/KingfisherPetTests/main.swift`,零依赖 runner(本机命令行工具没有 XCTest / swift-testing),断言失败 exit 1。
+- **Windows**:`windows/tests/*.test.mjs`,node --test。被测的纯函数放在 `.mjs` 里,测试直接 import 同一份源码。
+  `package.json` 的 test script 是显式文件列表,**新增测试文件要同步清单**。
+- **Rust**:`windows/src-tauri/src/lan.rs` 的 `#[cfg(test)] mod tests`。
+
+**双端同口径**:昼夜节律、天气映射、成长公式、局域网编解码这几块,Mac 与 Windows 各写了一份实现,
+测试断言同一组用例。任改一处必须同步另一端——这是当前双实现结构下唯一的漂移防线。
+
+## Mac 场景回归
 
 ```bash
-./tools/run_tests.sh              # 全部场景
-./tools/run_tests.sh sleepwake    # 单场景
+./tools/run_tests.sh                 # 默认四个:smoke sleepwake themecycle vis_toggle
+./tools/run_tests.sh sleepwake       # 单场景
+./tools/run_tests.sh weather_acts growth_acts growth_hatch   # 其余三个要显式点名
 ```
 
-场景与断言(结果写 `/tmp/kf_debug.log`,runner 汇总退出码):
+runner 先 `swift build` 再 `KF_NO_LAUNCH=1 ./build.sh` 打包(场景需要 bundle 资源),然后逐个以 `KF_TEST=<场景>` 启动真进程,
+在 `/tmp/kf_debug.log` 里找 `TEST <场景> PASS|FAIL` 行,并对 `/tmp/kf_snapshot.png` 做像素校验。
 
 | 场景 | 覆盖回归 | 关键断言 |
 |---|---|---|
-| `smoke` | 启动/破壳/状态机/窗口数 | 状态合法、常驻窗口 2-8、快照正立 |
-| `sleepwake` | **睡眠唤醒链路:静音/suspend/卡顿/树枝闪/屎雨** | 睡眠期 PetView suspend、唤醒后 `POOP refall`=0、苏醒完成 |
-| `themecycle` | 6 主题资源完整性 | 每主题 frames≥30(当前 56 帧在册/68 文件含特效贴图;断言阈值在 KingfisherPetApp 场景内) |
-| `vis_toggle` | 隐藏/显示(死掉掉出/破壳)+ 幽灵特效 | 隐藏期窗口不可见+Effect=0,复活后状态合法 |
+| `smoke` | 启动 / 破壳 / 状态机 / 窗口数 | 状态合法、常驻窗口 2–8 个、快照正立 |
+| `sleepwake` | 睡眠唤醒链路:静音 / suspend / 卡顿 / 树枝闪 / 屎雨 | 入睡段有 `PetView suspend`;唤醒后 `POOP refall` = 0;苏醒后可见且特效 ≤ 3 |
+| `themecycle` | 6 主题资源完整性 | 每主题帧数 ≥ 30(当前 56 帧在册) |
+| `vis_toggle` | 隐藏 / 显示(死掉掉出 / 破壳)+ 幽灵特效 | 隐藏期窗口不可见且 `Effect.active` = 0;复活后状态合法 |
+| `weather_acts` | 天气演出端到端(v1.5.0) | 抖水 → 躲雨后状态为 `hide` / `idle` / `fly` |
+| `growth_acts` | 成长演出端到端(v1.5.1) | 喂鱼 → 寒颤 → 炸毛,末状态 `puff` / `idle` |
+| `growth_hatch` | 满级孵化整链 | 孵化计数 +1、亲密度回落 40、`shouldHatch` 复位 |
 
-快照正立校验:像素级行宽签名(头窄在上=UPRIGHT;`FLIPPED` 即倒鸟回归)。
+- 快照正立校验:按行宽签名判断(头窄在上 = UPRIGHT;`FLIPPED` 即倒鸟回归)。
+- **`KF_TEST` 运行期间勿扰检测被禁用**:环境里恰好有全屏应用时鸟会隐身,动作被守卫挡掉,造成误报。
+- **跑之前确认屏幕亮着且未锁屏**:锁屏 / 熄屏下 `.optionOnScreenOnly` 数不到普通窗口,窗口计数全为 0 / 1(假阴性)。
+- **加新场景**:在 `KingfisherPetApp.runTestScenario` 加 `case`,埋点用 `kfLog`,需要额外断言就在 runner 里加。
 
-**加新场景**:在 `KingfisherPetApp.runTestScenario` 加 case,埋点用 `kfLog`,runner 里加专属断言(如有)。
+其余调试用环境变量(Mac):`KF_SNAPSHOT=1` 出快照、`KF_DEMO=1` 2.5 秒后自动拉一坨、
+`KF_OPEN_SETTINGS=1` 自动弹设置窗、`KF_HOUR_OVERRIDE=<0-23>` 模拟时刻、`KF_DEV_MENU=1` 测试菜单。
 
-**限制**:无真实鼠标/键盘注入(需要辅助功能权限,不做);系统睡眠/锁屏用 `systemWillSleep/systemDidWake` 直调模拟,等效时序。
+## HTML 渲染冒烟(Windows)
 
-## 手动回归清单(发版前,Mac + Windows 各过一遍)
+```bash
+npm --prefix windows run build     # 先出 windows/dist
+bash tools/render_smoke.sh         # 需要 Chrome / Edge,可用 CHROME_BIN 指定
+```
 
-> 自动化覆盖不了的部分。Windows 无本机运行时,**只能靠这份清单**。
+脚本在 `dist` 起一个本地 http 服务,用 headless Chrome `--dump-dom` 真渲染后断言:
+`update.html` 的 found / latest / error / guide / about / install(手动、自动)各状态的按钮数与文案、
+关于窗的版本行、`settings.html` 的 `lanOn` / `lanDuet` / `wxKeyTest` / `themes` / `langs` 五个控件。
 
-1. **交互**:点击=害羞+叫;拖动跟手;拖到窗口上沿/任务栏附近松手→吸附;空中松手→飞走
-2. **行为**:等 2 分钟,走(只在地面)/飞/捕鱼(悬停-俯冲-水花-叼鱼-吞)/唱(音符)/打盹(zzz)/日光浴/啄屏(裂纹,低概率)/停窗(跟随窗口移动,窗口关了飞走)
+**为什么需要它**:Windows 关于窗的按钮从 v1.7.4 到 v1.7.24 没渲染出来过,而 build 和 grep 一直是绿的。
+build 只证明代码在,这里证明页面活。改过任何 `.html` 内联脚本都应该跑一次。
+
+**本地手验 dist 页面必须走 http**:`file://` 下 module 脚本被 CORS 拦掉,会误判成"整页脚本没跑"。
+
+## CI 静态门(`.github/workflows/lint.yml`)
+
+推送和 PR 触发(路径过滤:`windows/**`、`Sources/**`、`Tests/**`、`Package.swift`、workflows),三个 job:
+
+| job | 门 |
+|---|---|
+| `workflows-yaml` | 每个 workflow 文件可被 YAML 解析(heredoc 顶格写坏 release.yml 的事故防线) |
+| `windows-check`(windows-latest) | 禁 `as any` / `: any`;禁 `new URL(…, import.meta.env.BASE_URL)`;`npm test`;`npm run build`;渲染冒烟;`cargo test`;版本号三处一致;`cargo check` |
+| `mac-check`(macos-latest) | `swift build`;`swift run kf-tests` |
+
+发版流水线(`release.yml`,推 `v*` tag 触发)另有两道测试门:native-mac 跑 `kf-tests`,Windows 跑 `npm test`。
+
+## 手动回归清单(发版前)
+
+> 自动化覆盖不了的部分。**Windows 端目前没有可交互的自动化环境**,这一节对 Windows 尤其重要:
+> 跨平台编译 + ssh 只能验日志,托盘点击、窗口画面都要真人看。
+
+1. **交互**:点击 = 害羞 + 叫;拖动跟手;拖到窗口上沿 / 任务栏附近松手 → 吸附;空中松手 → 飞走
+2. **行为**:等 2 分钟,走(只在地面)/ 飞 / 捕鱼(悬停 - 俯冲 - 水花 - 叼鱼 - 吞)/ 唱(音符)/ 打盹(zzz)/ 日光浴 / 啄屏(裂纹)/ 停窗(跟随窗口移动,窗口关了飞走)
 3. **屎**:吃完几秒后拉;落在窗口上沿;窗口移走屎重新掉;8 坨上限
 4. **树枝**:悬空歇脚时**树枝先到**;窗口从脚下扫过树枝不闪
-5. **主题**:切 6 个主题,鸟/阴影/树枝/屎/特效全跟;切完主题拉屎+裂纹还在(旧 v 的窗口重建炸)
-6. **显示/隐藏**:隐藏=翻肚掉出;显示=破壳;隐藏状态锁屏一夜不耗电
-7. **睡眠唤醒(重点)**:合盖 10 分钟→开盖:不卡、不叫、树枝稳、坐屎不动、鸟赖床几秒再醒
-8. **托盘**:左键开菜单;各项可用;开机自启勾选状态正确
-9. **多屏**(有条件):副屏拖鸟,屎/裂纹/特效在副屏可见
-10. **连续运行 1 小时**:任务管理器 CPU <5%、内存平稳、窗口数不涨
-11. **高 DPI(125%/150%,重点)**:飞/捕鱼全程在屏内不出右缘;阴影贴任务栏不悬空;屎落在窗口上沿(不落穿/落底);召唤过来时树枝正在脚下;拖拽吸附距离跟 100% 时手感一致
+5. **主题**:切 6 个主题,鸟 / 阴影 / 树枝 / 屎 / 特效全跟;切完主题拉屎 + 裂纹还在
+6. **显示 / 隐藏**:隐藏 = 翻肚掉出;显示 = 破壳;隐藏状态锁屏一夜不耗电
+7. **睡眠唤醒(重点)**:合盖 10 分钟 → 开盖:不卡、不叫、树枝稳、坐屎不动、鸟赖床几秒再醒
+8. **托盘**:左键开菜单;各项可用;开机自启勾选状态正确;不可用的动作是灰的
+9. **多屏**(有条件):副屏拖鸟,屎 / 裂纹 / 特效在副屏可见
+10. **连续运行 1 小时**:任务管理器 CPU < 5%、内存平稳、窗口数不涨
+11. **高 DPI(125% / 150%,重点)**:飞 / 捕鱼全程在屏内不出右缘;阴影贴任务栏不悬空;屎落在窗口上沿;
+    召唤过来时树枝正在脚下;拖拽吸附距离跟 100% 时手感一致;开机登录后鸟是完整的(不是只剩头部)
+12. **更新**:旧版本点「检查更新…」→ 发现新版 → 下载并更新 → 自动重启进新版;断网时失败框可读
+
+逐版本的完整验收项见 [ACCEPTANCE.md](ACCEPTANCE.md)。
 
 ## 措辞纪律(对 AI 自己)
 
-汇报"修完"必须附**验证方式**,三档明说:
-- ✅ 编译过(tsc/swift/cargo,只保证语法)
+汇报"修完"必须附**验证方式**,四档明说:
+
+- ✅ 编译过(tsc / swift / cargo,只保证语法)
+- ✅ 单测过(纯函数行为)
 - ✅ 场景过(run_tests.sh,保证时序行为)
 - ✅ 快照过(像素校验,保证渲染)
 - ⚠️ 仅推理(静态读码,**不算验证**)
 
-"已知问题清零"≠"没有 bug";禁止把推理当验证汇报。
+"已知问题清零" ≠ "没有 bug";禁止把推理当验证汇报,禁止 commit 声称未经验证的修复。
