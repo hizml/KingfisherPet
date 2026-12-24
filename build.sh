@@ -36,6 +36,7 @@ for theme_dir in "$SPRITES_SRC"/*/; do
   cp "$theme_dir"*.png "$APP/Contents/Resources/Sprites/$theme_name/" 2>/dev/null || true
   cp "$theme_dir"sprites.json "$APP/Contents/Resources/Sprites/$theme_name/" 2>/dev/null || true
   cp "$theme_dir"colors.json "$APP/Contents/Resources/Sprites/$theme_name/" 2>/dev/null || true
+  # hit.bin(点击穿透的命中掩码)只有 Windows 用,是 Rust 壳在编译期嵌进去的;Mac 的 PetView 运行时读帧的 alpha,不拷
   # 检查图不进包
   rm -f "$APP/Contents/Resources/Sprites/$theme_name/contact.png"
 done

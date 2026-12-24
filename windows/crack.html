@@ -3,16 +3,9 @@
 <style>html,body{margin:0;background:transparent;overflow:hidden;width:100vw;height:100vh}canvas{position:fixed;left:0;top:0;width:100vw;height:100vh}</style>
 </head><body>
 <canvas id="c"></canvas>
-<script>
-localStorage.setItem("kf_crack_probe", "script-start " + Date.now());
-localStorage.removeItem("kf_crack_err");   // 清上一轮的残影
-window.addEventListener("error", (e) => {
-  localStorage.setItem("kf_crack_err", (e.message || "") + " @ " + (e.filename || "") + ":" + (e.lineno || ""));
-});
-</script>
 <script type="module">
 import { listen, emit } from "@tauri-apps/api/event";
-localStorage.setItem("kf_crack_probe", "module-import-ok " + Date.now());
+// 舞台页只管画:啄在哪里由 Rust 壳决定,这里只接 crack-at / crack-clear 事件
 try {
 const cv = document.getElementById("c");
 const ctx = cv.getContext("2d");
@@ -26,8 +19,8 @@ function resize() {   // 画布按 DPR 渲染(逻辑分辨率在高 DPI 屏上�
 }
 resize(); window.addEventListener("resize", resize);
 
-// 主题色(colors.json 的 crack_dark/light;切主题即时换)
-let theme = localStorage.getItem("kf_theme") || "flat";
+// 主题色(colors.json 的 crack_dark/light;Rust 在握手完成后会把当前主题发过来)
+let theme = "flat";
 let crackDark = "rgba(13,13,13,0.6)", crackLight = "rgba(255,255,255,0.7)";
 async function loadThemeColors(t) {
   try {
@@ -114,11 +107,9 @@ listen("stage-origin", (e) => {   // 舞台建在虚拟桌面原点,body 平移�
   const { x, y } = e.payload;
   document.body.style.transform = `translate(${-x}px, ${-y}px)`;
 });
-listen("stage-ping", () => { emit("stage-pong", "crack"); });   // 健康探针(诊断用)
-localStorage.setItem("kf_crack_probe", "module-done " + Date.now());
-emit("child-ready", "crack");   // listener 已注册
+emit("child-ready", "crack");   // 告诉 Rust 这里的监听已注册(握手)
 } catch (err) {
-  localStorage.setItem("kf_crack_err", "module: " + (err && err.message || err));
+  emit("log", "stage crack: 模块初始化失败 " + (err && err.stack || err)).catch(() => {});
   throw err;
 }
 </script>

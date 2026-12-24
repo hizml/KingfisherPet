@@ -17,7 +17,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 use std::net::IpAddr;
 // 协议编解码、主机名派生、令牌判定、机器指纹都在 kf-core(两端共用同一份);这里只管传输(mDNS 发现 + TCP)
 use kf_core::lan::{clean_theme as clean_lan_theme, hostname_from_mid, machine_hash, token_ok as lan_token_ok,
@@ -79,10 +79,10 @@ fn ident() -> Ident {
     }
 }
 
-fn emit_event(app: &AppHandle, kind: &str, name: &str, theme: Option<&str>) {
-    let mut p = serde_json::json!({ "type": kind, "name": name });
-    if let Some(th) = theme { p["theme"] = serde_json::json!(th); }   // VISIT 带:访客穿对方皮肤(老板令)
-    let _ = app.emit("lan-event", p);
+/// 邻居事件交给壳:配对状态进托盘,对唱 / 串门 / 送鱼报给脑。`theme` 只在 VISIT 上带(访客穿对方皮肤,老板令)。
+/// (以前叫 emit_event——那时是发给页面里的 lansvc 去处理;页面只剩渲染器之后,这里不再发任何事件)
+fn to_shell(app: &AppHandle, kind: &str, name: &str, theme: Option<&str>) {
+    crate::on_lan_event(app, kind, name, theme);
 }
 
 /// 组一行并写 socket。纪律:只准在**不持有 STATE 锁**的上下文调用(身份由调用方传入)
@@ -103,7 +103,7 @@ fn send_line(stream: &Arc<Mutex<TcpStream>>, t: &str, id: &Ident) {
     }
 }
 
-/// 处理一行:登记/心跳/转发给前端(配对与演出由前端裁决)。
+/// 处理一行:登记 / 心跳 / 交给壳(配对与演出由壳和脑裁决)。
 /// 锁内只算不发:所有 send_line 都在 STATE 锁释放之后(评审 R2/R5 的核心修复)
 fn handle_line(app: &AppHandle, line: &str, stream: &Arc<Mutex<TcpStream>>, peer_of_conn: &mut Option<String>) {
     let line = line.trim_end();
@@ -147,7 +147,7 @@ fn handle_line(app: &AppHandle, line: &str, stream: &Arc<Mutex<TcpStream>>, peer
         }
         if is_new {
             crate::kflog::kflog(&format!("lan: 邻居上线 {}", name));
-            emit_event(app, "peersChanged", &name, None);
+            to_shell(app, "peersChanged", &name, None);
         }
         return;
     }
@@ -170,7 +170,7 @@ fn handle_line(app: &AppHandle, line: &str, stream: &Arc<Mutex<TcpStream>>, peer
                 return;
             }
             crate::lan_pair_update(&pname, true);
-            emit_event(app, "pair", &pname, None);
+            to_shell(app, "pair", &pname, None);
         }
         "UNPAIR" => {
             if !lan_token_ok(crate::lan_token_of(&pname).as_deref(), &token) {
@@ -178,7 +178,7 @@ fn handle_line(app: &AppHandle, line: &str, stream: &Arc<Mutex<TcpStream>>, peer
                 return;
             }
             crate::lan_pair_update(&pname, false);
-            emit_event(app, "pair", &pname, None);
+            to_shell(app, "pair", &pname, None);
         }
         "PEEP" | "VISIT" | "FISH" | "BYE" => {
             // 身份校验:已配对邻居必须带对令牌,否则视作假冒丢弃(代号本身不是身份)
@@ -191,7 +191,7 @@ fn handle_line(app: &AppHandle, line: &str, stream: &Arc<Mutex<TcpStream>>, peer
                 STATE.lock().ok()
                     .and_then(|g| g.as_ref().and_then(|st| st.themes.get(&pname).cloned()))
             } else { None };
-            emit_event(app, &t.to_lowercase(), &pname, vtheme.as_deref())
+            to_shell(app, &t.to_lowercase(), &pname, vtheme.as_deref())
         }
         _ => {}
     }
@@ -246,11 +246,10 @@ fn reader_loop(app: AppHandle, stream: TcpStream, mark_name: Option<String>, id:
                 if same { st.peers.remove(n); st.themes.remove(n); }
             }
         }
-        emit_event(&app, "peersChanged", n, None);
+        to_shell(&app, "peersChanged", n, None);
     }
 }
 
-#[tauri::command]
 pub fn lan_start(app: AppHandle, name: String, theme: String) -> Result<(), String> {
     // 参数校验(评审建议:IPC 面不信任前端载荷)
     let name = name.trim().to_string();
@@ -380,14 +379,13 @@ pub fn lan_start(app: AppHandle, name: String, theme: String) -> Result<(), Stri
         };
         let ping_id = match STATE.lock() { Ok(g) => match g.as_ref() { Some(st) => Ident { name: hb_name.clone(), mid: String::new(), theme: String::new(), token: st.my_token.clone() }, None => Ident { name: hb_name.clone(), mid: String::new(), theme: String::new(), token: String::new() } }, Err(_) => Ident { name: hb_name.clone(), mid: String::new(), theme: String::new(), token: String::new() } };
         for s in &targets { send_line(s, "PING", &ping_id); }
-        for n in gone { emit_event(&app5, "peersChanged", &n, None); }
+        for n in gone { to_shell(&app5, "peersChanged", &n, None); }
     });
 
     crate::kflog::kflog(&format!("lan: 服务启动 {}", name));
     Ok(())
 }
 
-#[tauri::command]
 pub fn lan_stop() -> Result<(), String> {
     let (my_name, peers, daemon, listener) = {
         let mut g = STATE.lock().map_err(|e| e.to_string())?;
@@ -411,11 +409,10 @@ pub fn lan_stop() -> Result<(), String> {
     Ok(())
 }
 
-/// 前端主动动作。v1.7.21 点对点纪律(老板实锤"送一条鱼不能全体+亲密度"):
+/// 主动动作(托盘菜单 / 开发测试)。v1.7.21 点对点纪律(老板实锤"送一条鱼不能全体+亲密度"):
 /// - PEEP 对唱 = 广播(环境音性质,全邻居应答)
 /// - VISIT/FISH = 点对点:target 指定收件人;未指定则发给第一个【双向已配对】在线邻居
 /// 返回 Some(收件人名) = 送达;None = 没有合格收件人
-#[tauri::command]
 pub fn lan_send(kind: String, target: Option<String>) -> Result<Option<String>, String> {
     let t = match kind.as_str() {
         "peep" => "PEEP", "visit" => "VISIT", "fish" => "FISH",
@@ -476,7 +473,7 @@ pub fn dual_online_names() -> Vec<String> {
 }
 
 /// 在线邻居名单(托盘状态行用)
-#[tauri::command]
+/// 在线邻居名单(按名字排序;托盘状态行与设置窗共用)
 pub fn lan_peers() -> Vec<String> {
     let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(st) = g.as_ref() else { return vec![] };
@@ -495,6 +492,7 @@ fn lan_hostname() -> String {
 
 /// 虚拟网卡判据(纯函数,cfg 无关):IfType 环回/伪虚拟/隧道(RFC 2863:24/53/131),
 /// 或友好名含已知虚拟标识(大小写不敏感)。WSL vSwitch 组播源选错(v1.7.18 真机实锤)靠它排除
+#[cfg_attr(not(windows), allow(dead_code))]
 fn adapter_is_virtual(if_type: u32, friendly_name: &str) -> bool {
     const BAD_TYPES: [u32; 3] = [24, 53, 131];
     const MARKERS: [&str; 13] = [
@@ -516,7 +514,7 @@ pub struct Lan;
 
 impl Lan {
     /// 随机代号(与前端 shared.mjs lanCodename 同格式;Rust 侧兜底生成)
-    pub fn lanCodename_stub() -> String {
+    pub fn lan_codename_stub() -> String {
         use std::time::{SystemTime, UNIX_EPOCH};
         let n = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos() as u64).unwrap_or(0);
         kf_core::lan::codename((n % 0x10000) as u32)
