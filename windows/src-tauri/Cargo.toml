@@ -19,6 +19,7 @@ tauri-plugin-autostart = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 open = "5"
+kf-core = { path = "../../kf-core" }   # 两端共用的核心(协议编解码与判定在这里;Tauri 壳直接调用,不走 C ABI)
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [

@@ -1,0 +1,24 @@
+[package]
+name = "kf-core"
+version = "0.1.0"
+edition = "2021"
+description = "翡 KingfisherPet 两端共用的核心逻辑(行为状态机 / 昼夜节律 / 天气映射 / 亲密度 / 局域网协议)。纯逻辑,不依赖平台 API。"
+publish = false
+
+[lib]
+name = "kf_core"
+# staticlib:给 macOS 的 SwiftPM 目标链接进 AppKit 壳
+# rlib:给 Windows 的 Tauri crate 当 path 依赖直接调用
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# 只允许"纯数据"依赖。serde_json 用于局域网协议的编解码——手写 JSON 解析器对恶意输入的
+# 边界处理不可靠(评审纪律:外部数据先防畸形值),用久经考验的实现。
+serde_json = "1"
+
+# 核心自己链接进 Mac 应用时用这份 profile。panic 保持 unwind:
+# C ABI 的每个入口都 catch_unwind,panic 不许越过边界杀进程(见 src/ffi.rs)。
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

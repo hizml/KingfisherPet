@@ -20,16 +20,16 @@ seg_grep() { # $1=start_marker $2=end_marker $3=pattern
 run_one() {
   local name="$1"
   local start_line="TEST-START $name"
-  local before=$(wc -l < "$LOG" 2>/dev/null || echo 0)
+  local before; before=$(wc -l < "$LOG" 2>/dev/null || echo 0); before=${before:-0}
   echo "── 场景 $name"
   KF_TEST="$name" "$BIN" >/dev/null 2>&1 &
   local pid=$!
   local result=""
   for i in $(seq 1 $TIMEOUT); do
     sleep 1
-    result=$(tail -n +"$((before+1))" "$LOG" | grep -E "TEST $name (PASS|FAIL)" | tail -1 || true)
+    result=$(tail -n +"$((before+1))" "$LOG" 2>/dev/null | grep -E "TEST $name (PASS|FAIL)" | tail -1 || true)
     [ -n "$result" ] && break
-    kill -0 $pid 2>/dev/null || { sleep 1; result=$(tail -n +"$((before+1))" "$LOG" | grep -E "TEST $name (PASS|FAIL)" | tail -1 || true); break; }
+    kill -0 $pid 2>/dev/null || { sleep 1; result=$(tail -n +"$((before+1))" "$LOG" 2>/dev/null | grep -E "TEST $name (PASS|FAIL)" | tail -1 || true); break; }
   done
   kill $pid 2>/dev/null; wait $pid 2>/dev/null
   if [ -z "$result" ]; then echo "  ❌ TIMEOUT(无 TEST 结果行)"; return 1; fi
@@ -82,6 +82,9 @@ EOF
 
 # 判编译自身退出码(之前 grep "^error":非该格式的失败——段错误/非标准输出——会漏过,
 # 拿旧二进制继续测还全绿)
+# kf-core(Rust 核心)先编出静态库,SwiftPM 才链接得上
+if ! bash tools/core.sh; then echo "❌ kf-core 编译失败,中止"; exit 1; fi
+
 if ! swift build -c release --product KingfisherPet > /tmp/kf_test_build.log 2>&1; then
   echo "编译失败:"; grep -E "error" /tmp/kf_test_build.log | head -20
   exit 1
@@ -94,9 +97,11 @@ if ! KF_NO_LAUNCH=1 ./build.sh >/dev/null 2>&1; then
 fi
 BIN="$APP_BIN"
 
+# 注意必须 "${SCENARIOS[@]}":此前的 `for s in $SCENARIOS` 只展开数组首元素——
+# 显式传多个场景名时只跑第一个(不带参数时靠字符串拆分碰巧跑全),2026-12-23 实跑时暴露
 SCENARIOS=("${@:-smoke sleepwake themecycle vis_toggle}")
 FAILED=0
-for s in $SCENARIOS; do
+for s in ${SCENARIOS[*]}; do
   run_one "$s" || FAILED=1
 done
 echo "════════"

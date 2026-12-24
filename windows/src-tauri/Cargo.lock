@@ -1851,9 +1851,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kf-core"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "kingfisherpet"
 version = "1.7.29"
 dependencies = [
+ "kf-core",
  "mdns-sd",
  "open",
  "serde",

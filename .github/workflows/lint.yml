@@ -2,9 +2,9 @@ name: lint
 on:
   push:
     branches: [main]
-    paths: ["windows/**", "Sources/**", "Tests/**", "Package.swift", ".github/workflows/*.yml"]
+    paths: ["windows/**", "Sources/**", "Tests/**", "kf-core/**", "tools/**", "Package.swift", ".github/workflows/*.yml"]
   pull_request:
-    paths: ["windows/**", "Sources/**", "Tests/**", "Package.swift", ".github/workflows/*.yml"]
+    paths: ["windows/**", "Sources/**", "Tests/**", "kf-core/**", "tools/**", "Package.swift", ".github/workflows/*.yml"]
 
 jobs:
   # workflow 文件自检:release.yml 曾因 heredoc 主体顶格写坏 YAML,lint 全绿照样溜进 main,
@@ -31,6 +31,18 @@ jobs:
           end
           puts "workflows YAML OK"
           '
+
+  # kf-core(Rust 核心):两端共用的逻辑只有这一份实现、一套测试。
+  # 旧的两端纯逻辑单测(Mac kf-tests 的同口径断言、Windows 的 node --test)已合并到这里。
+  core-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: "kf-core 单测(含两端旧断言的逐条搬迁)"
+        run: cargo test --manifest-path kf-core/Cargo.toml
+      - name: "C ABI 头文件与导出函数一致(少声明编译期才发现,多声明要到链接才炸)"
+        run: bash tools/check_ffi.sh
 
   windows-check:
     runs-on: windows-latest
@@ -63,9 +75,11 @@ jobs:
       - name: html 渲染冒烟(headless 真渲染;v1.7.4~24 关于窗无按钮潜伏 8 版的机器防线——grep/build 只证代码在,这里证页面活)
         shell: bash
         run: bash tools/render_smoke.sh
-      - name: Rust 单测(lan.rs 纯函数:hostname 派生/令牌判定/虚拟网卡判据/主题消毒)
+      - name: Rust 单测(lan.rs 虚拟网卡判据;协议纯函数已并入 kf-core)
         working-directory: windows/src-tauri
         run: cargo test
+      - name: kf-core 单测(Windows target 下也跑一遍:核心不许有平台相关的编译差异)
+        run: cargo test --manifest-path kf-core/Cargo.toml
       - name: 版本号三处一致性(tauri.conf / package.json / Cargo.toml;版本比较 bug 同类:漂移在正常流里隐形)
         shell: bash
         run: |
@@ -86,7 +100,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # Swift 端此前无任何 CI 检查:编译错误要等 tag 触发 release 才暴露(评审 E4)
-      - name: Swift 编译检查
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: aarch64-apple-darwin }
+      - name: 编译 kf-core(Rust 核心)静态库
+        run: bash tools/core.sh
+      - name: Swift 编译检查(链接 kf-core)
         run: swift build -c release --product KingfisherPet
       # 纯逻辑单测(kf-tests 零依赖 runner;CLT/CI 都能跑)
       - name: 纯逻辑单测(kf-tests)

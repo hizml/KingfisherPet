@@ -1,6 +1,6 @@
 // 局域网小鸟(v1.7.0 串门批):mdns-sd 发现 + TCP 换行 JSON 协议
 // (HELLO/PING/PONG/PEEP/VISIT/FISH/BUSY/BYE)。对称 macOS LanBirds.swift。
-// 隐私红线:广播仅昵称+主题(不含主机名/IP);配对/冷却判定在前端(localStorage)。
+// 隐私红线:广播仅昵称+主题(不含主机名/IP);协议编解码与判定在 kf-core。
 //
 // v1.7.18 重构(CODE_REVIEW-2026-09-17 R2-R6/M16-M18):
 // - STATE 锁内绝不做网络 IO(此前回敬 HELLO 同线程重锁=死锁;持锁写 TCP=坏邻居全局冻结)
@@ -19,10 +19,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use std::net::IpAddr;
+// 协议编解码、主机名派生、令牌判定、机器指纹都在 kf-core(两端共用同一份);这里只管传输(mDNS 发现 + TCP)
+use kf_core::lan::{clean_theme as clean_lan_theme, hostname_from_mid, machine_hash, token_ok as lan_token_ok,
+                   LAN_MAX_LINE as MAX_LINE, LAN_PROTO_V as PROTO_V};
 
 const SERVICE_TYPE: &str = "_kingfisherpet._tcp.local.";
-const PROTO_V: i64 = 1;
-const MAX_LINE: usize = 1024;
 const HEARTBEAT_MS: u64 = 5_000;
 const PEER_TIMEOUT_SECS: u64 = 10;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -492,21 +493,6 @@ fn lan_hostname() -> String {
     hostname_from_mid(&machine_id())
 }
 
-/// mDNS 主机名派生(纯函数):kf-<指纹前 8 位>.local. —— mdns-sd register 强制 .local. 后缀
-/// (v1.7.19 真凶),指纹过短也不能 panic(切片会越界,chars().take 任意输入安全)
-fn hostname_from_mid(mid: &str) -> String {
-    format!("kf-{}.local.", mid.chars().take(8).collect::<String>())
-}
-
-/// 令牌判定(纯函数):未落账=首见放行(调用方随 PAIR first-wins 落账);已落账必须严格相等。
-/// 空串对已落账邻居=冒名,拒绝(代号本身不是身份)
-fn lan_token_ok(stored: Option<&str>, received: &str) -> bool {
-    match stored {
-        None => true,
-        Some(s) => s == received,
-    }
-}
-
 /// 虚拟网卡判据(纯函数,cfg 无关):IfType 环回/伪虚拟/隧道(RFC 2863:24/53/131),
 /// 或友好名含已知虚拟标识(大小写不敏感)。WSL vSwitch 组播源选错(v1.7.18 真机实锤)靠它排除
 fn adapter_is_virtual(if_type: u32, friendly_name: &str) -> bool {
@@ -519,18 +505,11 @@ fn adapter_is_virtual(if_type: u32, friendly_name: &str) -> bool {
     BAD_TYPES.contains(&if_type) || MARKERS.iter().any(|m| lf.contains(m))
 }
 
-/// 皮肤主题消毒(纯函数):去首尾空白+限 32 字符(IPC 面不信任前端载荷,与代号校验同纪律)
-fn clean_lan_theme(theme: &str) -> String {
-    theme.trim().chars().take(32).collect()
-}
-
-/// 机器指纹:机器名 FNV 哈希 16 位十六进制(稳定/不可逆,不广播原名)。
+/// 机器指纹:机器名哈希取 16 位十六进制(算法在 kf-core,与 Mac 侧的 IOPlatformUUID 哈希同款 FNV-1a)。
 /// 同机多实例握手即断(老板红线:本机的鸟不跟本机的鸟通信)
 fn machine_id() -> String {
     let src = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "kf-win".into());
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in src.bytes() { h = (h ^ b as u64).wrapping_mul(0x100000001b3); }
-    format!("{:016x}", h)
+    machine_hash(&src)
 }
 
 pub struct Lan;
@@ -540,7 +519,7 @@ impl Lan {
     pub fn lanCodename_stub() -> String {
         use std::time::{SystemTime, UNIX_EPOCH};
         let n = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos() as u64).unwrap_or(0);
-        format!("翠鸟-{:04X}", (n % 0x10000) as u32)
+        kf_core::lan::codename((n % 0x10000) as u32)
     }
 }
 
@@ -608,35 +587,7 @@ fn virtual_adapter_ipv4s() -> Vec<Ipv4Addr> { vec![] }
 mod tests {
     use super::*;
 
-    // ── hostname 派生(v1.7.19 真凶回归:mdns-sd 强制 .local. 后缀)──
-    #[test]
-    fn hostname_format() {
-        assert_eq!(hostname_from_mid("abcdef0123456789"), "kf-abcdef01.local.");
-    }
-    #[test]
-    fn hostname_short_mid_no_panic() {
-        // 曾用 &mid[..8] 切片:指纹过短会越界 panic;chars().take 任意输入安全
-        assert_eq!(hostname_from_mid("ab"), "kf-ab.local.");
-        assert_eq!(hostname_from_mid(""), "kf-.local.");
-    }
-
-    // ── 令牌判定(安全批:代号不是身份)──
-    #[test]
-    fn token_first_contact_passes() {
-        assert!(lan_token_ok(None, "anything"));
-    }
-    #[test]
-    fn token_match_passes() {
-        assert!(lan_token_ok(Some("deadbeef"), "deadbeef"));
-    }
-    #[test]
-    fn token_mismatch_rejected() {
-        assert!(!lan_token_ok(Some("deadbeef"), "baadf00d"));
-    }
-    #[test]
-    fn token_empty_spoof_rejected() {
-        assert!(!lan_token_ok(Some("deadbeef"), ""));
-    }
+    // hostname 派生 / 令牌判定 / 主题消毒的用例已随实现迁入 kf-core(tests/win_parity.rs)
 
     // ── 虚拟网卡判据(v1.7.18 WSL 组播源真凶回归)──
     #[test]
@@ -662,13 +613,5 @@ mod tests {
     fn adapter_physical_names_pass() {
         assert!(!adapter_is_virtual(6, "Realtek PCIe GbE Family Controller"));
         assert!(!adapter_is_virtual(71, "Intel(R) Wi-Fi 6 AX201 160MHz"));   // 71=IEEE80211
-    }
-
-    // ── 主题消毒(IPC 面不信任前端载荷)──
-    #[test]
-    fn theme_trims_and_caps() {
-        assert_eq!(clean_lan_theme("  neon "), "neon");
-        assert_eq!(clean_lan_theme(&"x".repeat(40)).chars().count(), 32);
-        assert_eq!(clean_lan_theme(""), "");
     }
 }

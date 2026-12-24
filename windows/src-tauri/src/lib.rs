@@ -90,7 +90,8 @@ fn show_no_activate(app: tauri::AppHandle) {
 fn diag_run(app: &tauri::AppHandle) {
     let mut rpt = String::new();
     rpt.push_str("=== KingfisherPet 坐标诊断 ===\n");
-    rpt.push_str(&format!("version: {}\n", app.package_info().version));   // 版本戳:报告先对版本(两侧分支同款改动,合并留一)
+    rpt.push_str(&format!("version: {}\n", app.package_info().version));
+    rpt.push_str(&format!("kf-core: {}\n", kf_core::VERSION));   // 核心版本:两端共用的逻辑是哪一版   // 版本戳:报告先对版本(两侧分支同款改动,合并留一)
     rpt.push_str(&format!("dpi_awareness(0=unaware/1=system/2=per-monitor): {}\n",
         crate::windows::dpi_awareness()));
     rpt.push_str("monitors[rcMonitor l,t,r,b | rcWork l,t,r,b | dpi](物理):\n");
