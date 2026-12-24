@@ -127,6 +127,31 @@
 - **在 Mac 上交叉编译 Windows exe 验证行为是可行的**:mingw 链接 cdylib 会报 "export ordinal too large",临时把 crate-type 摘到只剩 `--bin` 即可(不进仓库);
   debug exe 运行需要同目录有 `WebView2Loader.dll`。
 
+## kf-core(共享核心 / 脑 / C ABI)
+
+- **`swift build` 不会重编 kf-core**:改了 Rust 直接 `swift build`,链的是旧归档,新增的标志位、改过的行为静默不生效
+  (2026-12-24:给脑加了 `wants_tick` 标志后直接编 App,标志位永远是 0,节拍永远起不来)。`build.sh` / `run_tests.sh` 会先调 `tools/core.sh`;
+  自己敲 `swift build` / `swift run` 之前先跑它。
+- **Rust 的 `&'static str` 过 FFI 不能当 C 字符串**:`str` 字面量没有 NUL、在只读段里首尾相接,壳那边 `String(cString:)`
+  会一路读进相邻的下一条。2026-12-24 真机追踪里看到日志"预警首现满级孵化彩蛋 rainStop 触发…"粘成一串才发现——
+  一开始还误判成日志器并发写坏了,单独复现才排除。给壳的静态串一律 `&'static CStr`(`c"..."` 字面量),
+  并给 FFI 加"读出来正好等于原文"的回归测试。
+- **C 的东西导入 Swift 后长得不一样**:匿名枚举的常量是 `Int`(要先 `Int32(...)` 才能按位或);`#define` 宏不会导入
+  (`KF_NONE` 得在头文件里改成 `enum { KF_NONE = -1 }`);`typedef struct KfBrain KfBrain` 是 `OpaquePointer`;
+  `char name[48]` 是 48 个 `Int8` 的元组(长度不一,要用泛型 + `withUnsafeBytes` 读);同一头文件里的类型名
+  别和 Swift 侧已有的类型重名(`WeatherKind` 撞过)。**成员不写 `public` 就是 internal**:放在 `public extension` 里的
+  `struct`,它的属性与 `init` 默认仍是 internal,别的模块(test target)构造不了。
+- **执行器"隐藏就停表"会把鸟冻在外面**:串门离家期间脑把 `on_screen` 置 false,但回家的计时还要走。壳不该自己猜什么时候要节拍——
+  现在由 `Brain::wants_tick()` 说了算,模拟器有两条不变量守着(说不要节拍的那一拍不许产生命令;显示着的鸟必须一直要节拍)。
+- **回答脑的查询不能用过期的时刻**:访客停稳的回调可能在停表很久之后才来,拿上一次节拍的时刻当"现在"会把脑的时钟拨回去。
+  回答时重新取时钟。
+- **用脚本批量改文件,改完核对数量**:2026-12-23 一次改写把 `growth.rs` 的内容写进了 `tests/win_parity.rs`,44 条对账用例只剩 1 条,
+  `cargo test` 照样全绿;第二天对文档里的测试数才看出来。改测试文件后比对 `#[test]` / `expect(` 的数量。
+- **场景测试的时序会被环境打破**:Mac 上挂着天气预警时,鸟启动 0.15 秒后被"预警首现"拉去躲雨 5–9 秒,`growth_hatch` 在 12 秒内
+  轮不到孵化(时好时坏)。`KF_TEST` 下现在与勿扰巡检一样不起天气服务;`weather_acts` 场景直接调 `behavior`,不依赖服务。
+- **追踪行里命令顺序≠日志顺序**:`launch` 的追踪行记在 `TEST-START` 之前(场景名是启动之后才打印的),
+  按日志段对账要从进程启动前记下的行数开始,不要从 `TEST-START` 开始。
+
 ## GitHub Actions
 
 - **`name:` 值里出现裸的 `": "`(冒号 + 空格)** 会被当成嵌套 mapping,workflow push 即 0 秒红。name 值一律加引号。

@@ -24,25 +24,28 @@
 ```bash
 ./build.sh                                       # release 编译 → 组装 build/KingfisherPet.app → 签名 → 关旧实例并启动
 KF_NO_LAUNCH=1 ./build.sh                        # 只打包不启动(run_tests.sh 就是这么用的)
-swift build -c release --product KingfisherPet   # 只编译
-swift run kf-tests                               # 纯逻辑单测
+bash tools/core.sh                               # 只编 kf-core 静态库(build.sh / run_tests.sh 会自己调)
+swift build -c release --product KingfisherPet   # 只编译(不会重编 kf-core:改了 Rust 先跑上一行,否则链的是旧归档)
+swift run kf-tests                               # Mac 纯逻辑单测
+(cd kf-core && cargo test)                       # 核心单测 + 脑模拟器 + 两端对账用例(117 条)
 ./tools/run_tests.sh                             # 场景回归(自己会先打包)
 ./tools/dev.sh                                   # 带测试菜单启动(先 ./build.sh)
 ```
 
 `build.sh` 干的事:
-1. `swift build -c release --product KingfisherPet`
-2. 组装 `.app`:
+1. `tools/core.sh`:把 `kf-core/` 编成 `aarch64-apple-darwin` 静态库(源码没变则跳过;所以本机要有 Rust 工具链)
+2. `swift build -c release --product KingfisherPet`
+3. 组装 `.app`:
    - `Contents/MacOS`(可执行文件)
    - `Contents/Resources/Sprites/<theme>/`:每个主题一个子目录,放 png + `sprites.json` + `colors.json`
      (检查图 `contact.png` 不进包)
    - `Contents/Resources/peep_*.wav`(4 种叫声)
    - `Contents/Resources/AppIcon.icns`(由 `flat/idle_0` 经 iconutil 生成)
    - `Contents/Info.plist`:`LSUIElement=true` 不占 Dock;版本号取 `git describe --tags`(tag 即版本,不手改)
-3. 签名,三级择优:钥匙串里有 Developer ID 证书 → 正式签名(`--options runtime --timestamp`);
+4. 签名,三级择优:钥匙串里有 Developer ID 证书 → 正式签名(`--options runtime --timestamp`);
    没有 → 自签 `KingfisherPet Dev`;再没有 → ad-hoc。自签证书的意义是签名稳定,辅助功能授权不随升级失效。
-4. 可选公证:`KF_NOTARIZE=1` 且 `APPLE_ID` / `APPLE_PASSWORD` / `APPLE_TEAM_ID` 齐备时走 CI 同款流程。
-5. 启动(除非设了 `KF_NO_LAUNCH`)。
+5. 可选公证:`KF_NOTARIZE=1` 且 `APPLE_ID` / `APPLE_PASSWORD` / `APPLE_TEAM_ID` 齐备时走 CI 同款流程。
+6. 启动(除非设了 `KF_NO_LAUNCH`)。
 
 本地化是 `Sources/KingfisherPetCore/Language.swift` 里的运行时字典,仓库没有 `.lproj` 文件。
 
@@ -73,11 +76,19 @@ cargo check --target x86_64-pc-windows-gnu   # 在 Mac 上验证 cfg(windows) �
 KingfisherPet/
 ├── CLAUDE.md                       # 给 AI 协作者的入口:不变量与承重知识
 ├── Package.swift                   # SwiftPM:KingfisherPetCore(库)+ KingfisherPet(薄壳)+ kf-tests(单测 runner)
-├── build.sh                        # Mac:编译 + 打包 + 签名 + 启动
+├── kf-core/                        # 共享核心(Rust crate):行为状态机"脑"+ 两端共用的纯函数 + C ABI
+│   ├── src/brain/                  # 脑:事件进、命令出;sim.rs 是无头模拟器
+│   ├── src/{growth,lan,rhythm,version,weather}.rs   # 成长 / 局域网协议 / 昼夜节律 / 版本比较 / 天气映射
+│   ├── ffi/include/kf_core.h       # C ABI 头文件(两端壳都经由它调用;check_ffi.sh 核对它与实现一致)
+│   └── tests/                      # brain_sim.rs(模拟器)+ win_parity.rs(两端对账用例)
+├── build.sh                        # Mac:编译(先编 kf-core)+ 打包 + 签名 + 启动
 ├── docs/                           # 开发备忘 / 决策 / 踩坑 / 测试 / 验收 / 待办;history/ 是归档
 ├── tools/
 │   ├── gen_sprites.py              # 生成 6 主题素材、sprites.json、colors.json、4 种叫声
-│   ├── run_tests.sh                # Mac 场景回归
+│   ├── core.sh                     # 把 kf-core 编成 Mac 静态库(build.sh / run_tests.sh 会调;直接 swift build 前要手动跑)
+│   ├── check_ffi.sh                # 核对 kf_core.h 的声明与归档导出一致
+│   ├── run_tests.sh                # Mac 场景回归(每个场景另做追踪对账)
+│   ├── check_trace.py              # KF_TRACE 追踪对账:移动连续、落点在屏内
 │   ├── render_smoke.sh             # Windows 页面渲染冒烟
 │   ├── dev.sh                      # Mac 带测试菜单启动
 │   └── certs/                      # Apple G2 中介证书(公开物),CI 与本机签名都要
@@ -86,7 +97,7 @@ KingfisherPet/
 │   └── peep_0..3.wav
 ├── Sources/
 │   ├── KingfisherPet/main.swift    # 入口薄壳
-│   └── KingfisherPetCore/          # 全部实现(24 个文件,见「架构 · macOS」)
+│   └── KingfisherPetCore/          # 全部实现(25 个文件,见「架构 · macOS」)
 ├── Tests/KingfisherPetTests/       # Mac 纯逻辑单测
 ├── windows/                        # Windows 版(Tauri 2)
 │   ├── index.html                  # 鸟主窗
@@ -131,29 +142,53 @@ python3 -m venv .venv && .venv/bin/pip install pillow numpy   # numpy 是程序�
 
 ## 架构
 
-### 总览:同一只鸟,两套实现
+### 总览:一颗脑,两个壳
 
-Mac 与 Windows **没有共享代码**(素材与 `sprites.json` 除外)。两端各有一套完整的行为状态机与服务,
-靠人工"对齐口径";只有几块纯函数做了双端同口径的单测。**改任何行为、服务、设置项,都要两端各改一遍。**
+与平台无关的决策逻辑在 **`kf-core/`(Rust crate)** 里,两端共用一份:行为状态机("脑")、昼夜节律、天气映射与权重、
+成长规则、局域网协议、版本比较。设计、契约与落地差异见 [PLAN-kf-core.md](PLAN-kf-core.md)(§6.1 是实际的契约)。
+
+**现状(迁移中,一步到位)**:Mac 端已经整体接上脑——`Behavior.swift` 只是执行器。
+Windows 端目前只有纯函数与局域网协议走了核心,**行为仍是它自己的 `src/behavior.ts`**,要等 WP4(Rust 驱动一切)才接脑。
+所以在 WP4 完成之前:**改行为 = 改 `kf-core/src/brain/` + 改 `behavior.ts`,两端各验一遍**;改纯函数只改核心一处。
 
 | 能力 | macOS(`Sources/KingfisherPetCore/`) | Windows(`windows/`) |
 |---|---|---|
-| 行为状态机 | `Behavior.swift`(1376 行 / 84 个方法) | `src/behavior.ts`(1272 行 / 84 个顶层函数) |
+| 行为状态机 | **kf-core 的脑**;`Behavior.swift` 是执行器(事件进 / 命令出) | `src/behavior.ts`(WP4 前仍是独立实现;之后同样接脑) |
 | 渲染与点击穿透 | `PetView` / `PetWindowController`(CALayer 逐帧) | `index.html` + `main.ts`(`<img>` 逐帧)+ `hittest.ts` |
 | 窗口与栖窗探测 | `WindowTracker`(CGWindowList) | `src-tauri/src/windows.rs`(Win32 枚举) |
 | 特效与覆盖层 | `Effects` / `PoopController` / `CrackController` / `ShadowController` / `BranchController` | `poop.html` 舞台窗 + `crack.html`;`src/effects.ts` 等负责发事件 |
 | 访客与孵化演出 | `VisitorService` | `poop.html` 里的 visitor / child 演出 |
 | 勿扰 / 睡眠 / 锁屏 | `DndMonitor` + AppDelegate 的睡眠与锁屏通知 | `src-tauri/src/system.rs`(2 秒系统环) |
 | 天气 | `WeatherService.swift` | `src/weathersvc.ts` + `weather.mjs` |
-| 昼夜节律 | `DayRhythm.swift` | `shared.mjs`(`dayFactors` / `thinkBands` / `napSeconds`) |
-| 成长 | `Growth.swift` | `src/growthsvc.ts` + `growth.mjs` |
-| 局域网 | `LanBirds.swift`(Bonjour + TCP) | `src-tauri/src/lan.rs`(mdns-sd + TCP)+ `src/lansvc.ts` + `shared.mjs` |
+| 昼夜节律 | **kf-core** `rhythm.rs`(`DayRhythm.swift` 只是包装) | `shared.mjs`(`dayFactors` / `thinkBands` / `napSeconds`;WP4 时删) |
+| 成长 | **kf-core**(规则在 `growth.rs`,状态归脑);`Growth.swift` 是门面 + 持久化 | `src/growthsvc.ts` + `growth.mjs`(WP4 时删) |
+| 局域网 | `LanBirds.swift`(Bonjour + TCP;编解码走 **kf-core** `lan.rs`) | `src-tauri/src/lan.rs`(mdns-sd + TCP,编解码走 **kf-core**)+ `src/lansvc.ts` + `shared.mjs` |
 | 更新 | `UpdateService.swift`(自研)+ `KFDialog` | `main.ts` + `update.html` + Tauri updater 插件 |
 | 弹窗 | `KFDialog`(自绘,同窗变形) | `update.html`(自绘,query 驱动) |
 | 设置 | `Settings.swift`(单例 + 设置窗口) | `settings.html` + `src/settings.ts` |
 | 托盘菜单 | AppDelegate(`NSStatusItem`) | `src-tauri/src/lib.rs`(`build_menu`) |
 | 看门狗 | `WatchdogService` | `main.ts` 的 JS 看门狗 + `lib.rs` 的 Rust 看门狗 |
-| 纯函数 | 各文件里的 `static` 函数 | `shared.mjs` / `weather.mjs` / `growth.mjs` |
+| 纯函数 | 版本比较、天气映射、昼夜节律、成长、局域网协议都在 **kf-core** | 同左(已接的:`lan.rs`;其余 WP4 时接) |
+
+### 共享核心 kf-core(Rust)
+
+`kf-core/` 是 `staticlib + rlib` 的 crate,只依赖 `serde_json`;没有平台 API、没有定时器、不 `unwrap`(不 panic)。
+
+- **脑**(`src/brain/`):`Brain::event(ev, now, world)` 报告发生了什么,`Brain::tick(now, world)` 按节拍推进,
+  `Brain::take_commands()` 取走它要壳做的事。脑不查系统——屏幕、鸟的位置、鼠标、设置由壳在 `World` 里喂;
+  贵的查询(枚举窗口)脑发 `QueryPerch` / `QueryOcclusion`,壳用事件回答,1 秒没回答按"没有"处理。
+- **节拍开关**:`Brain::wants_tick()` 为假时壳必须停掉执行器定时器(零空转)。壳每次处理完命令问一次。
+- **坐标系**:y 向下、原点在鸟所在屏左上角、逻辑点;`Point` 表示鸟窗时指左上角。Mac 壳负责与 NS 坐标互转。
+- **随机数**:种子化(xoshiro256**),同样的种子 + 同样的事件序列 = 同样的行为链;模拟器与测试靠它复现。
+- **C ABI**(`ffi.rs` + `ffi/include/kf_core.h`):Mac 经 SwiftPM 的 C 目标 `CKFCore` 链接静态库,Swift 侧包装在 `KFCore.swift`
+  (`KFCore.Brain` 是句柄,`KFCore.Command` / `BrainEvent` 是枚举)。Windows 直接当 Rust 依赖用,不走 C ABI。
+  枚举的整数编码"声明顺序即协议",新增只能追加;`tools/check_ffi.sh` 核对头文件与导出一致。
+- **构建**:`tools/core.sh` 编出 `kf-core/target/aarch64-apple-darwin/release/libkf_core.a`;`build.sh` 与 `run_tests.sh` 会调它。
+  **直接敲 `swift build` / `swift run` 不会重编核心**——改了 Rust 先跑 `bash tools/core.sh`,否则链的是旧归档、改动静默不生效。
+- **模拟器**(`brain/sim.rs`):假时钟 + 假桌面 + 会回答查询的假壳,用与真实壳相同的方式驱动脑。
+  `tests/brain_sim.rs` 用它跑长时程不变量与每个动作的覆盖。
+- **排障**:`KF_TRACE=1` 启动 Mac 版,执行器把脑进出的每条事件 / 命令、节拍开关记进 `/tmp/kf_debug.log`;
+  `tools/check_trace.py <日志> <起始行>` 回放对账。
 
 ### macOS(Swift + AppKit)
 
@@ -164,14 +199,15 @@ Mac 与 Windows **没有共享代码**(素材与 `sprites.json` 除外)。两端
 |---|---|
 | `KingfisherPetApp.swift` | AppDelegate:装配、状态栏菜单、设置窗口托管、睡眠 / 锁屏通知、场景测试(`runTestScenario`)、测试菜单 |
 | `PetWindowController` / `PetView` | 透明置顶窗口;CALayer 逐帧动画;按 alpha 重写 `hitTest` 做点击穿透;鼠标拖拽 |
-| `Behavior.swift` | 状态机:自主决策、多阶段动作、窗口移动、代际取消 |
+| `Behavior.swift` | 执行器:把平台事实翻成 `KFCore.World`,把脑的命令翻成窗口移动 / 贴图 / 特效 / 舞台动作;对外的状态读取与事件入口 |
+| `KFCore.swift` | kf-core 的 Swift 包装:纯函数(`KFCore.xxx`)与脑(`KFCore.Brain` / `Command` / `BrainEvent`) |
 | `SpriteLibrary` / `ThemeColors` | 按主题加载 png / sprites.json / colors.json;叫声;主题切换广播 |
 | `WindowTracker` | CGWindowList 找普通窗口上沿(停靠 / 落屎 / 遮挡检测),无状态 |
 | `Effects` | 短命特效窗:水花 / 音符 / zzz / 鸟屎 / 太阳 / 雨幕 / 雪幕 / 心情符号 |
 | `PoopController` / `CrackController` / `ShadowController` / `BranchController` | 四个常驻透明 click-through 覆盖层,跟随鸟所在屏 |
 | `VisitorService` | 访客鸟、孵化小鸟、绕飞演出(池化窗口) |
 | `DndMonitor` | 勿扰:全屏应用检测(AX)、系统放音检测、辅助功能授权状态 |
-| `WeatherService` / `DayRhythm` / `Growth` | 天气联动、昼夜节律、亲密度 |
+| `WeatherService` / `DayRhythm` / `Growth` | 天气联动(映射与权重走核心)、昼夜节律(核心的包装)、成长门面(状态归脑,这里只管持久化与广播) |
 | `LanBirds` | 局域网小鸟:Bonjour 发现、TCP、协议编解码、配对状态 |
 | `UpdateService` / `KFDialog` / `ProgressWin` | 自研更新器;自绘弹窗(支持同窗变形);进度窗(现在只有测试菜单的样例在用) |
 | `WatchdogService` | 15 秒巡检:CPU / 内存采样、卡死熔断、自我重启 |
@@ -189,14 +225,18 @@ Mac 与 Windows **没有共享代码**(素材与 `sprites.json` 除外)。两端
 - **主题系统**:资源按主题分目录;`SpriteLibrary.reload(theme:)` 清空帧缓存重载,
   通过 `observeThemeChanged` 通知 PetView(清 lastName 重画)、Shadow / Branch / Crack(reloadTheme 重取贴图)。切换瞬时,无重新生成。
 - **设置**:`Settings` 单例持久化到 UserDefaults,变化发 `didChangeNotification`;AppDelegate 监听并应用到 SpriteLibrary(声音 / 主题)。
-  活跃度影响 `scheduleThink` 间隔 + `think()` 的 idle 权重;速度影响 `animTime`、`Behavior` 各 duration(`sp()`)、Poop 下落、Effects 时长。
+  活跃度与速度由执行器在每个 `World` 里报给脑(活跃度决定 think 间隔与 idle 权重,速度缩放脑给出的时长);速度另影响 `animTime`、Poop 下落、Effects 时长。
 - **多屏**:`WindowTracker` / `Poop` / `Crack` 用 `bird?.screen ?? NSScreen.main` 跟随鸟所在屏;
   `didChangeScreenParametersNotification` 监听插拔屏 → 裂纹 `relocate()` + 鸟 `clampToCurrentScreen()`。拖拽起点屏单独记(`dragScreen`)。
 
-状态机 `Behavior` 的状态(都对应 `sprites.json` 里的序列):
+贴图序列(脑的 `Anim`,都对应 `sprites.json` 里的序列;**声明顺序即 C ABI 的编码,新增只能追加**):
 idle / walk / fly / hover / dive / fly_fish / eat / sing / watch / sun / sleep / happy / egg / dead / poop / peck / hide / shake / puff / shiver / forage。
-另有 `visitor_idle` / `visitor_fly` / `visitor_sing` 三个序列只给访客演出用,不是状态机的状态。
-多阶段动作(如 `startFish`)用 `animateWindow(…){ done }` 的完成回调 + `hold(t){}` 串成阶段链。
+另有 `visitor_idle` / `visitor_fly` / `visitor_sing` 三个序列只给访客演出用,不是脑的状态。
+
+执行器 `Behavior` 只有一个定时器:平时 30Hz,移动中或栖在窗口上时 60Hz(栖窗跟随脑里每 50ms 一查)。
+每一拍先按帧推进进行中的移动(`KFCore.pathPoint`,与脑共用同一个轨迹函数),再 `brain.tick`,再执行取到的命令,
+最后按 `brain.wantsTick` 决定定时器留不留。这里没有任何行为判断;新增一种"壳会做而脑还不会说"的事,
+要在 `kf-core/src/brain/cmd.rs` 加命令、`ffi.rs` + `kf_core.h` 加编码、`KFCore.swift` 加 Swift 枚举,再在这里的 `execute` 里接上。
 
 特效(`Effects.swift`):水花 / 音符 / 鸟屎 / zzz 是**独立的短命透明 click-through 窗口**
 (`Effect` 类,靠 `Effect.active` 静态数组保活,播完 `orderOut` 自撤),因为宠物主窗口只有 160×160、装不下屏幕底的水花。
@@ -217,8 +257,8 @@ idle / walk / fly / hover / dive / fly_fish / eat / sing / watch / sun / sleep /
 
 鸟永远 > 裂纹,保证鸟盖在裂纹上。
 
-抛物线飞行:`Behavior.animateArc(to:duration:apexDy:done:)` 用 60fps Timer 沿二次贝塞尔采点 `setFrameOrigin`
-(窗口不能直接 CAKeyframe)。俯冲捕鱼:`startFish` 已在高位 → 直线俯冲,否则抛物线上顶再俯冲。
+飞行轨迹在核心里(`brain::path_point`):直线 = 匀速;飞行 = 三次贝塞尔(先平后升、顶端拉平)+ 拍翅起伏。
+执行器每帧算一个点 `setFrameOrigin`(窗口不能直接 CAKeyframe)。俯冲捕鱼的动作链在 `act.rs`:飞到屏顶 → 悬停 → 直线俯冲 → 叼鱼飞回 → 吞。
 
 ### Windows(Tauri 2:Rust 后端 + WebView2 前端)
 
@@ -284,9 +324,7 @@ idle / walk / fly / hover / dive / fly_fish / eat / sing / watch / sun / sleep /
 |---|---|---|---|
 | Mac | `PetView` 逐帧 | 60fps | 睡眠 / 锁屏 / 隐藏 / 勿扰 |
 | Mac | `PoopController`、`BranchController` | 30fps | 睡眠 / 锁屏 / 隐藏 |
-| Mac | `Behavior` 动画 timer(动作进行中) | 60fps | 随动作 |
-| Mac | 栖窗跟随 `checkPerch` | 20fps | 仅停窗时运行 |
-| Mac | `think` | 1.5–7 秒(随活跃度) | 睡眠 / 隐藏 / 勿扰 |
+| Mac | `Behavior` 执行器节拍(脑的全部计时都在它的 `tick` 里:动作阶段、think、栖窗跟随、zzz) | 30Hz;移动中 / 栖窗时 60Hz | 脑说不要节拍时全停:睡眠 / 锁屏 / 隐藏 / 勿扰 / 拖拽中(串门离家时照走) |
 | Mac | `DndMonitor` 全屏与放音检查 | 3 秒 | 不挂起(鸟睡眠 / 隐藏时在检查内部跳过) |
 | Mac | `WatchdogService` | 15 秒 | 不挂起 |
 | Mac | 天气刷新 / 更新检查 / 局域网心跳 | 30 分钟 / 24 小时 / 5 秒 | 功能关闭时不运行 |
@@ -321,21 +359,30 @@ idle / walk / fly / hover / dive / fly_fish / eat / sing / watch / sun / sleep /
 - **`screencapture` 被屏幕录制权限挡**(报 `could not create image from display`)。验证窗口外观用快照:
   设环境变量 `KF_SNAPSHOT=1` 直接跑二进制,App 会用 `cacheDisplay` 自渲染视图到 `/tmp/kf_snapshot.png`,
   并把窗口 / 屏幕坐标写到 `/tmp/kf_debug.log`。代码在 `KingfisherPetApp.writeDebugSnapshot`。
+- **行为不对劲,先看追踪**:`KF_TRACE=1` 启动,日志里脑进出的每条事件 / 命令、节拍开关各一行;
+  `.venv/bin/python tools/check_trace.py /tmp/kf_debug.log <起始行>` 回放对账(移动是否连续、落点是否在屏内)。
 - **移动项目目录后 SwiftPM 报 module cache 旧路径错**:`rm -rf .build` 再 `./build.sh`。缓存里含绝对路径。
 - **`build.sh` 必须从仓库根执行**:在其他目录下 `cd` 滑掉时它会静默失败,拿旧包继续测会出假绿。
   跑完确认末尾有 `完成:` 回显。
 
-## 如何加新行为(两端都要改)
+## 如何加新行为
+
+行为写在脑里一次,两个壳各自接"怎么演"。(WP4 之前 Windows 还没接脑,见下面第 5 步的过渡办法。)
 
 1. **素材**:在 `tools/gen_sprites.py` 加新帧(新状态序列),重跑生成 png,更新 `sprites.json` 的 `sequences` / `fps`。
-2. **macOS**:`Behavior` 加 `startXxx()`——参考 `startWalk()` / `startFly()`:
-   先 `beginAction()`(代际 +1)→ `enter("xxx")` 切动画 → `animateWindow(to:duration:done:)` 移动窗口 → 完成后回 `idle` 并 `scheduleThink()`。
-   要朝向就设 `view?.facingRight`。要菜单触发,在 `AppDelegate.configureStatusItem()` 加菜单项 + `@objc` 方法。
-3. **Windows**:`src/behavior.ts` 加同名函数(同样走 `beginAction` / `gen` 代际与 busy 标记);
-   菜单项在 `src-tauri/src/lib.rs` 的 `build_menu` 里加(id 会经 `menu` 事件透传到 `main.ts`,在 `listen("menu")` 里路由);
-   涉及特效就在 `src/effects.ts` 发事件、`poop.html` 里画。
-4. **纯逻辑**(时长、权重、冷却、判定)抽成纯函数:Windows 放 `.mjs` 并加进 `package.json` 的测试清单,Mac 写成 `public static` 并在 `kf-tests` 加同口径用例。
-5. **文案**:Mac 进 `Language.swift` 的中英两份字典;Windows 托盘文案在 `build_menu` 的 `t(zh, en)`,页面文案在各 html 的 `applyLang`。
+2. **脑**(`kf-core/src/brain/`):`types.rs` 的 `Anim` **末尾追加**新序列;`act.rs` 加 `start_xxx()`,参考 `start_watch()`(原地动作)
+   或 `start_dart()`(移动动作):先 `begin_action()`,再 `enter(Anim::Xxx)`;要等一下再做下一阶段用 `hold(秒数, HoldNext::…)`
+   (续体在 `mod.rs` 的 `HoldNext` / `MoveNext` 里加一枚,`on_hold` / `on_move_done` 是穷尽匹配,编译器会逼着补);
+   要进 think 的权重带改 `think()`。然后在 `tests/brain_sim.rs` 加一条"能触发、能走完、走完回到 idle"的覆盖测试。
+3. **新命令**(只有当壳需要做一件脑还不会说的事时):`cmd.rs` 的 `Command` 加变体 → `ffi.rs` 加编码 + `kf_core.h` 同步
+   (`bash tools/check_ffi.sh` 核对)→ Mac 的 `KFCore.swift` 加 Swift 枚举与解码 → 执行器 `Behavior.execute` 里接上。
+   现有命令够用就什么都不用加(Mac 侧自动生效)。
+4. **菜单触发**:`cmd.rs` 的 `MenuAction` / `DevAction` 末尾追加 → Mac 在 `AppDelegate.configureStatusItem()` 加菜单项,
+   调 `behavior` 上对应的一行入口(形如 `send(.menu(.xxx))`);测试菜单同理走 `devTrigger`。
+5. **Windows**(WP4 之前的过渡办法):`src/behavior.ts` 加同名函数(同样走 `beginAction` / `gen` 代际与 busy 标记);
+   菜单项在 `src-tauri/src/lib.rs` 的 `build_menu` 里加;涉及特效就在 `src/effects.ts` 发事件、`poop.html` 里画。
+   WP4 之后这一步变成"在 Rust 执行器里接新命令",和 Mac 的第 3 步对称。
+6. **文案**:Mac 进 `Language.swift` 的中英两份字典;Windows 托盘文案在 `build_menu` 的 `t(zh, en)`,页面文案在各 html 的 `applyLang`。
 
 ## 发布
 

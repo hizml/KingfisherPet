@@ -118,18 +118,21 @@ python3 -m venv .venv && .venv/bin/pip install pillow
 KingfisherPet/
 ├── Package.swift                  # SwiftPM:核心库 + 应用薄壳 + 单测 runner
 ├── build.sh                       # Mac:编译 + 打包 .app + 签名 + 启动
+├── kf-core/                       # 两端共享的 Rust 核心:行为状态机"脑" + 昼夜节律 / 天气映射 / 成长 / 局域网协议
 ├── CLAUDE.md                      # 给 AI 协作者的入口:不变量与承重知识
 ├── docs/                          # 开发备忘 / 决策 / 踩坑 / 测试 / 验收 / 待办
 ├── tools/
 │   ├── gen_sprites.py             # 生成 6 主题 sprite / sprites.json / colors.json / 4 种叫声
+│   ├── core.sh / check_ffi.sh     # 编 kf-core 静态库 / 核对 C ABI 头文件
 │   ├── run_tests.sh               # Mac 场景回归
+│   ├── check_trace.py             # 行为追踪对账(移动连续、落点在屏内)
 │   └── render_smoke.sh            # Windows 页面渲染冒烟
 ├── Resources/
 │   ├── Sprites/<theme>/           # 各主题:各状态帧 png + sprites.json + colors.json(6 个子目录)
 │   └── peep_0..3.wav              # 4 种啾鸣音效
 ├── Sources/
 │   ├── KingfisherPet/main.swift   # 入口薄壳
-│   └── KingfisherPetCore/         # 全部实现:AppDelegate、Behavior 状态机、PetView、
+│   └── KingfisherPetCore/         # 全部实现:AppDelegate、Behavior 执行器(行为判断在 kf-core 的"脑"里)、PetView、
 │                                 #   SpriteLibrary、Settings、Effects 与四个覆盖层、
 │                                 #   WeatherService / DayRhythm / Growth、LanBirds、
 │                                 #   UpdateService / KFDialog、DndMonitor、WatchdogService …
