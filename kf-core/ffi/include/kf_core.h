@@ -148,6 +148,150 @@ char *kf_lan_visitor_theme(const char *candidate, const char *local);
 /* 机器指纹哈希(FNV-1a 64,16 位十六进制)。用 kf_string_free 释放。 */
 char *kf_lan_machine_hash(const char *source);
 
+/* ---- 脑(行为状态机)----
+ *
+ * 驱动方式:壳报告事件 kf_brain_event / 按节拍推进 kf_brain_tick,每次调用后用 kf_brain_take 取走命令再执行。
+ * 坐标一律"y 向下、原点在鸟所在屏左上角、单位逻辑点";KfPoint 表示鸟窗时指它的左上角。
+ * 枚举编码都是"声明顺序即协议",新增只能追加。
+ */
+
+typedef struct KfBrain KfBrain;
+
+typedef struct KfPoint { double x; double y; } KfPoint;
+typedef struct KfRect { double x; double y; double w; double h; } KfRect;
+typedef struct KfScreen { double w; double h; KfRect visible; } KfScreen;
+
+/* KfWorld.flags */
+enum { KF_SET_PECK_SCREEN = 1, KF_SET_LAN_ENABLED = 2, KF_SET_LAN_DUET = 4 };
+
+/* 平台事实快照。每次 event / tick 都要给。 */
+typedef struct KfWorld {
+    KfScreen screen;      /* 鸟所在屏:全屏尺寸 + 工作区 */
+    KfPoint origin;       /* 鸟窗当前左上角 */
+    KfPoint cursor;       /* 鼠标位置 */
+    int32_t hour;         /* 本地小时 0–23 */
+    int64_t today;        /* 本地日期序号(自 1970-01-01 起的天数,按本地时区) */
+    double activity;      /* 活跃度 0–1 */
+    double speed;         /* 动画速度 */
+    int32_t flags;        /* KF_SET_* */
+    int32_t has_perched;  /* 被跟踪窗口的矩形是否有效(0 = 没在跟踪 / 窗口没了) */
+    KfRect perched;       /* 被跟踪窗口的当前矩形 */
+} KfWorld;
+
+/* 事件种类 */
+enum {
+    KF_EV_LAUNCH = 0, KF_EV_CLICK, KF_EV_DRAG_BEGIN, KF_EV_DRAG_MOVE, KF_EV_DRAG_END, KF_EV_MENU, KF_EV_DEV,
+    KF_EV_PERCH_FOUND, KF_EV_OCCLUSION, KF_EV_VISITOR_SETTLED, KF_EV_WEATHER, KF_EV_USER_AWAY, KF_EV_USER_BACK,
+    KF_EV_DND, KF_EV_SCREEN_CHANGED, KF_EV_LAN_PEEP, KF_EV_LAN_VISIT, KF_EV_LAN_FISH, KF_EV_LAN_DEPART,
+    KF_EV_FORCE_IDLE
+};
+/* KF_EV_MENU 的 arg0 */
+enum { KF_MENU_CALL_OVER = 0, KF_MENU_FISH, KF_MENU_SING, KF_MENU_FEED, KF_MENU_PERCH, KF_MENU_PECK, KF_MENU_TOGGLE_VISIBILITY };
+/* KF_EV_DEV 的 arg0 */
+enum { KF_DEV_VISITOR = 0, KF_DEV_VISIT, KF_DEV_HATCH, KF_DEV_FORAGE, KF_DEV_HIDE, KF_DEV_SHAKE, KF_DEV_SHIVER,
+       KF_DEV_PUFF, KF_DEV_SLEEP, KF_DEV_SUN, KF_DEV_POOP, KF_DEV_FISH, KF_DEV_FEED };
+/* 动画码(KF_CMD_ANIM 的 code) */
+enum { KF_ANIM_IDLE = 0, KF_ANIM_WALK, KF_ANIM_FLY, KF_ANIM_HOVER, KF_ANIM_DIVE, KF_ANIM_FLY_FISH, KF_ANIM_EAT,
+       KF_ANIM_SING, KF_ANIM_WATCH, KF_ANIM_SUN, KF_ANIM_SLEEP, KF_ANIM_HAPPY, KF_ANIM_EGG, KF_ANIM_DEAD,
+       KF_ANIM_POOP, KF_ANIM_PECK, KF_ANIM_HIDE, KF_ANIM_SHAKE, KF_ANIM_PUFF, KF_ANIM_SHIVER, KF_ANIM_FORAGE };
+
+/* 事件:一个够装所有种类的扁平结构,各字段按种类取义(不用到的忽略)。 */
+typedef struct KfEvent {
+    int32_t kind;
+    int32_t arg0;          /* MENU / DEV:动作码 */
+    int32_t flag0;         /* LAUNCH:有记住的位置;USER_AWAY:系统睡眠;DND:进入;VISITOR_SETTLED:是邻居串门;
+                              PERCH_FOUND:有窗口;OCCLUSION:前面有窗口;WEATHER:有快照 */
+    int32_t flag1;         /* DND:鸟显示着才恢复;DRAG_END:表面是窗口;WEATHER:热 */
+    int32_t flag2;         /* DRAG_END:悬空;WEATHER:冷 */
+    int32_t weather_main;  /* WEATHER:主档编码(同 kf_weather_* 的档位码) */
+    int32_t n_alerts;      /* WEATHER:预警个数(最多记 8 个) */
+    uint32_t token;        /* PERCH_FOUND / OCCLUSION:回答的是哪个查询 */
+    uint64_t win;          /* DRAG_END:表面窗口;PERCH_FOUND:窗口 */
+    uint64_t win1;         /* OCCLUSION:最前面的窗口 */
+    KfPoint p0;            /* LAUNCH:记住的位置;DRAG_MOVE / DRAG_END:鸟窗左上角;OCCLUSION:查询点 */
+    KfPoint p1;
+    double d0;             /* DRAG_END:离脚最近的可踩表面的 y */
+    double d1;
+    KfRect rect;           /* DRAG_END / PERCH_FOUND:窗口矩形 */
+    int64_t alerts[8];     /* WEATHER:预警 ID 的哈希 */
+    const char *text0;     /* LAN_VISIT / LAN_FISH:邻居代号;LAN_VISIT 的皮肤在 text1。可为 NULL。 */
+    const char *text1;
+} KfEvent;
+
+typedef struct KfGrowth {
+    int64_t intimacy;
+    int64_t hatch_count;
+    int64_t last_feed_ms;  /* has_feed 为 0 时无意义 */
+    int64_t last_pet_ms;   /* has_pet 为 0 时无意义 */
+    int64_t day;           /* 本地日期序号 */
+    int64_t day_gain;      /* 当日已获取 */
+    int32_t has_feed;
+    int32_t has_pet;
+} KfGrowth;
+
+/* 命令种类 */
+enum {
+    KF_CMD_MOVE = 0, KF_CMD_TELEPORT, KF_CMD_CANCEL_MOVE, KF_CMD_ANIM, KF_CMD_FACE, KF_CMD_SOUND, KF_CMD_STOP_SOUNDS,
+    KF_CMD_MUTE, KF_CMD_EFFECT, KF_CMD_DROP_POOP, KF_CMD_PECK_CRACK, KF_CMD_BRANCH_SHOW, KF_CMD_TRACK_WINDOW,
+    KF_CMD_QUERY_PERCH, KF_CMD_QUERY_OCCLUSION, KF_CMD_CUE, KF_CMD_GROWTH, KF_CMD_LAN_SEND_PEEP, KF_CMD_VISITOR,
+    KF_CMD_TOAST, KF_CMD_LOG
+};
+/* KF_CMD_EFFECT 的 code */
+enum { KF_FX_SPLASH = 0, KF_FX_DROPLETS, KF_FX_RAIN, KF_FX_SNOW, KF_FX_SUN, KF_FX_NOTES, KF_FX_MOOD, KF_FX_ZZZ, KF_FX_ZZZ_CLEAR };
+/* KF_FX_MOOD 的 arg */
+enum { KF_MOOD_SNOWFLAKE = 0, KF_MOOD_ANGER };
+/* KF_CMD_CUE 的 code:成套的舞台指令,各壳按自己的窗口体系实现,两端逐条对应 */
+enum { KF_CUE_HATCH = 0, KF_CUE_RETURN, KF_CUE_HIDDEN, KF_CUE_AWAY, KF_CUE_DND_ENTER, KF_CUE_DND_EXIT, KF_CUE_RESUME_FRAMES };
+/* KF_CMD_VISITOR 的 code */
+enum { KF_VISITOR_PASS = 0, KF_VISITOR_EGG_WOBBLE, KF_VISITOR_CHILD_FLIGHT };
+/* KF_CMD_TOAST 的 code */
+enum { KF_TOAST_VISIT = 0, KF_TOAST_FISH_GIFT };
+/* kf_brain_flags 的位 */
+enum {
+    KF_FLAG_ON_SCREEN = 1, KF_FLAG_USER_SLEEPING = 2, KF_FLAG_DND = 4, KF_FLAG_BUSY = 8, KF_FLAG_RESTING = 16,
+    KF_FLAG_DRAGGING = 32, KF_FLAG_ON_WINDOW = 64, KF_FLAG_FACING_RIGHT = 128, KF_FLAG_MOVING = 256,
+    /* 脑现在需要壳给它节拍;false 时壳应停掉执行器定时器(零空转)。每次处理完命令后查一次。 */
+    KF_FLAG_WANTS_TICK = 512
+};
+
+typedef struct KfCommand {
+    int32_t kind;
+    int32_t code;          /* ANIM:动画码;EFFECT:特效码;CUE:舞台码;VISITOR:演出码;TOAST:气泡码;MUTE:是否静音;FACE:是否朝右 */
+    int32_t arg;           /* MOVE:轨迹(0 直线 / 1 飞行);EFFECT:Mood 码 */
+    uint32_t token;        /* QUERY_*:回答时原样带回 */
+    int32_t has_win;       /* TRACK_WINDOW:是否有窗口(0 = 停止跟踪) */
+    uint64_t win;          /* TRACK_WINDOW:窗口 */
+    KfPoint from;          /* MOVE:起点 */
+    KfPoint at;            /* MOVE:终点;TELEPORT:目标;其余特效 / 排泄 / 裂纹 / 树枝 / 蛋:位置;
+                              NOTES:相对鸟窗左上角的偏移;QUERY_OCCLUSION:查询点 */
+    int64_t dur_ms;        /* MOVE:时长(已按动画速度缩放);SUN:时长 */
+    KfGrowth growth;       /* GROWTH:成长状态 */
+    char name[48];         /* VISITOR / TOAST:邻居代号(UTF-8,NUL 填充;空 = 无) */
+    char theme[40];        /* VISITOR:对方皮肤(空 = 用本机) */
+    const char *log;       /* LOG:静态串,不释放 */
+} KfCommand;
+
+/* 建一个脑;用完 kf_brain_free 释放。 */
+KfBrain *kf_brain_new(uint64_t seed);
+void kf_brain_free(KfBrain *brain);
+
+/* 喂一个事件。返回 1 = 已处理,0 = 种类或参数不认识(已忽略)。 */
+int32_t kf_brain_event(KfBrain *brain, const KfEvent *ev, int64_t now_ms, const KfWorld *world);
+/* 推进一格。 */
+void kf_brain_tick(KfBrain *brain, int64_t now_ms, const KfWorld *world);
+/* 取走命令:最多写 cap 条到 buf,返回写入条数,剩下的留到下次。buf 为 NULL 时只返回目前攒了多少条。 */
+int32_t kf_brain_take(KfBrain *brain, KfCommand *buf, int32_t cap);
+
+KfGrowth kf_brain_growth(const KfBrain *brain);
+void kf_brain_set_growth(KfBrain *brain, const KfGrowth *g);            /* 启动前灌入持久化状态 */
+void kf_brain_override_growth(KfBrain *brain, const KfGrowth *g);       /* 直接改写(开发测试菜单) */
+int64_t kf_brain_growth_add(KfBrain *brain, int64_t n, int32_t bypass); /* 直接加分;返回实际生效分 */
+int32_t kf_brain_anim(const KfBrain *brain);                             /* 当前动画码 */
+int32_t kf_brain_flags(const KfBrain *brain);                            /* KF_FLAG_* 的按位或 */
+
+/* 移动轨迹上进度 t 对应的位置:壳按帧调用它插值(path 0 = 直线,1 = 飞行)。t ≥ 1 精确返回终点。 */
+KfPoint kf_path_point(KfPoint from, KfPoint to, int32_t path, int64_t dur_ms, double t);
+
 #ifdef __cplusplus
 }
 #endif

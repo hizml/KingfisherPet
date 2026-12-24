@@ -90,7 +90,7 @@ pub fn menu_title(intimacy: i64, hatch_count: i64, zh: bool) -> String {
 
 /// 成长状态(持久化由壳负责;这里只做状态转移)。
 ///
-/// `day_stamp` 是本地日期 `YYYY-MM-DD`,由壳按本地时区提供——核心不看系统时钟,测试里可任意指定。
+/// `day` 是本地日期序号(自 1970-01-01 起的天数,按本地时区算),由壳提供——核心不看系统时钟,测试里可任意指定。
 #[derive(Debug, Clone, PartialEq)]
 pub struct GrowthState {
     /// 亲密度 0–100(钳制)
@@ -99,7 +99,7 @@ pub struct GrowthState {
     pub hatch_count: i64,
     pub last_feed_ms: Option<i64>,
     pub last_pet_ms: Option<i64>,
-    pub day_stamp: String,
+    pub day: i64,
     pub day_gain: i64,
 }
 
@@ -109,7 +109,7 @@ impl GrowthState {
         hatch_count: i64,
         last_feed_ms: Option<i64>,
         last_pet_ms: Option<i64>,
-        day_stamp: impl Into<String>,
+        day: i64,
         day_gain: i64,
     ) -> GrowthState {
         GrowthState {
@@ -117,7 +117,7 @@ impl GrowthState {
             hatch_count: hatch_count.max(0),
             last_feed_ms,
             last_pet_ms,
-            day_stamp: day_stamp.into(),
+            day,
             day_gain: day_gain.max(0),
         }
     }
@@ -138,7 +138,8 @@ impl GrowthState {
     }
 
     /// 加分(统一入口)。返回实际生效分(0 = 被每日上限挡住或申请无效)。
-    pub fn add(&mut self, n: i64, bypass_daily_cap: bool, today: &str) -> i64 {
+    /// `today` 是本地日期序号(见结构体文档);跨天时每日获取量清零。
+    pub fn add(&mut self, n: i64, bypass_daily_cap: bool, today: i64) -> i64 {
         if n <= 0 {
             return 0;
         }
@@ -146,8 +147,8 @@ impl GrowthState {
         let effective = if bypass_daily_cap {
             n
         } else {
-            if today != self.day_stamp {
-                self.day_stamp = today.to_string();
+            if today != self.day {
+                self.day = today;
                 self.day_gain = 0;
             }
             let e = cap_effective(n, self.day_gain);
@@ -189,20 +190,20 @@ mod tests {
 
     #[test]
     fn full_life_cycle_from_stranger_to_hatch() {
-        let mut g = GrowthState::new(0, 0, None, None, "2026-12-23", 0);
+        let mut g = GrowthState::new(0, 0, None, None, 20_000, 0);
         assert_eq!(g.stage(), 0);
         // 当日最多 30
-        assert_eq!(g.add(100, false, "2026-12-23"), 30);
+        assert_eq!(g.add(100, false, 20_000), 30);
         assert_eq!(g.intimacy, 30);
-        assert_eq!(g.add(1, false, "2026-12-23"), 0);
+        assert_eq!(g.add(1, false, 20_000), 0);
         // 第二天继续
-        assert_eq!(g.add(100, false, "2026-12-24"), 30);
+        assert_eq!(g.add(100, false, 20_001), 30);
         // 喂鱼冷却
         assert!(g.feed_allowed(1_000_000));
         assert!(!g.feed_allowed(1_000_000 + 29 * 60_000));
         assert!(g.feed_allowed(1_000_000 + FEED_COOLDOWN_MS));
         // 测试菜单绕过日限直接拉满
-        g.add(1000, true, "2026-12-24");
+        g.add(1000, true, 20_001);
         assert_eq!(g.intimacy, 100);
         assert!(g.should_hatch());
         g.mark_hatched();

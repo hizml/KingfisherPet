@@ -8,6 +8,7 @@
 //! - 行为参数(时长 / 权重 / 冷却)保持原值;要改先改这里,两端自然一致。
 //! - 坐标系:y 向下、原点在鸟所在屏的左上角、单位是逻辑点(与贴图、Windows 一致);Mac 壳负责与 NS 坐标互转。
 
+pub mod brain;
 pub mod ffi;
 pub mod growth;
 pub mod lan;

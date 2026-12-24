@@ -485,22 +485,26 @@ fn win_lan_clean_theme() {
     assert_eq!(lan::clean_theme(""), "");
 }
 
-// ── 顺手补的:Mac 侧 GrowthState 状态机口径(kf-tests「成长系统」节的内核)──
+// ── 成长状态机(GrowthState)的口径:日期是本地日期序号,由壳给,核心不看系统时钟 ──
 
 #[test]
 fn mac_growth_state_machine() {
-    let mut g = GrowthState::new(95, 0, None, None, "2026-12-23", 0);
-    assert_eq!(g.add(8, true, "2026-12-23"), 5); // 95+8 钳到 100,生效 5
-    assert_eq!(g.intimacy, 100);
+    let today = 20_741; // 2026-12-23(自 1970-01-01 起的天数)
+    let tomorrow = today + 1;
+    let mut g = GrowthState::new(95, 0, None, None, today, 0);
+    assert_eq!(g.add(8, true, today), 5); // 95+8 钳到 100,生效 5;绕过日限的不计入每日获取量
+    assert_eq!((g.intimacy, g.day_gain), (100, 0));
     assert!(g.should_hatch());
     g.mark_hatched();
     assert_eq!((g.intimacy, g.hatch_count, g.should_hatch()), (40, 1, false));
     g.intimacy = 10;
-    let td = "2026-12-23";
-    assert_eq!(g.add(30, false, td), 30);
+    assert_eq!(g.add(30, false, today), 30);
     assert_eq!(g.intimacy, 40);
-    assert_eq!(g.add(5, false, td), 0);
-    assert_eq!(g.add(5, false, "2026-12-24"), 5);
+    assert_eq!(g.add(5, false, today), 0);
+    assert_eq!(g.day_gain, 30, "当日获取量要记在账上");
+    assert_eq!(g.add(5, false, tomorrow), 5, "跨天后每日上限重置");
+    assert_eq!(g.day_gain, 5);
+    assert_eq!(g.day, tomorrow, "跨天的第一次加分把日期翻到今天");
     assert_eq!(g.intimacy, 45);
     assert!(g.feed_allowed(1_000_000));                       // 首喂
     assert!(!g.feed_allowed(1_000_000 + 29 * 60_000));        // t+29min 拒绝
