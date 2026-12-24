@@ -4,7 +4,7 @@ import Foundation
 /// + 每日获取上限 + 满级孵化(可重复:孵化后回落「熟悉」再养成)。
 /// 纯逻辑与行为解耦:加分入口分散在点击/喂鱼/召唤/捕鱼/天气彩蛋;亲密度不改
 /// thinkBands 权重带(昼夜/天气双层公式已冻结进双端单测),只通过「主动来访概率」
-/// 影响互动频率。Windows 侧 growth.mjs 对称实现(同一公式同一用例口径)。
+/// 影响互动频率。纯逻辑(档位 / 冷却 / 每日上限 / 状态行文案)在 kf-core(Rust),两端共用同一份;本类只管持久化与通知。
 public final class Growth {
 
     public static let shared = Growth()
@@ -23,27 +23,13 @@ public final class Growth {
         case bonded = 5        // 100 缘定一生
 
         public static func of(intimacy: Int) -> Stage {
-            switch intimacy {
-            case ..<20: return .stranger
-            case ..<40: return .acquainted
-            case ..<60: return .familiar
-            case ..<80: return .close
-            case ..<100: return .intimate
-            default: return .bonded
-            }
+            Stage(rawValue: KFCore.stageOf(intimacy: intimacy)) ?? .stranger
         }
 
         /// 主动来访概率(think 每拍):亲密度影响互动频率的落点——
         /// 档位越高,鸟越会自己飞来看你一眼
         public var affectionChance: Double {
-            switch self {
-            case .stranger:  return 0
-            case .acquainted: return 0.004
-            case .familiar:  return 0.008
-            case .close:     return 0.012
-            case .intimate:  return 0.018
-            case .bonded:    return 0.025
-            }
+            KFCore.affectionChance(stage: rawValue)
         }
 
         public var langKey: String { "growth.stage.\(self)" }
@@ -95,15 +81,16 @@ public final class Growth {
     /// 每日获取上限(所有来源合计;跨自然日清零)。【可调】
     /// 老板实测反馈"几小时就满"——原口径点击无冷却+喂鱼 8/10min,狂点半天即 100。
     /// 现口径:点击 +1/60s 冷却、喂鱼 +5/30min、召唤 +1、自发捕鱼 +1,封顶 30/天 ≈ 3–4 天满。
-    public static let dailyCap = 30
+    public static var dailyCap: Int { KFCore.dailyCap }
 
     @discardableResult
     public func add(_ n: Int, bypassDailyCap: Bool = false, now: Date = Date()) -> Int {
         guard n > 0 else { return 0 }
         if !bypassDailyCap {
             rollDayIfNeeded(now: now)
-            if dayGain >= Self.dailyCap { return 0 }
-            let effective = min(n, Self.dailyCap - dayGain)
+            // 每日上限的生效分由 kf-core 算(与 Windows 共用同一口径)
+            let effective = KFCore.capEffective(n, dayGain: dayGain)
+            guard effective > 0 else { return 0 }
             dayGain += effective
             UserDefaults.standard.set(dayGain, forKey: Self.kDayGain)
             let before = intimacy
@@ -131,31 +118,27 @@ public final class Growth {
 
     // MARK: - 冷却(入参注入可测)
 
+    private static func ms(_ d: Date) -> Int64 { Int64((d.timeIntervalSince1970 * 1000).rounded()) }
+
     /// 喂鱼冷却 30 分钟,+5 分。【可调】原 10 分钟 +8 太快
-    public static let feedCooldown: TimeInterval = 30 * 60
-    public static let feedGain = 5
+    public static var feedCooldown: TimeInterval { TimeInterval(KFCore.feedCooldownMs) / 1000 }
+    public static var feedGain: Int { KFCore.feedGain }
 
     /// true=本次可喂(并占下冷却时刻);false=冷却中
     public func feedAllowed(now: Date = Date()) -> Bool {
-        if let last = UserDefaults.standard.object(forKey: Self.kLastFeedAt) as? Date,
-           now >= last,   // 评审 A9:时钟回拨(负 interval)不进冷却判定,否则回拨多久锁多久
-           now.timeIntervalSince(last) < Self.feedCooldown {
-            return false
-        }
+        let last = UserDefaults.standard.object(forKey: Self.kLastFeedAt) as? Date
+        guard KFCore.feedAllowed(nowMs: Self.ms(now), lastMs: last.map(Self.ms)) else { return false }
         UserDefaults.standard.set(now, forKey: Self.kLastFeedAt)
         return true
     }
 
     /// 抚摸(点击)冷却 60 秒(防狂点秒满)。【可调】
-    public static let petCooldown: TimeInterval = 60
+    public static var petCooldown: TimeInterval { TimeInterval(KFCore.petCooldownMs) / 1000 }
 
     /// true=本次点击计分(并占下冷却);false=冷却中
     public func petAllowed(now: Date = Date()) -> Bool {
-        if let last = UserDefaults.standard.object(forKey: Self.kLastPetAt) as? Date,
-           now >= last,
-           now.timeIntervalSince(last) < Self.petCooldown {
-            return false
-        }
+        let last = UserDefaults.standard.object(forKey: Self.kLastPetAt) as? Date
+        guard KFCore.petAllowed(nowMs: Self.ms(now), lastMs: last.map(Self.ms)) else { return false }
         UserDefaults.standard.set(now, forKey: Self.kLastPetAt)
         return true
     }

@@ -5,7 +5,7 @@ import QuartzCore
 /// 局域网小鸟(v1.7.0 串门批):Bonjour(_kingfisherpet._tcp)发现同网段的翡,
 /// TCP 换行 JSON 通信(HELLO/PEEP/VISIT/FISH/BUSY/BYE),纯本地零账号零服务器。
 /// 演出复用 VisitorService;陌生邻居首发消息必须本机确认(隐私红线)。
-/// Windows 侧对称实现(Rust mdns-sd + std TCP,协议同此)。
+/// 协议编解码与判定在 kf-core(Rust);Windows 侧的传输是 mdns-sd + std TCP,协议共用同一份。
 public final class LanBirds {
 
     static let shared = LanBirds()
@@ -22,28 +22,24 @@ public final class LanBirds {
         static let visitCooldown: TimeInterval = 30 * 60
         /// 随机代号:翠鸟-3F2A(4 位大写十六进制)。不暴露主机名/IP(隐私红线)
         public static func randomCodename() -> String {
-            let hex = String(format: "%04X", Int.random(in: 0...0xFFFF))
-            return "翠鸟-\(hex)"
+            KFCore.codename(UInt32.random(in: 0...0xFFFF))
         }
-        public static let types = ["HELLO", "PING", "PONG", "PEEP", "VISIT", "FISH", "BUSY", "BYE", "PAIR", "UNPAIR"]
+        public static let types = KFCore.lanTypes
 
         public static func encode(_ obj: [String: Any]) -> Data? {
-            guard JSONSerialization.isValidJSONObject(obj),
-                  let d = try? JSONSerialization.data(withJSONObject: obj) else { return nil }
-            return d.count + 1 <= maxLine ? d + Data([0x0A]) : nil
+            // 先按"整个字典"量一次长度:协议外的键值超限同样拒发(与旧实现同契约);
+            // 真正的编码与字段级上限由 kf-core 负责
+            guard let raw = try? JSONSerialization.data(withJSONObject: obj),
+                  raw.count + 1 <= maxLine else { return nil }
+            func str(_ k: String) -> String { obj[k] as? String ?? "" }
+            return KFCore.lanEncode(kind: str("t"), name: str("name"), mid: str("mid"),
+                                    token: str("token"), theme: str("theme")).map { Data($0.utf8) }
         }
 
         /// 解析一行:超长/坏 JSON/版本不认识/类型不在白名单 → nil(调用方静默丢弃)
         public static func decode(_ line: String) -> (type: String, v: Int, name: String, mid: String, token: String, theme: String)? {
-            guard line.count <= maxLine,
-                  let d = line.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                  let type = obj["t"] as? String,
-                  types.contains(type),
-                  let v = obj["v"] as? Int, v == protoVersion else { return nil }
-            return (type, v, obj["name"] as? String ?? "", obj["mid"] as? String ?? "",
-                obj["token"] as? String ?? "",   // 身份令牌(冒名防线)
-                obj["theme"] as? String ?? "")   // 对方皮肤(HELLO 携带;串门访客穿它——老板令)
+            guard let m = KFCore.lanDecode(line) else { return nil }
+            return (m.type, protoVersion, m.name, m.mid, m.token, m.theme)
         }
 
         /// 机器指纹:IOPlatformUUID 哈希取 16 位十六进制(稳定/不可逆,不广播原始 UUID)。
@@ -57,9 +53,7 @@ public final class LanBirds {
                     let s = cf as? String else { return "mac-unknown" }
                 return s
             }()
-            var h: UInt64 = 0xcbf29ce484222325
-            for b in uuid.utf8 { h = (h ^ UInt64(b)) &* 0x100000001b3 }
-            return String(format: "%016llx", h)
+            return KFCore.machineHash(uuid)
         }
     }
 
@@ -161,9 +155,7 @@ public final class LanBirds {
     /// 串门冷却剩余分钟(纯函数,0=可串/过期;剩不足 1 分按 1 计)。
     /// 曾用 max(1,…) 永远 ≥1:过期后菜单永远挂着「冷却 1 分」、从未串过的也显示 1(Win 同款病同日修)
     public static func visitCdMinutes(elapsed: TimeInterval) -> Int {
-        let remain = Lan.visitCooldown - elapsed
-        guard remain > 0 else { return 0 }
-        return max(1, Int(ceil(remain / 60)))
+        Int(KFCore.visitCdMinutes(elapsed: elapsed))
     }
     /// 串门冷却剩余分钟(0=可串;反馈文案用——老板两连撞冷却,只说"冷却中"等于没说)
     func visitCooldownRemainingMinutes(_ name: String) -> Int {
@@ -173,14 +165,14 @@ public final class LanBirds {
 
     /// 对唱应答冷却判定(纯函数,每邻居 10s:恶意刷叫防线的轻量修法)
     public static func answerCdOk(last: TimeInterval?, now: TimeInterval) -> Bool {
-        guard let last else { return true }
-        return now - last >= 10
+        KFCore.answerCdOk(nowMs: Int64((now * 1000).rounded()),
+                          lastMs: last.map { Int64(($0 * 1000).rounded()) })
     }
 
-    /// 访客皮肤白名单(纯函数;与 Win shared.mjs LAN_THEMES 同口径):
+    /// 访客皮肤白名单(纯函数,实现在 kf-core):
     /// 只认六主题 id,空/未知回退本机(访客穿自己的皮肤——老板令)
     public static func guestThemeValid(_ theme: String) -> Bool {
-        !theme.isEmpty && SpriteLibrary.themes.contains { $0.id == theme }
+        KFCore.themeValid(theme)
     }
 
     // MARK: - 生命周期

@@ -95,18 +95,7 @@ final public class UpdateService {
     /// 之前是严格不等(latest != "v"+cur)——本地比线上新(预发布/线上回滚)会误报"发现新版本"
     /// (N5105 实机验证时实锤:装 63 线上 59 仍提示更新)。解析失败按"不更新"保守处理。
     public static func isNewer(_ tag: String, than current: String) -> Bool {
-        func parts(_ s: String) -> [Int] {
-            s.dropFirst(s.hasPrefix("v") ? 1 : 0)
-                .split(separator: ".").prefix(4)
-                .map { Int($0) ?? 0 }
-        }
-        let a = parts(tag), b = parts(current)
-        for i in 0..<max(a.count, b.count) {
-            let x = i < a.count ? a[i] : 0
-            let y = i < b.count ? b[i] : 0
-            if x != y { return x > y }
-        }
-        return false
+        KFCore.isNewer(tag, than: current)
     }
 
     /// 拉最新版:(tag, mac 资产 SHA256)。digest 是评审 A1 的完整性第二道防线
