@@ -18,24 +18,25 @@
 
 ### 已知可清理项(2026-12-23 文档对账时发现,均不影响功能)
 
-- [ ] `windows/src-tauri/tauri.conf.json` 的 CSP 仍放行 `https://ipapi.co`——IP 定位 v1.7.15 已移除,可删
-- [ ] `windows/src/weathersvc.ts` 的定位段注释仍写"留空 → ipapi.co IP 粗定位",与实现不符
-- [ ] Z 序收敛重复:JS 看门狗每 5 秒、Rust 系统环每 2 秒各调一次 `assert_z_cmd`,可以只留 Rust 侧
+(前三项——CSP 里的 `ipapi.co`、`weathersvc.ts` 的过期注释、JS 与 Rust 重复的 Z 序收敛——已随 WP4 的 Windows 壳重写在 2026-12-25 清掉。)
+
 - [ ] `ProgressWin.swift` 只剩测试菜单的样例在用(生产更新流程已改为 `KFDialog` 同窗进度),可评估并入测试菜单或删除
-- [ ] `lib.rs` 两处格式瑕疵:`set_lan_menu` 的文档注释重复了一遍;`tray_pin_guidance` 的 `}` 与 `#[cfg(not(windows))]` 挤在同一行
 
 ### 结构性(2026-12-23 全项目评估后确定的方向,逐项开工)
 
 - [ ] **抽脑**:把与平台无关的决策逻辑(行为状态机、昼夜节律、天气映射、亲密度、局域网协议、版本比较)
       收进一个 Rust crate,两端只留壳。
-      动机:同一颗脑现在手写了两遍(`Behavior.swift` 1376 行 / `behavior.ts` 1272 行),一个功能修两遍、Windows 侧漏修成为常态;
+      动机:同一颗脑当时手写了两遍(`Behavior.swift` 1376 行 / `behavior.ts` 1272 行),一个功能修两遍、Windows 侧漏修成为常态;
       状态机本体两端都没有单元测试,抽成"事件进、命令出"的纯逻辑后才能做无头模拟测试。
-      进度(2026-12-24):WP0 地基、WP1 纯函数、WP2 脑与模拟器、WP3 Mac 壳都已完成——Mac 端整体接上了脑
-      (`Behavior.swift` 从状态机改成了执行器),核心 117 条 + Mac 单测 172 条 + 场景回归 7 项(带追踪对账)全过。
+      进度(2026-12-25):WP0 地基、WP1 纯函数、WP2 脑与模拟器、WP3 Mac 壳、WP4 Windows 壳的代码都已完成——两端整体接上了脑
+      (`Behavior.swift` 从状态机改成了执行器;Windows 的 `behavior.ts` 删掉,换成 Rust 壳线程)。核心 117 条 + Mac 单测 172 条 +
+      场景回归 7 项(带追踪对账)+ Windows 壳 85 条 + 页面测试 13 条 + 渲染冒烟全过。
       设计稿与实测记录见 [PLAN-kf-core.md](PLAN-kf-core.md)。未做:
       - [ ] **Mac 人工验收**:拖拽与吸附、停到真实窗口上跟随、多屏、串门、观感、常驻 CPU 与旧版对比——
             自动化都在锁屏会话里跑的,只验了日志,没人看过画面
-      - [ ] WP4 Windows 壳(接脑之前,改行为要同时改 `behavior.ts`)
+      - [ ] **Windows 真机验收**:整个 Rust 壳还没在真 Windows 上跑过(N5105 离线)。上线后按 [TESTING.md](TESTING.md)
+            「Windows 真机」的七步过;在此之前不发 Windows 版
+      - [ ] WP5 美术:v2 三款样稿待选风格
       - [ ] 产品待拍板:启动时若天气预警生效中,"预警首现"彩蛋会在破壳 0.15 秒后把鸟拉去躲雨(原实现相同)——
             要不要改成"首个快照只建基线、不触发彩蛋"
 - [ ] **Windows 可交互测试环境(用 N5105 小主机,已拍板)**:让它常驻一个桌面会话,并配一条截图回传,让 Windows 侧的改动能被看见。

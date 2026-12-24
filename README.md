@@ -126,9 +126,9 @@ KingfisherPet/
 │   ├── core.sh / check_ffi.sh     # 编 kf-core 静态库 / 核对 C ABI 头文件
 │   ├── run_tests.sh               # Mac 场景回归
 │   ├── check_trace.py             # 行为追踪对账(移动连续、落点在屏内)
-│   └── render_smoke.sh            # Windows 页面渲染冒烟
+│   └── render_smoke.sh / .py / _stub.js   # Windows 页面渲染冒烟(headless Chrome;给页面注入 Tauri 桩)
 ├── Resources/
-│   ├── Sprites/<theme>/           # 各主题:各状态帧 png + sprites.json + colors.json(6 个子目录)
+│   ├── Sprites/<theme>/           # 各主题:各状态帧 png + sprites.json + colors.json + hit.bin 点击实体格(6 个子目录)
 │   └── peep_0..3.wav              # 4 种啾鸣音效
 ├── Sources/
 │   ├── KingfisherPet/main.swift   # 入口薄壳
@@ -139,9 +139,9 @@ KingfisherPet/
 ├── Tests/KingfisherPetTests/      # Mac 纯逻辑单测
 └── windows/                       # Windows 版(Tauri 2)
     ├── index.html / poop.html / crack.html / settings.html / update.html   # 五个窗口
-    ├── src/                       # 前端:行为状态机、渲染、点击穿透、各服务
-    ├── tests/                     # Windows 纯逻辑单测
-    └── src-tauri/                 # Rust 后端:托盘、Win32 窗口与系统状态、局域网、看门狗
+    ├── src/                       # 页面:主窗渲染器、叫声、日志(没有任何行为与状态)
+    ├── tests/                     # 页面边界测试 + Rust↔页面契约测试
+    └── src-tauri/                 # Rust 壳:脑的执行器(拖拽 / 点击命中 / 持久化 / 天气)、托盘、Win32、局域网、看门狗
 ```
 
 ## 技术要点
@@ -158,7 +158,8 @@ KingfisherPet/
 
 ## Windows
 
-Windows 版是 Tauri 2 移植(`windows/`),行为与 Mac 版对齐:走 / 飞 / 捕鱼 / 睡眠 / 屎物理 / 裂纹 / 六种主题 / 天气联动 / 成长 / 局域网小鸟 / 托盘菜单 / 锁屏检测 / 勿扰模式 / 应用内自动更新。托盘菜单比 Mac 多一个「主题」子菜单,语言切换在设置窗里。安装包由 CI 产出;本地开发与调试见 [`docs/DEV_NOTES.md`](docs/DEV_NOTES.md)。
+Windows 版是 Tauri 2 移植(`windows/`),行为与 Mac 版对齐:走 / 飞 / 捕鱼 / 睡眠 / 屎物理 / 裂纹 / 六种主题 / 天气联动 / 成长 / 局域网小鸟 / 托盘菜单 / 锁屏检测 / 勿扰模式 / 应用内自动更新。托盘菜单比 Mac 多一个「主题」子菜单,语言切换在设置窗里。两端共用 kf-core 里同一颗"脑",Windows 这边由 Rust 壳演出来,页面只渲染。
+安装包由 CI 产出;本地开发与调试见 [`docs/DEV_NOTES.md`](docs/DEV_NOTES.md)。
 
 ## 稳健性
 
@@ -298,7 +299,7 @@ Output: `build/KingfisherPet.app` — double-click or `open`. Signing picks the 
 
 ## Windows
 
-A Tauri 2 port lives in `windows/`, behavior-aligned with the Mac version: walking / flying / fishing / sleep / poop physics / cracks / six themes / weather link / bonding / LAN Birds / tray menu / lock-screen detection / DND / in-app auto update. The tray has one extra "Theme" submenu compared with Mac, and the language switch lives in the Settings window. Installers are produced by CI; for local development and debugging see [`docs/DEV_NOTES.md`](docs/DEV_NOTES.md).
+A Tauri 2 port lives in `windows/`, behavior-aligned with the Mac version: walking / flying / fishing / sleep / poop physics / cracks / six themes / weather link / bonding / LAN Birds / tray menu / lock-screen detection / DND / in-app auto update. The tray has one extra "Theme" submenu compared with Mac, and the language switch lives in the Settings window. Both platforms share the same behavior "brain" in `kf-core`; on Windows a Rust shell performs it and the webviews only render. Installers are produced by CI; for local development and debugging see [`docs/DEV_NOTES.md`](docs/DEV_NOTES.md).
 
 ## Robustness
 

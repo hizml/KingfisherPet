@@ -87,9 +87,29 @@
 - **同名 `.ts` / `.mjs` 歧义**:`import from "./x"` 在 `x.ts` 与 `x.mjs` 并存时 vite 解析到 `.mjs`。纯函数放 `.mjs` 供 node --test 直测时,服务层文件命名 `*svc.ts`。
 - **CSS `hidden` 属性被类样式压过**:`.wxrow { display: flex }` 让 `hidden` 失效。全局补 `[hidden] { display: none !important }`。
 - **逐像素点击穿透**:`setIgnoreCursorEvents(true)` 后 webview 收不到任何 `mousemove`(Tauri #6164)。做法是轮询全局光标位置
-  (Rust `GetCursorPos`),窗口原点与缩放走同步缓存(零 IPC),换算到本地坐标查当前帧的 alpha。
+  (Rust `GetCursorPos`),换算到本地坐标查实体格。实体格(`Sprites/<theme>/hit.bin`,80×80)由 `tools/gen_sprites.py` 随帧生成、
+  **编译期 `include_bytes!` 嵌进二进制**(`shell/masks.rs`)——Rust 不解码 PNG,而前端资源在生产包里是嵌进程序的,运行时磁盘上没有可读的文件
+  (开发时读得到,装好之后读不到,"开发对、发布坏")。
 - **不要用 Tauri 原生 `startDragging`**:那是 Win32 模态移动循环,窗口直接跟鼠标走,只能事后追着纠正,永远堵不住出界。
-  用 Pointer Events + 指针捕获,每次移动先钳到允许范围再落位。
+  现在拖拽整个在 Rust 壳里(`GetAsyncKeyState` 轮询左键 + 光标,`shell/input.rs`),页面是穿透的、不参与。
+- **`app.emit` 是广播,会落到每一个 WebView 里**(主窗、两个舞台、设置窗、弹窗),不只是发件人以为的那个窗口。
+  发给某个窗口用 `emit_to`;两个舞台都监听同名事件时(握手时的 `stage-origin`),广播会让先就绪的被后到的改写。
+- **舞台窗的建窗与握手是异步的**(几百毫秒),这期间发往舞台的事件直接丢。发完就记进"已发"缓存的话,那一帧永远补不回来
+  (2026-12-25:启动那一拍的阴影发给了还不存在的舞台并记了缓存,鸟不动就永远没阴影;裂纹的第一次啄击也被丢掉,
+  而旧实现是等握手完才发的)。就绪之前不记缓存,或把事件记下来等就绪后补发。
+- **不在 Tauri 里打开页面时 `invoke` / `listen` 是同步抛的**(直接用浏览器开 `dist`),`.catch(() => …)` 接不住,整页脚本当场死。
+  页面里的命令调用包成 `Promise.resolve().then(() => invoke(...)).catch(...)`;`.html` 里别用顶层 `await invoke(...)`。
+  要在 headless 里测"离开 Tauri 一步走不了"的页面(主窗、舞台),注入一个假的 `window.__TAURI_INTERNALS__`
+  (接口与 `@tauri-apps/api/mocks.js` 一致;`tools/render_smoke_stub.js`)。
+- **headless Chrome 的 `--virtual-time-budget` 只快进定时器,不出合成帧**:`requestAnimationFrame` 整个过程只触发一次
+  (2026-12-25 实测:定时器 157 次,rAF 1 次)。靠"下一帧再动"的页面逻辑(屎下落、访客逐帧飞)在冒烟里根本没执行,而冒烟是绿的。
+  桩里把 rAF 换成按定时器走;读回来的 `style.transition` 是浏览器序列化过的写法(逗号后带空格),别拿页面写的原串去比。
+- **`npm test` 的脚本里不能用通配符,也不能用目录参数**:`node --test tests/*.test.mjs` 在 Mac 上由 zsh 展开、本地绿;
+  Windows 上 npm 经 cmd 跑脚本,cmd 不展开,CI 钉的 Node 20 也不自己展开 → `Could not find '…\*.test.mjs'`,CI 必红
+  (2026-12-25 一度改成了通配符,写踩坑档案时才对着 CI 的 Node 版本与 shell 看出来)。目录参数 `node --test tests`
+  在 Node 26 又是 MODULE_NOT_FOUND。显式文件列表能跑但新增文件时容易忘了登记(漏了 = 那份测试静默不跑)。
+  所以入口是 `tests/run.mjs`:自己列目录下的 `*.test.mjs` 再交给 `node --test`。改 `package.json` 的 test 脚本前,
+  先看 `lint.yml` 的 `windows-check` 用的是哪个 Node、哪种 shell。
 - **`show()` 会抢前台焦点**:显示用 `SetWindowPos(SWP_SHOWWINDOW | SWP_NOACTIVATE)`。
   但舞台窗的隐藏 / 显示必须走 tauri 的 `show()` / `hide()`——只做原生 `SetWindowPos` 的话窗口亮了、wry 仍认为它隐藏,WebView2 控制器不恢复,页面全空。
 - **置顶带内"谁刚置顶谁在上"**:JS 每次 `setPosition` 内部都会 `SetWindowPos(HWND_TOPMOST)`,把鸟窗抬到舞台窗之上(树枝被鸟盖住)。
@@ -105,7 +125,6 @@
 - **托盘菜单刚关闭就立即 `set_menu`**,下次打开会显示异常(缩成一小块)。重建延迟 250 毫秒并防抖。
 - **NSIS 自定义图**(`installerIcon` / `headerImage` 150×57 / `sidebarImage` 164×314)必须是 24 位 BMP(无 alpha);`displayLanguageSelector: false` = 语言随系统。
   验证:`7z` 解开 setup.exe 后找 `modern-wizard.bmp` / `modern-header.bmp`。
-- **node --test 的目录参数在 Node 26 失效**,CI 钉的 Node 20 又不支持 glob。`package.json` 的 test script 用显式文件列表,新增测试文件要同步清单。
 
 ## Rust / Windows crate
 
@@ -124,6 +143,13 @@
 - **读层行长上限要在读时强制**:整行读入后再查是马后炮,无换行的垃圾流能撑爆内存。
 - **跨线程共享的状态别用 `thread_local`**(另一个线程读不到,守护从未生效);用 `static Atomic*`。
 - **`Box::leak` 做字符串常量每次调用泄漏一小块**。用 `Mutex<String>` 持有。
+- **壳线程独占 `Shell`,别的线程只塞消息**:壳线程会调 `SetWindowPos`,那要等主线程处理消息;主线程(Tauri 事件循环、同步命令)
+  若反过来等壳的锁就死锁。同步命令(`#[tauri::command] fn`)跑在主线程上,里面不许联网、不许等;reqwest 的 blocking 客户端
+  不能进异步上下文——联网的命令写 `async fn` + `spawn_blocking`。
+- **两个闭包同时可变借用同一个平台会编译不过**(屎的监测要把壳自己递给监测器,同时还得发事件):抽一个小 trait
+  (`PoopDesktop`)把要用的两个方法收进去,给平台类型一个 blanket impl,监测器只认这个 trait。
+- **`cargo check` 连跑两次,第二次是缓存的 0 秒**:先 `grep -c warning` 再 `tail` 的写法里,真正编译的是第一次。
+  改完代码要重新数警告时先 `touch` 源文件,别把第二次的空输出当成"零警告"。
 - **在 Mac 上交叉编译 Windows exe 验证行为是可行的**:mingw 链接 cdylib 会报 "export ordinal too large",临时把 crate-type 摘到只剩 `--bin` 即可(不进仓库);
   debug exe 运行需要同目录有 `WebView2Loader.dll`。
 

@@ -5,7 +5,7 @@
 >
 > 配套文档:[DECISIONS.md](DECISIONS.md)(已拍板的决策与工程纪律)、[PITFALLS.md](PITFALLS.md)(踩坑档案)、
 > [TESTING.md](TESTING.md)(测试)、[ACCEPTANCE.md](ACCEPTANCE.md)(验收清单)、[TODO.md](TODO.md)(待办)、
-> [PERFORMANCE.md](PERFORMANCE.md)(常驻资源占用)、[PLAN-kf-core.md](PLAN-kf-core.md)(抽脑设计稿,评审中)。
+> [PERFORMANCE.md](PERFORMANCE.md)(常驻资源占用)、[PLAN-kf-core.md](PLAN-kf-core.md)(抽脑的设计与进度:脑、两个壳都已落地,Windows 壳等真机验收)。
 > 跨文件才能看出来的不变量在根目录 [CLAUDE.md](../CLAUDE.md)。
 
 ## 环境
@@ -54,21 +54,26 @@ swift run kf-tests                               # Mac 纯逻辑单测
 ```bash
 cd windows
 npm install
-npm test                                     # 纯逻辑单测
+npm test                                     # 页面边界测试 + Rust↔页面契约(事件名 / 命令名 / 载荷键);纯逻辑单测都在 cargo test 里
 npm run build                                # tsc --noEmit + vite build → windows/dist
 npm run tauri dev                            # 调试运行(需要在 Windows 机器上)
 cd src-tauri
-cargo test                                   # Rust 单测
-cargo check --target x86_64-pc-windows-gnu   # 在 Mac 上验证 cfg(windows) 代码能编译(必跑)
+cargo test                                   # Rust 单测:壳的执行器 / 输入 / 持久化 / 天气……(在 Mac 上也能跑)
+cargo check --target x86_64-pc-windows-gnu --all-targets   # 在 Mac 上验证 cfg(windows) 代码能编译(必跑)
 ```
 
 - 安装包(NSIS `setup.exe`、MSI ×2、updater 产物 `latest.json` + 签名)由 CI 的 `release.yml` 产出。
 - **版本号三处必须一致**:`windows/src-tauri/tauri.conf.json`、`windows/package.json`、`windows/src-tauri/Cargo.toml`。CI 有一致性门。
 - 改过任何 `.html` 内联脚本后跑一次 `npm run build` 和 `bash tools/render_smoke.sh`(`tsc` 不查 html)。
+  冒烟分两段:update / settings 两页不在 Tauri 里也要能画出来,直接渲染数控件;主窗与两个舞台页离开 Tauri 一步走不了,
+  由 `tools/render_smoke.py serve` 往页面里注入一个假的 `__TAURI_INTERNALS__`(`tools/render_smoke_stub.js`),按 Rust 会发的事件演一遍。
+  改了页面的事件处理,记得把桩里对应的"演一遍"补上(新命令要在桩里给返回值,否则冒烟报 `unknown`)。
 - 测试菜单:`KF_DEV_MENU=1` 环境变量下启动(PowerShell:`$env:KF_DEV_MENU="1"; & "…\KingfisherPet.exe"`)。
   从资源管理器启动的安装包永远没有这个变量,菜单不会出现。
-- 排障入口:关于窗 →「诊断信息」(Rust 生成 Win32 侧报告 + 追加 WebView 侧数据,用记事本打开);日志在
+- 排障入口:关于窗 →「诊断信息」(Rust 生成 Win32 侧报告 + 壳状态,追加 WebView 侧数据,用记事本打开);日志在
   `%APPDATA%\KingfisherPet\kf.log`。
+- **行为不对劲,先看追踪**:`KF_TRACE=1` 启动,`kf.log` 里脑进出的每条事件 / 命令各一行(与 Mac 同一套词,
+  `tools/check_trace.py` 一样能对账:把 `kf.log` 里启动之后的那一段存出来再喂给它)。
 
 ## 目录结构
 
@@ -84,12 +89,14 @@ KingfisherPet/
 ├── build.sh                        # Mac:编译(先编 kf-core)+ 打包 + 签名 + 启动
 ├── docs/                           # 开发备忘 / 决策 / 踩坑 / 测试 / 验收 / 待办;history/ 是归档
 ├── tools/
-│   ├── gen_sprites.py              # 生成 6 主题素材、sprites.json、colors.json、4 种叫声
+│   ├── gen_sprites.py              # 生成 6 主题素材、sprites.json、colors.json、4 种叫声、点击穿透的命中掩码 hit.bin
 │   ├── core.sh                     # 把 kf-core 编成 Mac 静态库(build.sh / run_tests.sh 会调;直接 swift build 前要手动跑)
 │   ├── check_ffi.sh                # 核对 kf_core.h 的声明与归档导出一致
 │   ├── run_tests.sh                # Mac 场景回归(每个场景另做追踪对账)
 │   ├── check_trace.py              # KF_TRACE 追踪对账:移动连续、落点在屏内
-│   ├── render_smoke.sh             # Windows 页面渲染冒烟
+│   ├── render_smoke.sh             # Windows 页面渲染冒烟(入口)
+│   ├── render_smoke.py             # 冒烟的两个零件:带 Tauri 桩的静态服务器(serve)/ 判页面交上来的报告(check)
+│   ├── render_smoke_stub.js        # 冒烟用的 Tauri 桩:伪造 __TAURI_INTERNALS__,按页面把 Rust 会发的事件演一遍
 │   ├── dev.sh                      # Mac 带测试菜单启动
 │   └── certs/                      # Apple G2 中介证书(公开物),CI 与本机签名都要
 ├── Resources/
@@ -105,10 +112,10 @@ KingfisherPet/
 │   ├── crack.html                  # 裂纹窗
 │   ├── settings.html               # 设置窗
 │   ├── update.html                 # 弹窗:检查更新 / 引导 / 关于 / 下载进度
-│   ├── src/                        # 前端 TS(+ 三个 .mjs 纯函数模块)
-│   ├── tests/                      # 纯逻辑单测(node --test)
+│   ├── src/                        # 页面:main.ts 渲染器、sprite.ts、audio.ts、log.ts(没有任何行为与状态)
+│   ├── tests/                      # 页面边界测试 + Rust↔页面契约测试(node --test)
 │   ├── public/Sprites/             # 素材镜像,由 gen_sprites.py 自动同步,不要手拷
-│   └── src-tauri/                  # Rust 后端(src/、capabilities/、icons/、tauri.conf.json)
+│   └── src-tauri/                  # Rust 壳(src/shell/ 执行器 + lib.rs 装配;capabilities/、icons/、tauri.conf.json)
 └── .github/workflows/              # lint.yml(推送检查)、release.yml(发版)
 ```
 
@@ -135,7 +142,7 @@ python3 -m venv .venv && .venv/bin/pip install pillow numpy   # numpy 是程序�
 - 主题清单见 `THEME_NAMES`(id + 中文名)。
 - **加新主题要登记的地方**:`gen_sprites.py` 的 `THEME_PALETTES` / `POSTPROCESSORS` / `THEME_NAMES` 三处 → 重跑生成 →
   Mac 的 `SpriteLibrary.themes` → Windows 的 `settings.html`(`NAMES`)、`src-tauri/src/lib.rs`(`themes` 数组与 `match`)、
-  `shared.mjs` 的 `LAN_THEMES`(访客皮肤白名单)。
+  `kf-core/src/lan.rs` 的 `LAN_THEMES`(访客皮肤白名单)、`tools/gen_sprites.py` 的命中掩码主题表(`shell/masks.rs` 里 `include_bytes!` 的清单)。
 
 改美术 = 改 `tools/gen_sprites.py` 的 `draw_kingfisher()`、调色板或后处理器后重跑,再 `./build.sh`。
 两端的渲染都由 `sprites.json` 驱动,帧名对上即可;给已有状态**加帧**只改数据,不需要改代码。
@@ -147,28 +154,28 @@ python3 -m venv .venv && .venv/bin/pip install pillow numpy   # numpy 是程序�
 与平台无关的决策逻辑在 **`kf-core/`(Rust crate)** 里,两端共用一份:行为状态机("脑")、昼夜节律、天气映射与权重、
 成长规则、局域网协议、版本比较。设计、契约与落地差异见 [PLAN-kf-core.md](PLAN-kf-core.md)(§6.1 是实际的契约)。
 
-**现状(迁移中,一步到位)**:Mac 端已经整体接上脑——`Behavior.swift` 只是执行器。
-Windows 端目前只有纯函数与局域网协议走了核心,**行为仍是它自己的 `src/behavior.ts`**,要等 WP4(Rust 驱动一切)才接脑。
-所以在 WP4 完成之前:**改行为 = 改 `kf-core/src/brain/` + 改 `behavior.ts`,两端各验一遍**;改纯函数只改核心一处。
+**两端各有一个壳,都只是脑的执行器**:Mac 是 `Behavior.swift`,Windows 是 `src-tauri/src/shell/`。
+所以最重要的两条常识是:**改行为只改 `kf-core/src/brain/` 一处,两端自动生效**(要新的"怎么演"时才动壳);
+**只有壳要新做一件系统的事时,才两端各写一遍**(Mac 在 `Behavior.execute`,Windows 在 `Shell::execute` + `win.rs`)。
 
 | 能力 | macOS(`Sources/KingfisherPetCore/`) | Windows(`windows/`) |
 |---|---|---|
-| 行为状态机 | **kf-core 的脑**;`Behavior.swift` 是执行器(事件进 / 命令出) | `src/behavior.ts`(WP4 前仍是独立实现;之后同样接脑) |
-| 渲染与点击穿透 | `PetView` / `PetWindowController`(CALayer 逐帧) | `index.html` + `main.ts`(`<img>` 逐帧)+ `hittest.ts` |
+| 行为状态机 | **kf-core 的脑**;`Behavior.swift` 是执行器(事件进 / 命令出) | 同一颗脑;`src-tauri/src/shell/` 是执行器 |
+| 渲染与点击穿透 | `PetView` / `PetWindowController`(CALayer 逐帧;运行时读帧 alpha) | `index.html` + `main.ts`(`<img>` 逐帧);命中由 Rust 壳按编译期嵌入的掩码判定 |
 | 窗口与栖窗探测 | `WindowTracker`(CGWindowList) | `src-tauri/src/windows.rs`(Win32 枚举) |
-| 特效与覆盖层 | `Effects` / `PoopController` / `CrackController` / `ShadowController` / `BranchController` | `poop.html` 舞台窗 + `crack.html`;`src/effects.ts` 等负责发事件 |
-| 访客与孵化演出 | `VisitorService` | `poop.html` 里的 visitor / child 演出 |
-| 勿扰 / 睡眠 / 锁屏 | `DndMonitor` + AppDelegate 的睡眠与锁屏通知 | `src-tauri/src/system.rs`(2 秒系统环) |
-| 天气 | `WeatherService.swift` | `src/weathersvc.ts` + `weather.mjs` |
-| 昼夜节律 | **kf-core** `rhythm.rs`(`DayRhythm.swift` 只是包装) | `shared.mjs`(`dayFactors` / `thinkBands` / `napSeconds`;WP4 时删) |
-| 成长 | **kf-core**(规则在 `growth.rs`,状态归脑);`Growth.swift` 是门面 + 持久化 | `src/growthsvc.ts` + `growth.mjs`(WP4 时删) |
-| 局域网 | `LanBirds.swift`(Bonjour + TCP;编解码走 **kf-core** `lan.rs`) | `src-tauri/src/lan.rs`(mdns-sd + TCP,编解码走 **kf-core**)+ `src/lansvc.ts` + `shared.mjs` |
-| 更新 | `UpdateService.swift`(自研)+ `KFDialog` | `main.ts` + `update.html` + Tauri updater 插件 |
+| 特效与覆盖层 | `Effects` / `PoopController` / `CrackController` / `ShadowController` / `BranchController` | `poop.html` 舞台窗 + `crack.html` 只管画;阴影 / 树枝 / 屎的规则与事件在壳 |
+| 访客与孵化演出 | `VisitorService` | `poop.html` 里的 visitor / child 演出(壳发事件) |
+| 勿扰 / 睡眠 / 锁屏 | `DndMonitor` + AppDelegate 的睡眠与锁屏通知 | `src-tauri/src/system.rs`(2 秒系统环 → 报给壳) |
+| 天气 | `WeatherService.swift` | `shell/weather.rs` + `weathersvc.rs` |
+| 昼夜节律 | **kf-core** `rhythm.rs`(`DayRhythm.swift` 只是包装) | **kf-core** |
+| 成长 | **kf-core**(规则在 `growth.rs`,状态归脑);`Growth.swift` 是门面 + 持久化 | **kf-core**;持久化在 `shell/prefs.rs` |
+| 局域网 | `LanBirds.swift`(Bonjour + TCP;编解码走 **kf-core** `lan.rs`) | `lan.rs`(mdns-sd + TCP 传输)+ `lib.rs`(配对状态与动作 → 报给脑) |
+| 更新 | `UpdateService.swift`(自研)+ `KFDialog` | `lib.rs`(查版本与比较)+ `update.html` + Tauri updater 插件 |
 | 弹窗 | `KFDialog`(自绘,同窗变形) | `update.html`(自绘,query 驱动) |
-| 设置 | `Settings.swift`(单例 + 设置窗口) | `settings.html` + `src/settings.ts` |
+| 设置 | `Settings.swift`(单例 + 设置窗口) | `settings.json` + `settings.html`(表单) |
 | 托盘菜单 | AppDelegate(`NSStatusItem`) | `src-tauri/src/lib.rs`(`build_menu`) |
-| 看门狗 | `WatchdogService` | `main.ts` 的 JS 看门狗 + `lib.rs` 的 Rust 看门狗 |
-| 纯函数 | 版本比较、天气映射、昼夜节律、成长、局域网协议都在 **kf-core** | 同左(已接的:`lan.rs`;其余 WP4 时接) |
+| 看门狗 | `WatchdogService` | `src-tauri/src/lib.rs` 的 Rust 看门狗 |
+| 纯函数 | 版本比较、天气映射、昼夜节律、成长、局域网协议都在 **kf-core** | 同左 |
 
 ### 共享核心 kf-core(Rust)
 
@@ -178,7 +185,8 @@ Windows 端目前只有纯函数与局域网协议走了核心,**行为仍是它
   `Brain::take_commands()` 取走它要壳做的事。脑不查系统——屏幕、鸟的位置、鼠标、设置由壳在 `World` 里喂;
   贵的查询(枚举窗口)脑发 `QueryPerch` / `QueryOcclusion`,壳用事件回答,1 秒没回答按"没有"处理。
 - **节拍开关**:`Brain::wants_tick()` 为假时壳必须停掉执行器定时器(零空转)。壳每次处理完命令问一次。
-- **坐标系**:y 向下、原点在鸟所在屏左上角、逻辑点;`Point` 表示鸟窗时指左上角。Mac 壳负责与 NS 坐标互转。
+- **坐标系**:y 向下、原点在鸟所在屏左上角、逻辑点;`Point` 表示鸟窗时指左上角。Mac 壳负责与 NS 坐标互转,
+  Windows 壳负责与物理像素互转(`shell/geom.rs`)。
 - **随机数**:种子化(xoshiro256**),同样的种子 + 同样的事件序列 = 同样的行为链;模拟器与测试靠它复现。
 - **C ABI**(`ffi.rs` + `ffi/include/kf_core.h`):Mac 经 SwiftPM 的 C 目标 `CKFCore` 链接静态库,Swift 侧包装在 `KFCore.swift`
   (`KFCore.Brain` 是句柄,`KFCore.Command` / `BrainEvent` 是枚举)。Windows 直接当 Rust 依赖用,不走 C ABI。
@@ -260,61 +268,80 @@ idle / walk / fly / hover / dive / fly_fish / eat / sing / watch / sun / sleep /
 飞行轨迹在核心里(`brain::path_point`):直线 = 匀速;飞行 = 三次贝塞尔(先平后升、顶端拉平)+ 拍翅起伏。
 执行器每帧算一个点 `setFrameOrigin`(窗口不能直接 CAKeyframe)。俯冲捕鱼的动作链在 `act.rs`:飞到屏顶 → 悬停 → 直线俯冲 → 叼鱼飞回 → 吞。
 
-### Windows(Tauri 2:Rust 后端 + WebView2 前端)
+### Windows(Tauri 2:Rust 壳 + WebView2 渲染)
+
+**Rust 驱动一切,WebView 只渲染。** 行为判断在 kf-core 的脑里;`src-tauri/src/shell/` 是它的执行器
+(与 Mac 的 `Behavior.swift` 对称);页面里没有任何状态与判断。
 
 **五个 WebView 窗口**。每个都必须登记在 `src-tauri/capabilities/default.json` 的 `windows` 列表里,否则该窗 IPC 不通:
 
 | label | 页面 | 作用 |
 |---|---|---|
-| `main` | `index.html` | 鸟本体,160×160 透明置顶。行为、渲染、拖拽、事件路由都在这一页的 JS 里 |
-| `poop` | `poop.html` | 舞台窗:覆盖所有显示器**工作区的并集**,透明、置顶、点击穿透。画阴影、树枝、屎、各类特效、访客鸟与名牌、toast。主窗发事件,它只负责画 |
+| `main` | `index.html` | 鸟本体,160×160 透明置顶。只做三件事:按 Rust 发来的 `anim` / `face` 逐帧换图、按 `sound` / `mute` / `media` 出声、走更新插件(查版本与比较在 Rust) |
+| `poop` | `poop.html` | 舞台窗:覆盖所有显示器**工作区的并集**,透明、置顶、点击穿透。画阴影、树枝、屎、各类特效、访客鸟与名牌、toast;Rust 发事件,它只负责画 |
 | `crack` | `crack.html` | 裂纹窗(canvas),首次啄屏才创建 |
-| `settings` | `settings.html` | 设置窗(300×330),常驻复用 |
+| `settings` | `settings.html` | 设置窗(300×330),一张表单:打开时 `settings_get` 拉真值,改一项 `settings_set` 交一项 |
 | `update` | `update.html` | 弹窗(380 宽,单例),query `t=` 决定显示哪一种:checking / latest / found / error / guide / about / install |
 
-- **层级**:三个置顶窗靠 Rust 周期收敛维持 `poop`(舞台)> `main`(鸟)> `crack`(裂纹)。
-  Windows 的置顶带里"谁刚置顶谁在上",而 JS 每次移动窗口都会把自己提到最顶。
-- **舞台窗的创建握手**:先在屏幕外创建(WebView2 对隐藏窗不保证加载页面),等子页 `child-ready` 握手后
-  再发 `stage-origin` 并归位;主窗收到 `kf-poop-ready` 才发树枝事件(3 秒兜底)。
+- **层级**:鸟窗自己移动不再动层级(`SWP_NOZORDER`),所以不再有"每动一次就把自己提到最顶"的打架。
+  `assert_z`(crack → main → poop)只是兜底:系统环每 2 秒、看门狗每 15 秒、舞台显示时各收敛一次。
+- **舞台窗的创建握手**(`shell/stage.rs`):启动时就去建 `poop`(阴影是第一个发往舞台的事件);
+  先在屏幕外创建(WebView2 对隐藏窗不保证加载页面),等子页 `child-ready` 握手后设穿透、发 `stage-origin`、
+  发当前主题、归位、显示不抢焦点。握手没走完之前发往舞台的事件会丢,所以按事件分三类:
+  阴影 / 树枝在就绪之前不记"已发"缓存,就绪后那一拍补发;裂纹是累积式的,记下来等就绪后按序补发(`Shell::stage_or_queue`);
+  屎与特效是一次性的,丢了不补。
   用工作区并集而不是整屏:整屏覆盖的置顶窗会被 Windows 当成全屏应用,任务栏被压下去、舞台自身还会闪白。
 
-**前端(`windows/src/`)**:
+**壳(`src-tauri/src/shell/`;除 `win.rs` 外都不碰 Win32,在 Mac 上用假平台单测)**:
 
 | 模块 | 职责 |
 |---|---|
-| `main.ts` | 入口:渲染 tick(`<img>` 换 src,睡眠时降到 1Hz)、JS 驱动的拖拽、托盘 / 设置事件路由、检查更新与自动更新流、JS 看门狗、心跳、窗口尺寸对账 |
-| `behavior.ts` | 状态机(模块级全局状态 + `gen` 代际取消);窗口移动靠 `setPosition` |
-| `sprite.ts` | 加载 `sprites.json`、预载帧、每帧 alpha 缓冲 |
-| `hittest.ts` | 点击穿透:每 33ms 轮询一次全局光标位置,查当前帧 alpha 决定是否 `setIgnoreCursorEvents` |
-| `poop.ts` / `crack.ts` / `branch.ts` / `shadow.ts` / `effects.ts` | 向舞台窗发事件的薄封装 |
-| `settings.ts` / `weathersvc.ts` / `growthsvc.ts` / `lansvc.ts` | 设置、天气、成长、局域网的服务层 |
-| `theme.ts` / `audio.ts` / `log.ts` | 主题切换、叫声、`warnOnce` 留痕 |
-| `shared.mjs` / `weather.mjs` / `growth.mjs` | 纯函数,供 node --test 直接 import。`.d.mts` 是给 tsc 的类型声明,**加导出必须同步** |
+| `mod.rs` | `Shell`:脑的执行器。平台事实 → 脑的 `World`;脑的命令 → 窗口移动 / 舞台事件 / 叫声 / 舞台指令;输入(命中 + 拖拽)喂脑。`Platform` 是它唯一的系统出口(只有定向的 `emit_to`,没有广播) |
+| `runtime.rs` | 壳线程的消息队列(`ShellHandle`)、给别的线程读的状态快照、主循环(节拍完全听脑的) |
+| `geom.rs` | 物理像素 ↔ 脑的本地逻辑点;阴影与树枝的显隐规则(Mac 两个控制器的公式) |
+| `input.rs` | 命中掩码的解析;按下 / 拖拽 / 松手 / 点击的状态机 |
+| `masks.rs` | 六个主题的命中掩码,编译期嵌进二进制(`include_bytes!`) |
+| `poop.rs` | 屎落下后的承载面监测(窗口移走 / 消失就重落到下一个表面) |
+| `clock.rs` | 把"系统睡过一觉"从脑的时钟里抹掉 |
+| `weather.rs` / `weathersvc.rs` | 天气:抓两个数据源的报文、归一化(在 kf-core)、按周期刷新、托盘状态行 |
+| `prefs.rs` | `settings.json` 的读 / 写 / 校验 / 从老版本 localStorage 迁移(纯逻辑;落盘在 `src/prefs.rs`) |
+| `stage.rs` | 舞台窗的包围盒、建窗与握手 |
+| `win.rs` | `Platform` 的 Windows 实现(Win32 取事实、移窗、穿透;Tauri 发事件 / 显窗)与壳线程的启动 |
 
-**Rust 后端(`windows/src-tauri/src/`)**:
+**线程**:壳线程**独占** `Shell`。托盘菜单、系统环、局域网读线程、天气线程、设置窗一律经 `ShellHandle` 塞消息——
+绝不跨线程抢它的锁(壳线程会调 `SetWindowPos`,那要等主线程处理消息;主线程若反过来等壳的锁就死锁)。
+主线程只跑 Tauri 事件循环;**同步命令里不许做联网或任何会等的事**(联网的放 `spawn_blocking`)。
+
+**其余 Rust 模块(`src-tauri/src/`)**:
 
 | 模块 | 职责 |
 |---|---|
-| `lib.rs` | `run()`:插件注册(updater / process / autostart)、二十余个 `#[tauri::command]`、托盘菜单(`build_menu`,与 Mac 同构)、持久化小设置、Rust 看门狗 |
-| `windows.rs` | Win32:栖窗与窗口枚举、工作区、光标、显示不激活、Z 序提升、全屏应用检测、音频活跃检测、DPI / 显示器诊断 |
-| `system.rs` | 2 秒系统环:Z 序收敛、系统睡眠唤醒(`GetTickCount64` 跳变)、锁屏(`OpenInputDesktop`)、勿扰(全屏应用 / 放音,带去抖)、RDP 会话状态与后台化检测;以事件通知前端 |
-| `lan.rs` | 局域网:mdns-sd 发现与注册、TCP 换行 JSON、心跳与超时、虚拟网卡排除、令牌校验 |
+| `lib.rs` | `run()`:插件注册、命令(设置 / 迁移 / 更新检查 / 局域网 / 诊断)、托盘菜单(`build_menu`,与 Mac 同构)、看门狗、局域网的托盘状态与动作 |
+| `prefs.rs` | `settings.json` 的落盘(全进程一把锁,读-改-写) |
+| `windows.rs` | Win32:鸟窗事实(所在屏 / 工作区 / 缩放 / 光标)、栖窗与窗口枚举、显示不激活、Z 序提升、出生定位、出屏找回、全屏应用检测、音频活跃检测、诊断 |
+| `system.rs` | 2 秒系统环:系统睡眠唤醒(`GetTickCount64` 跳变)、锁屏(`OpenInputDesktop`)、勿扰(全屏应用 / 放音,带去抖)、RDP 会话状态与后台化检测。只把"系统层面发生了什么"报给壳,不做决定 |
+| `lan.rs` | 局域网传输:mdns-sd 发现与注册、TCP 换行 JSON、心跳与超时、虚拟网卡排除、令牌校验(编解码在 kf-core);收到邻居消息交给 `lib.rs` 判配对、报给脑 |
 | `kflog.rs` | 滚动日志(5 MB 封顶,保尾部 2 MB) |
 
-**事件总线**(Tauri event,双向):
+**事件**(Tauri event,全部由 Rust 发;除 `theme`、`lang` 之外一律定向发——广播会落到每一个 WebView 里):
 
-- 前端 → Rust:`log`、`ui-state`、`hb`、`lang`、`autostart`、`settings-need-state`、`do-update`
-- Rust → 前端:`menu`、`theme`、`setting`、`check-update`、`show-about`、`sleep`、`wake`、`dnd`、`media`、`session-change`、`tray-guide`、`settings-open`
-- 主窗 → 舞台窗:`fx`、`poop-drop`、`poop-grace`、`branch`、`shadow`、`crack-at`、`crack-clear`、`stage-origin`、`stage-ping`
-- `setting` 与 `menu` 事件的载荷是 `"键:值"` 字符串,在 `main.ts` 里按前缀分发。
+- → `main`:`anim`、`face`、`sleeping`、`sound`、`stop-sounds`、`mute`、`media`、`settings`、`check-update`、`check-update-silent`、`show-about`、`tray-guide`、`session-change`
+- → `poop`:`fx`、`poop-drop`、`poop-redrop`、`branch`、`shadow`;握手后另发 `stage-origin` 与当前主题
+- → `crack`:`crack-at`、`crack-clear`;握手后另发 `stage-origin` 与当前主题
+- → `settings`:`lan-peers-changed`、`wx-state`
+- 广播(每个窗口都要知道):`theme`、`lang`
+- 页面 → Rust:`log`、`hb`(主窗每 30 秒一次心跳)、`child-ready`(舞台握手)
+- 页面 ↔ 页面:`menu`(关于窗 → 主窗,主窗再调诊断命令);主窗 ↔ `update` 弹窗的 `update-result`、`update-progress`、`update-fail`、`do-update`
+- 这些名字是契约:`windows/tests/contract.test.mjs` 对着两边源码核事件名、命令名、载荷键——谁发的谁得听,谁听的得有人发
 
-**状态存在哪**:主窗的 localStorage 是设置、位置、成长、天气配置、串门冷却的权威
-(每个 WebView 窗口的 localStorage 彼此隔离,所以设置窗要靠主窗 `settings-sync` / `settings-weather` 回推真实值);
-语言、局域网配置和首启标记在 Rust 写的 `%APPDATA%\KingfisherPet\settings.json`。
+**状态存在哪**:`%APPDATA%\KingfisherPet\settings.json`,只有这一份(设置、位置、成长、天气配置、串门冷却、
+语言、局域网配置、首启标记)。页面不持有任何权威状态;老版本存在主窗 localStorage 里的东西,首次启动时
+页面全量交给 Rust(`migrate_local_storage`),Rust 决定搬哪些、只搬一次。
 
-**两个看门狗**:JS(`main.ts`,15 秒:busy 卡死 >120 秒熔断、思考心跳丢失 >60 秒重排、卡隐身自愈、Z 序收敛、窗口数熔断、尺寸对账)
-与 Rust(`lib.rs`,30 秒:性能采样、心跳丢失 >120 秒重载主窗页面、窗口出屏找回)。
-主窗 WebView 崩死时 JS 看门狗一起死,所以必须有 Rust 层兜底。
+**一个看门狗**(`lib.rs`,15 秒;页面的看门狗随 `behavior.ts` 删了,自愈项一条没少,全在 Rust):壳线程 5 秒没跑一拍 → 熔断;
+鸟显示着、醒着,脑却 60 秒没有任何待办 → 熔断;卡隐身自愈;窗口尺寸对账;出屏找回;主窗渲染器心跳丢失
+(页面每 30 秒报一次;丢了 120 秒 → 重载页面。只在它该活着的时候判:隐藏期间 WebView2 把定时器节流到近乎停,拿那一刻的心跳定罪会误杀);
+泄漏窗清理(本程序只有五个窗口,多出来的关掉);性能采样。
 
 ### 常驻定时任务
 
@@ -328,28 +355,27 @@ idle / walk / fly / hover / dive / fly_fish / eat / sing / watch / sun / sleep /
 | Mac | `DndMonitor` 全屏与放音检查 | 3 秒 | 不挂起(鸟睡眠 / 隐藏时在检查内部跳过) |
 | Mac | `WatchdogService` | 15 秒 | 不挂起 |
 | Mac | 天气刷新 / 更新检查 / 局域网心跳 | 30 分钟 / 24 小时 / 5 秒 | 功能关闭时不运行 |
-| Windows | 渲染 tick | rAF(睡眠时 1Hz) | 睡眠 |
-| Windows | 光标轮询(点击穿透,IPC) | 33ms | 睡眠 / 隐藏时归零 |
-| Windows | 栖窗跟随(IPC) | 20fps | 仅停窗时运行 |
-| Windows | JS 看门狗(内含 5 秒一次 Z 序收敛) | 15 秒 | 不挂起 |
-| Windows | 心跳上报 Rust | 30 秒 | 不挂起 |
-| Windows | Rust 系统环 | 2 秒 | 不挂起 |
-| Windows | Rust 看门狗 | 30 秒 | 不挂起 |
-| Windows | 窗口尺寸对账 | 启动后 1.5 / 4 / 8 / 15 秒,之后随 JS 看门狗 | 不挂起 |
-| Windows | 天气刷新 / 更新检查 / 局域网心跳 | 30 分钟 / 24 小时 / 5 秒 | 功能关闭时不运行 |
+| Windows | 渲染 tick(`main` 页) | rAF(睡着时 1Hz) | 睡眠 / 隐藏 |
+| Windows | `Shell` 执行器节拍(脑的全部计时 + 光标轮询做命中与拖拽 + 屎的承载面监测每秒一次) | 30Hz;移动中 / 拖拽中 / 栖窗时 60Hz | 脑说不要节拍时全停:睡眠 / 锁屏 / 隐藏 / 勿扰(串门离家时照走) |
+| Windows | Rust 系统环(含 Z 序兜底) | 2 秒 | 不挂起 |
+| Windows | Rust 看门狗 | 15 秒 | 不挂起 |
+| Windows | 主窗渲染器心跳(页面 `setInterval`,给看门狗判死活) | 30 秒 | 页面隐藏时被 WebView2 节流(那段时间看门狗不判) |
+| Windows | 窗口尺寸对账 | 启动后 1.5 / 4 / 8 / 15 秒,之后随看门狗 | 不挂起 |
+| Windows | 天气刷新 / 更新检查 / 局域网心跳 | 30 分钟 / 24 小时 / 5 秒 | 功能关闭时不运行(条件变量等到点,不轮询) |
 
 ### 存储与日志
 
 | | macOS | Windows |
 |---|---|---|
-| 设置 | UserDefaults:`kingfisher.settings.*` | 主窗 localStorage:`kf_activity` / `kf_speed` / `kf_sound` / `kf_peck` / `kf_theme` / `kf_weather_*` |
-| 语言 | `kingfisher.language` | Rust `settings.json` 的 `lang`(回写 `kf_lang` 供页面读) |
-| 位置 | `kingfisher.lastX` / `lastY` | `kf_x` / `kf_y` |
-| 成长 | `kingfisher.growth.*` | `kf_intimacy` / `kf_hatchcount` / `kf_lastfeed` / `kf_lastpet` / `kf_daystamp` / `kf_daygain` |
-| 局域网 | `kingfisher.lan.*` | Rust `settings.json` 的 `lan_cfg`;对唱开关 `kf_lan_duet` |
-| 首启标记 | `kingfisher.autoLogin.init`、`kingfisher.axPromptPath` | Rust `settings.json`:`autostart_init`、`tray_tip_done_any` |
+| 设置 | UserDefaults:`kingfisher.settings.*` | `settings.json` 的 `state.ui` |
+| 语言 | `kingfisher.language` | `settings.json` 的 `lang`(老格式的扁平字符串键) |
+| 位置 | `kingfisher.lastX` / `lastY` | `settings.json` 的 `state.pos`(物理像素) |
+| 成长 | `kingfisher.growth.*` | `settings.json` 的 `state.growth` |
+| 局域网 | `kingfisher.lan.*` | `settings.json` 的 `lan_cfg` 与 `state.lan_visits`(串门冷却) |
+| 首启标记 | `kingfisher.autoLogin.init`、`kingfisher.axPromptPath` | `settings.json`:`autostart_init`、`tray_tip_done_any` |
+| 老版本的状态 | — | 以前存在主窗 localStorage 里(`kf_*` 键);首次启动由页面全量交给 Rust 迁移,只搬一次(回滚到老版本时老键还在) |
 | 日志 | `/tmp/kf_debug.log`(超 5 MB 清空重写) | `%APPDATA%\KingfisherPet\kf.log`(超 5 MB 保尾部 2 MB) |
-| 诊断 | 测试菜单 → 状态快照;`KF_SNAPSHOT=1` 快照 | 关于窗 →「诊断信息」→ `%APPDATA%\KingfisherPet\diagnostics.txt` |
+| 诊断 | 测试菜单 → 状态快照;`KF_SNAPSHOT=1` 快照;`KF_TRACE=1` 行为追踪 | 关于窗 →「诊断信息」→ `%APPDATA%\KingfisherPet\diagnostics.txt`;`KF_TRACE=1` 行为追踪进 `kf.log` |
 
 ## 已知坑
 
@@ -367,7 +393,7 @@ idle / walk / fly / hover / dive / fly_fish / eat / sing / watch / sun / sleep /
 
 ## 如何加新行为
 
-行为写在脑里一次,两个壳各自接"怎么演"。(WP4 之前 Windows 还没接脑,见下面第 5 步的过渡办法。)
+行为写在脑里一次,两个壳各自接"怎么演"。
 
 1. **素材**:在 `tools/gen_sprites.py` 加新帧(新状态序列),重跑生成 png,更新 `sprites.json` 的 `sequences` / `fps`。
 2. **脑**(`kf-core/src/brain/`):`types.rs` 的 `Anim` **末尾追加**新序列;`act.rs` 加 `start_xxx()`,参考 `start_watch()`(原地动作)
@@ -375,13 +401,15 @@ idle / walk / fly / hover / dive / fly_fish / eat / sing / watch / sun / sleep /
    (续体在 `mod.rs` 的 `HoldNext` / `MoveNext` 里加一枚,`on_hold` / `on_move_done` 是穷尽匹配,编译器会逼着补);
    要进 think 的权重带改 `think()`。然后在 `tests/brain_sim.rs` 加一条"能触发、能走完、走完回到 idle"的覆盖测试。
 3. **新命令**(只有当壳需要做一件脑还不会说的事时):`cmd.rs` 的 `Command` 加变体 → `ffi.rs` 加编码 + `kf_core.h` 同步
-   (`bash tools/check_ffi.sh` 核对)→ Mac 的 `KFCore.swift` 加 Swift 枚举与解码 → 执行器 `Behavior.execute` 里接上。
-   现有命令够用就什么都不用加(Mac 侧自动生效)。
+   (`bash tools/check_ffi.sh` 核对)→ Mac 的 `KFCore.swift` 加 Swift 枚举与解码 → `Behavior.execute` 里接上;
+   Windows 在 `shell/mod.rs` 的 `Shell::execute` 里接上,要新的系统调用就给 `Platform` 加方法(`shell/win.rs` 实现、
+   测试里的假平台 `shell/test_support.rs` 补一个)。现有命令够用就什么都不用加(两端自动生效)。
 4. **菜单触发**:`cmd.rs` 的 `MenuAction` / `DevAction` 末尾追加 → Mac 在 `AppDelegate.configureStatusItem()` 加菜单项,
-   调 `behavior` 上对应的一行入口(形如 `send(.menu(.xxx))`);测试菜单同理走 `devTrigger`。
-5. **Windows**(WP4 之前的过渡办法):`src/behavior.ts` 加同名函数(同样走 `beginAction` / `gen` 代际与 busy 标记);
-   菜单项在 `src-tauri/src/lib.rs` 的 `build_menu` 里加;涉及特效就在 `src/effects.ts` 发事件、`poop.html` 里画。
-   WP4 之后这一步变成"在 Rust 执行器里接新命令",和 Mac 的第 3 步对称。
+   调 `behavior` 上对应的一行入口(形如 `send(.menu(.xxx))`);Windows 在 `src-tauri/src/lib.rs` 的 `build_menu` 里加,
+   `on_menu_event` 里 `tell(Event::Menu(.xxx))`。测试菜单同理走 `devTrigger` / `dev_trigger`。
+5. **页面要"多画一样东西"时**(新特效、新访客演出):Windows 只动 `poop.html`(接壳发来的新事件),Mac 动对应的
+   `Effects` / `VisitorService`。页面里不写任何判断。新事件的名字与载荷键两头对不上时页面不会报错、只是永远不动,
+   所以加完事件跑 `npm test`(契约测试),并在 `tools/render_smoke_stub.js` 里让桩把它演一遍。
 6. **文案**:Mac 进 `Language.swift` 的中英两份字典;Windows 托盘文案在 `build_menu` 的 `t(zh, en)`,页面文案在各 html 的 `applyLang`。
 
 ## 发布
