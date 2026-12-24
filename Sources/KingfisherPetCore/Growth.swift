@@ -1,42 +1,44 @@
+import AppKit
 import Foundation
 
-/// 成长系统轻量版(v1.5.x batch2;2026-09-13 经济重调):亲密度 0–100 + 档位 + 喂鱼/抚摸冷却
-/// + 每日获取上限 + 满级孵化(可重复:孵化后回落「熟悉」再养成)。
-/// 纯逻辑与行为解耦:加分入口分散在点击/喂鱼/召唤/捕鱼/天气彩蛋;亲密度不改
-/// thinkBands 权重带(昼夜/天气双层公式已冻结进双端单测),只通过「主动来访概率」
-/// 影响互动频率。纯逻辑(档位 / 冷却 / 每日上限 / 状态行文案)在 kf-core(Rust),两端共用同一份;本类只管持久化与通知。
+/// 成长系统的 App 侧门面。
+///
+/// 状态与规则(加分、冷却、每日上限、孵化回落、状态行文案)都在 kf-core 的"脑"里,两端共用一份;
+/// 这个类只做两件事:启动时把持久化的状态交给执行器灌给脑,脑报告状态变化时写回 UserDefaults 并广播。
+/// 业务代码照旧通过 `Growth.shared` 读写——读的是脑里的真值,写会立刻转给脑。
 public final class Growth {
 
     public static let shared = Growth()
 
-    /// 值变化通知(菜单状态行刷新用)
+    private init() {}
+
+    /// 亲密度 / 孵化次数变化(菜单状态行刷新用)
     public static let didChangeNotification = Notification.Name("kingfisher.growth.didChange")
 
-    // MARK: - 档位(纯函数,单测直打)
+    /// 档位:0–19 陌生 / 20–39 相识 / 40–59 熟悉 / 60–79 亲近 / 80–99 亲密 / 100 缘定一生
+    public enum Stage: Int, CaseIterable, CustomStringConvertible {
+        case stranger = 0, acquainted, familiar, close, intimate, bonded
 
-    public enum Stage: Int, CaseIterable {
-        case stranger = 0      // 0–19 陌生
-        case acquainted = 1    // 20–39 相识
-        case familiar = 2      // 40–59 熟悉
-        case close = 3         // 60–79 亲近
-        case intimate = 4      // 80–99 亲密
-        case bonded = 5        // 100 缘定一生
+        public static func of(intimacy: Int) -> Stage { Stage(rawValue: KFCore.stageOf(intimacy: intimacy)) ?? .stranger }
 
-        public static func of(intimacy: Int) -> Stage {
-            Stage(rawValue: KFCore.stageOf(intimacy: intimacy)) ?? .stranger
-        }
-
-        /// 主动来访概率(think 每拍):亲密度影响互动频率的落点——
-        /// 档位越高,鸟越会自己飞来看你一眼
-        public var affectionChance: Double {
-            KFCore.affectionChance(stage: rawValue)
-        }
+        /// 主动来访概率(think 每拍):档位越高,鸟越会自己飞来看你一眼
+        public var affectionChance: Double { KFCore.affectionChance(stage: rawValue) }
 
         public var langKey: String { "growth.stage.\(self)" }
+
+        public var description: String {
+            switch self {
+            case .stranger: return "陌生"
+            case .acquainted: return "相识"
+            case .familiar: return "熟悉"
+            case .close: return "亲近"
+            case .intimate: return "亲密"
+            case .bonded: return "缘定一生"
+            }
+        }
     }
 
-    // MARK: - 状态
-
+    // 持久化键(沿用旧版:老用户升级上来不丢进度,回滚到旧版也读得懂)
     private static let kIntimacy = "kingfisher.growth.intimacy"
     private static let kHatchCount = "kingfisher.growth.hatchCount"
     private static let kHatched = "kingfisher.growth.hatched"          // 旧版一次性标志(迁移源)
@@ -45,128 +47,136 @@ public final class Growth {
     private static let kDayStamp = "kingfisher.growth.dayStamp"        // "yyyy-MM-dd"
     private static let kDayGain = "kingfisher.growth.dayGain"
 
-    private var _intimacy: Int
-    /// 亲密度 0–100(钳制;写入持久化并广播)
+    /// 持有脑的执行器(单例不持有它,weak)。执行器建好后登记。
+    weak var owner: Behavior?
+
+    // MARK: - 读写(都转给脑)
+
+    /// 亲密度 0–100(钳制)。执行器还没建好时读持久化的值。
     public var intimacy: Int {
-        get { _intimacy }
+        get { owner?.brain.growth.intimacy ?? stored().intimacy }
         set {
-            let v = min(100, max(0, newValue))
-            let changed = v != _intimacy
-            _intimacy = v
-            UserDefaults.standard.set(v, forKey: Self.kIntimacy)
-            if changed {
-                NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
-            }
+            guard let b = owner?.brain else { return }
+            var g = b.growth
+            g.intimacy = min(100, max(0, newValue))
+            b.overrideGrowth(g)
+            persist(g)
         }
     }
+
+    public var hatchCount: Int { owner?.brain.growth.hatchCount ?? stored().hatchCount }
 
     public var stage: Stage { Stage.of(intimacy: intimacy) }
 
-    /// 满级孵化待演(Behavior 在 think 里查;孵化后亲密度回落,自然转 false)
+    /// 满级孵化待演(孵化后亲密度回落,自然转 false)
     public var shouldHatch: Bool { intimacy >= 100 }
 
-    /// 孵化次数(可重复彩蛋;每次孵化亲密度回落「熟悉」40 再养成)
-    public private(set) var hatchCount: Int
-
-    /// 孵化演出结算:计数 +1、亲密度回落「熟悉」(40)。彩蛋因此可重复,但每次都要重新养。
-    public func markHatched() {
-        hatchCount += 1
-        UserDefaults.standard.set(hatchCount, forKey: Self.kHatchCount)
-        intimacy = 40
-        NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
-    }
-
-    // MARK: - 加分(统一入口;每日获取上限,超出不生效。返回实际生效分)
-
-    /// 每日获取上限(所有来源合计;跨自然日清零)。【可调】
-    /// 老板实测反馈"几小时就满"——原口径点击无冷却+喂鱼 8/10min,狂点半天即 100。
-    /// 现口径:点击 +1/60s 冷却、喂鱼 +5/30min、召唤 +1、自发捕鱼 +1,封顶 30/天 ≈ 3–4 天满。
-    public static var dailyCap: Int { KFCore.dailyCap }
-
+    /// 加分(统一入口,走每日上限;`bypassDailyCap` 供测试菜单)。返回实际生效分。
     @discardableResult
-    public func add(_ n: Int, bypassDailyCap: Bool = false, now: Date = Date()) -> Int {
-        guard n > 0 else { return 0 }
-        if !bypassDailyCap {
-            rollDayIfNeeded(now: now)
-            // 每日上限的生效分由 kf-core 算(与 Windows 共用同一口径)
-            let effective = KFCore.capEffective(n, dayGain: dayGain)
-            guard effective > 0 else { return 0 }
-            dayGain += effective
-            UserDefaults.standard.set(dayGain, forKey: Self.kDayGain)
-            let before = intimacy
-            intimacy = before + effective
-            return intimacy - before
-        }
-        let before = intimacy
-        intimacy = before + n
-        return intimacy - before
+    public func add(_ n: Int, bypassDailyCap: Bool = false) -> Int {
+        guard let b = owner?.brain else { return 0 }
+        let effective = b.addGrowth(n, bypassDailyCap: bypassDailyCap)
+        persist(b.growth)
+        return effective
     }
 
-    private var dayGain: Int
-    private func rollDayIfNeeded(now: Date) {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        let today = f.string(from: now)
-        if today != dayStamp {
-            dayStamp = today
-            dayGain = 0
-            UserDefaults.standard.set(today, forKey: Self.kDayStamp)
-            UserDefaults.standard.set(0, forKey: Self.kDayGain)
-        }
-    }
-    private var dayStamp: String
-
-    // MARK: - 冷却(入参注入可测)
-
-    private static func ms(_ d: Date) -> Int64 { Int64((d.timeIntervalSince1970 * 1000).rounded()) }
-
-    /// 喂鱼冷却 30 分钟,+5 分。【可调】原 10 分钟 +8 太快
-    public static var feedCooldown: TimeInterval { TimeInterval(KFCore.feedCooldownMs) / 1000 }
-    public static var feedGain: Int { KFCore.feedGain }
-
-    /// true=本次可喂(并占下冷却时刻);false=冷却中
-    public func feedAllowed(now: Date = Date()) -> Bool {
-        let last = UserDefaults.standard.object(forKey: Self.kLastFeedAt) as? Date
-        guard KFCore.feedAllowed(nowMs: Self.ms(now), lastMs: last.map(Self.ms)) else { return false }
-        UserDefaults.standard.set(now, forKey: Self.kLastFeedAt)
-        return true
-    }
-
-    /// 抚摸(点击)冷却 60 秒(防狂点秒满)。【可调】
-    public static var petCooldown: TimeInterval { TimeInterval(KFCore.petCooldownMs) / 1000 }
-
-    /// true=本次点击计分(并占下冷却);false=冷却中
-    public func petAllowed(now: Date = Date()) -> Bool {
-        let last = UserDefaults.standard.object(forKey: Self.kLastPetAt) as? Date
-        guard KFCore.petAllowed(nowMs: Self.ms(now), lastMs: last.map(Self.ms)) else { return false }
-        UserDefaults.standard.set(now, forKey: Self.kLastPetAt)
-        return true
-    }
-
-    // MARK: - 菜单状态行(状态可见纪律)
-
+    /// 菜单状态行(状态可见纪律)
     public var menuTitle: String {
-        var t = "❤️ " + Language.t(stage.langKey) + (stage == .bonded ? "" : " · \(intimacy)/100")
-        if hatchCount > 0 {
-            t += String(format: " " + Language.t("growth.hatchCountSuffix"), hatchCount)
-        }
-        return t
+        KFCore.growthMenuTitle(intimacy: intimacy, hatchCount: hatchCount, zh: Language.current == "zh")
     }
 
-    init() {
-        let d = UserDefaults.standard
-        _intimacy = d.object(forKey: Self.kIntimacy) != nil
-            ? min(100, max(0, d.integer(forKey: Self.kIntimacy))) : 0
-        // 旧版一次性标志迁移:已孵化过 → 计数 1
-        if d.object(forKey: Self.kHatchCount) != nil {
-            hatchCount = max(0, d.integer(forKey: Self.kHatchCount))
-        } else {
-            hatchCount = d.bool(forKey: Self.kHatched) ? 1 : 0
+    // MARK: - 与执行器对接
+
+    /// 启动时读出持久化状态(交给脑)
+    func stored() -> KFCore.Growth {
+        Growth.load(from: .standard)
+    }
+
+    /// 脑报告状态变了:写回 UserDefaults,亲密度 / 孵化次数有变则广播
+    func persist(_ g: KFCore.Growth) {
+        if Growth.save(g, to: .standard) {
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
         }
+    }
+
+    // MARK: - 持久化(纯函数:给一份 UserDefaults 就能读写;kf-tests 用独立 suite 直接打)
+
+    /// 读出成长状态。没存过 → 全 0;当日没记过 → 每日获取量从 0 起;旧版一次性孵化标志迁移成计数 1;
+    /// 脏数据(越界 / 解析不了)钳回合法范围。`today` 是本地日期序号,由调用方给。
+    public static func load(from d: UserDefaults, today: Int64 = Growth.today()) -> KFCore.Growth {
+        let intimacy = d.object(forKey: kIntimacy) != nil ? min(100, max(0, d.integer(forKey: kIntimacy))) : 0
+        let hatch: Int
+        if d.object(forKey: kHatchCount) != nil {
+            hatch = max(0, d.integer(forKey: kHatchCount))
+        } else {
+            hatch = d.bool(forKey: kHatched) ? 1 : 0
+        }
+        // 日期戳解析得出天数才认当日获取量;没存过 / 存坏了 → 从 0 起
+        let stamped = dayNumber(fromStamp: d.string(forKey: kDayStamp) ?? "")
+        return KFCore.Growth(
+            intimacy: intimacy,
+            hatchCount: hatch,
+            lastFeedMs: (d.object(forKey: kLastFeedAt) as? Date).map(ms),
+            lastPetMs: (d.object(forKey: kLastPetAt) as? Date).map(ms),
+            day: stamped ?? today,
+            dayGain: Int64(stamped.map { _ in max(0, d.integer(forKey: kDayGain)) } ?? 0)
+        )
+    }
+
+    /// 写回。返回亲密度 / 孵化次数是否有变化(调用方据此决定广播)。
+    @discardableResult
+    public static func save(_ g: KFCore.Growth, to d: UserDefaults) -> Bool {
+        let old = load(from: d, today: g.day)
+        d.set(g.intimacy, forKey: kIntimacy)
+        d.set(g.hatchCount, forKey: kHatchCount)
+        if let at = g.lastFeedMs.map(date(fromMs:)) { d.set(at, forKey: kLastFeedAt) } else { d.removeObject(forKey: kLastFeedAt) }
+        if let at = g.lastPetMs.map(date(fromMs:)) { d.set(at, forKey: kLastPetAt) } else { d.removeObject(forKey: kLastPetAt) }
+        d.set(stamp(g.day), forKey: kDayStamp)
+        d.set(g.dayGain, forKey: kDayGain)
+        return old.intimacy != g.intimacy || old.hatchCount != g.hatchCount
+    }
+
+    // MARK: - 本地日期(与 kf-core 的成长系统同一口径:自 1970-01-01 起的天数,按本地日历算)
+
+    /// 日期戳固定用公历 + POSIX:不随用户的日历(佛历 / 日本历)/ 地区设置变,存进去的字符串永远读得回来
+    private static let formatter: DateFormatter = {
         let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd"
-        dayStamp = d.string(forKey: Self.kDayStamp) ?? ""
-        dayGain = dayStamp == f.string(from: Date()) ? max(0, d.integer(forKey: Self.kDayGain)) : 0
-        if dayStamp != f.string(from: Date()) { dayStamp = f.string(from: Date()) }
+        return f
+    }()
+
+    /// 本地时区的公历
+    private static let calendar: Calendar = {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = .current
+        return c
+    }()
+    /// 本地日历里 1970-01-01 的零点:日期序号从这里数起
+    private static let epochMidnight = calendar.date(from: DateComponents(year: 1970, month: 1, day: 1))
+        ?? Date(timeIntervalSince1970: 0)
+
+    private static func ms(_ date: Date) -> Int64 { Int64((date.timeIntervalSince1970 * 1000).rounded()) }
+    private static func date(fromMs ms: Int64) -> Date { Date(timeIntervalSince1970: Double(ms) / 1000) }
+
+    /// 今天的本地日期序号(自 1970-01-01 起的天数,按本地日历算;与 kf-core 的成长系统同一口径)
+    public static func today() -> Int64 { dayNumber(of: Date()) }
+
+    /// 某一时刻所在的本地日期序号。按日历数天数(不是拿秒数除 86400):任何时区、任何夏令时都对
+    private static func dayNumber(of date: Date) -> Int64 {
+        Int64(calendar.dateComponents([.day], from: epochMidnight, to: calendar.startOfDay(for: date)).day ?? 0)
+    }
+
+    /// 日期序号 → "yyyy-MM-dd"(该日本地零点的日期)
+    private static func stamp(_ day: Int64) -> String {
+        guard let date = calendar.date(byAdding: .day, value: Int(day), to: epochMidnight) else { return "" }
+        return formatter.string(from: date)
+    }
+
+    /// "yyyy-MM-dd" → 本地日期序号;解析不了返回 nil
+    private static func dayNumber(fromStamp stamp: String) -> Int64? {
+        guard let date = formatter.date(from: stamp) else { return nil }
+        return dayNumber(of: date)
     }
 }

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Mac 自动化回归:KF_TEST 场景 + 日志断言 + 快照正立像素校验。
-# 用法:./tools/run_tests.sh [场景...]  (默认全部:smoke sleepwake themecycle vis_toggle)
+# 用法:./tools/run_tests.sh [场景...]  (默认全部 7 个)
+# 每个场景都开 KF_TRACE:执行器把脑进出的每条事件 / 命令记进日志,跑完由 tools/check_trace.py 对账
+# (每段移动接着上一个位置、落点都在屏内、没有命令循环)——场景只断言状态字符串,坐标换算和时序靠对账兜。
 # 退出码 0=全过;非 0=有失败(CI/发版前跑)。
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -22,7 +24,7 @@ run_one() {
   local start_line="TEST-START $name"
   local before; before=$(wc -l < "$LOG" 2>/dev/null || echo 0); before=${before:-0}
   echo "── 场景 $name"
-  KF_TEST="$name" "$BIN" >/dev/null 2>&1 &
+  KF_TRACE=1 KF_TEST="$name" "$BIN" >/dev/null 2>&1 &
   local pid=$!
   local result=""
   for i in $(seq 1 $TIMEOUT); do
@@ -53,6 +55,11 @@ run_one() {
       [ "$bad" -eq 0 ] && echo "  ✅ 6 主题帧数齐全" || { echo "  ❌ $bad 个主题帧数不足"; rc=1; }
       ;;
   esac
+
+  # 追踪对账(脑与壳对"鸟在哪"始终一致、落点在屏内)
+  if [ -x "$PY" ]; then
+    "$PY" tools/check_trace.py "$LOG" "$before" all || rc=1
+  fi
 
   # 快照正立校验(鸟头窄在上;倒立则上宽下窄)——针对之前的倒鸟回归
   if [ -f "$SNAP" ] && [ -x "$PY" ]; then
@@ -99,7 +106,7 @@ BIN="$APP_BIN"
 
 # 注意必须 "${SCENARIOS[@]}":此前的 `for s in $SCENARIOS` 只展开数组首元素——
 # 显式传多个场景名时只跑第一个(不带参数时靠字符串拆分碰巧跑全),2026-12-23 实跑时暴露
-SCENARIOS=("${@:-smoke sleepwake themecycle vis_toggle}")
+SCENARIOS=("${@:-smoke sleepwake themecycle vis_toggle weather_acts growth_acts growth_hatch}")
 FAILED=0
 for s in ${SCENARIOS[*]}; do
   run_one "$s" || FAILED=1
