@@ -55,8 +55,10 @@ bash tools/render_smoke.sh                       # 页面渲染冒烟(先 build;
 特效在屏幕上的样子、系统睡眠唤醒——只有 Mac 场景回归(带追踪对账)和人工观察,Windows 连场景回归都没有(等 N5105)。
 Windows 在 Mac 上能做的有三层:壳的单测(假平台)、Rust↔页面的契约对账(读两边源码)、带 Tauri 桩的页面渲染冒烟
 (headless Chrome 里把 Rust 会发的事件演一遍——证"页面活",不证真实渲染节奏,更不证 Win32)。
-汇报"修完"必须写明验证方式,"仅推理""交叉编译过"不算验证过行为。CI(`lint.yml`)在推送 `kf-core/`、`Sources/`、`Tests/`、
-`windows/`、`tools/`、`Package.swift`、workflows 时触发,纯文档改动不触发。
+汇报"修完"必须写明验证方式,"仅推理""交叉编译过"不算验证过行为。CI(`lint.yml`)在 **PR 和 `main` 的推送**上触发
+(只推分支不触发——想让 CI 跑分支就得有 PR;2026-12-25 等了半天才想起来),路径过滤 `kf-core/`、`Sources/`、`Tests/`、
+`windows/`、`tools/`、`Package.swift`、workflows,纯文档改动不触发。`windows-check` 在真的 Windows runner 上跑页面测试、
+渲染冒烟和壳的全部单测——它是"Windows 目标上编译过、逻辑测试过"的证据,不是"在 Windows 桌面上跑过"的证据。
 
 ### 验证外观(关键坑)
 

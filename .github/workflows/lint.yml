@@ -66,16 +66,16 @@ jobs:
             echo "::error::new URL 的 base 用 BASE_URL(\"/\") 是非法 base,运行时抛 Invalid URL 静默杀死内联脚本后半段(关于窗按钮全灭潜伏 8 版)。资产路径一律模板串拼接 \${import.meta.env.BASE_URL}…。"
             exit 1
           fi
-      - name: 纯逻辑单测(node --test,零依赖;版本比较教训:正常流对、边界态错的 bug 靠它拦)
+      - name: 页面测试(node --test:页面边界 + Rust↔页面契约;纯逻辑单测都在 cargo test 里)
         working-directory: windows
         run: npm ci && npm test
       - name: 前端类型检查 + 构建(tsc --noEmit,不再产出会遮蔽 .ts 的 .js)
         working-directory: windows
         run: npm run build
-      - name: html 渲染冒烟(headless 真渲染;v1.7.4~24 关于窗无按钮潜伏 8 版的机器防线——grep/build 只证代码在,这里证页面活)
+      - name: html 渲染冒烟(headless 真渲染;主窗与两个舞台页带 Tauri 桩。v1.7.4~24 关于窗无按钮潜伏 8 版的机器防线——grep/build 只证代码在,这里证页面活)
         shell: bash
         run: bash tools/render_smoke.sh
-      - name: Rust 单测(lan.rs 虚拟网卡判据;协议纯函数已并入 kf-core)
+      - name: Rust 单测(Windows 壳的执行器 / 输入 / 持久化 / 天气 / 屎监测,用假平台;lan.rs 虚拟网卡判据)
         working-directory: windows/src-tauri
         run: cargo test
       - name: kf-core 单测(Windows target 下也跑一遍:核心不许有平台相关的编译差异)

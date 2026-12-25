@@ -175,7 +175,7 @@ for c in brain.tick(now_ms, &world) { … }      // 壳:按固定节拍推进,�
 | WP1 纯函数 | 完成 | 版本比较 / 昼夜节律 / 天气映射与权重 / 成长 / 局域网协议进核心;Mac 的 Swift 孪生与 Windows `lan.rs` 改走核心;两端对账用例并成 `kf-core/tests/win_parity.rs`(44 条) |
 | WP2 脑与模拟器 | 完成 | `kf-core/src/brain/`(`mod.rs` 状态与 think、`act.rs` 全部动作与续体、`perch.rs` 栖窗跟随、`cmd.rs` 契约、`types.rs`、`rng.rs`、`sim.rs` 无头模拟器)+ `ffi.rs` 的脑 ABI;`tests/brain_sim.rs` 46 条(6 种子 × 2 小时长跑不变量 + 每个动作的覆盖) |
 | WP3 Mac 壳 | 完成 | `Behavior.swift` 从 1376 行状态机改写为执行器(事件进 / 命令出,一个由 `wantsTick` 开关的定时器);`Growth.swift` 改成脑的门面 + 可单测的持久化纯函数;场景回归 7 项打到新脑并加追踪对账 |
-| WP4 Windows 壳 | 代码完成,真机验收未做 | `windows/src-tauri/src/shell/`:Rust 壳线程接管行为(执行器 / 输入 / 持久化 / 天气 / 屎监测),页面缩成渲染器与表单;壳的单测 87 条(Mac 上用假平台跑)、Windows 目标交叉编译零警告、页面测试 13 条(边界 5 + Rust↔页面契约 8)、构建与渲染冒烟全过(update / settings 直接渲染,主窗与两个舞台页带 Tauri 桩)。**没在真 Windows 上跑过** |
+| WP4 Windows 壳 | 代码完成,真机验收未做 | `windows/src-tauri/src/shell/`:Rust 壳线程接管行为(执行器 / 输入 / 持久化 / 天气 / 屎监测),页面缩成渲染器与表单;壳的单测 87 条(假平台)、Windows 目标交叉编译零警告、页面测试 13 条(边界 5 + Rust↔页面契约 8)、构建与渲染冒烟全过(update / settings 直接渲染,主窗与两个舞台页带 Tauri 桩);这几样 CI 的 `windows-check` 已在真的 Windows runner 上跑过一遍全过。**没在真 Windows 桌面上跑过** |
 | WP5 美术 | 样稿阶段 | v2 三款样稿待拍板 |
 | 收口 | 未开始 | 双端真机验收、发版(本文件届时归档到 `history/`) |
 
@@ -255,12 +255,15 @@ for c in brain.tick(now_ms, &world) { … }      // 壳:按固定节拍推进,�
   命令 → 动作的映射、坐标换算、命中与拖拽、主循环的节拍、舞台没就绪时的补发、设置文件与迁移、天气、屎的承载面监测、舞台包围盒。
   其中埋在二进制里的六个 `hit.bin` 都被解析器原样读回,并有一条守着"嵌进去的 = 磁盘上那份"。
 - Windows 目标交叉编译(`cargo check --target x86_64-pc-windows-gnu --all-targets`,debug 与 release):零错误零警告。
-  **交叉编译过只证明 Windows 那层能编出来,不算跑过。**(推送后 `lint.yml` 的 windows-check 会在 Windows runner 上把这 87 条再跑一遍。)
+  **交叉编译过只证明 Windows 那层能编出来,不算跑过。**
 - Rust↔页面契约(`npm test`,8 条):读两边源码,核事件名、命令名、载荷键——25 个 Rust 事件、35 个页面监听、12 个命令、11 处载荷键,
   两个方向都对得上。四种故意制造的不一致都被抓住。
 - 页面渲染冒烟:update 七项、settings 五控件直接渲染;主窗渲染器 49 项、特效舞台 33 项、裂纹舞台 9 项带 Tauri 桩演了一遍(主窗那 49 项里有整条手动检查更新的流程),
   连跑六次全绿。故意弄死页面、让处理函数抛错、漏挂监听,三种都被抓住。
-- **全没验的:在真 Windows 上跑起来。** Win32 调用本身(`SetWindowPos` 的标志、`MonitorFromWindow`、`GetAsyncKeyState`)、
+- CI(`lint.yml` 的 `windows-check`,PR #2,真的 Windows runner + MSVC):这 87 条壳单测、kf-core 117 条、页面测试 13 条、
+  渲染冒烟 91 项全部跑过且全过,编译零警告。这证明的是"Windows 目标上编得出来、逻辑测试过",**不是**"在 Windows 桌面上跑过"。
+  (第一轮红过一次:冒烟脚本在 Windows 上打印中文时编码崩了,本地 macOS 测不出来;已修。)
+- **全没验的:在真 Windows 桌面上跑起来。** Win32 调用本身(`SetWindowPos` 的标志、`MonitorFromWindow`、`GetAsyncKeyState`)、
   Tauri 从非主线程发事件 / 移窗 / 建窗的行为、WebView2 从隐藏恢复后的渲染、托盘——这些只有真机能证明。
   清单在 `docs/TESTING.md「Windows 真机」`,N5105 上线后逐项过。**在此之前不要发 Windows 版。**
 
