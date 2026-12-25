@@ -234,7 +234,7 @@ fn ui_lang() -> String {
 }
 
 /// 更新检查的结果
-#[derive(serde::Serialize)]
+#[derive(Debug, PartialEq, serde::Serialize)]
 struct UpdateCheck {
     /// 线上最新版的 tag(限流 / 异常响应拿不到就是 None)
     latest: Option<String>,
@@ -245,39 +245,53 @@ struct UpdateCheck {
 /// 查更新:问 GitHub 最新 release 的 tag,和当前版本比。比较逻辑在 kf-core(与 Mac 同一份)。
 /// 网络级失败 3 秒后重试一次(系统代理的境外节点抖动,老板 N5105 实锤);HTTP 状态码不重试。
 /// 联网是阻塞调用,所以放线程池上跑(`spawn_blocking`):同步命令会占着主线程,托盘与窗口全冻。
+///
+/// `json` = 页面用浏览器网络栈取回来的报文;不传就由这里自己联网。留这条入口是因为这里的 HTTP 库只认系统设置里的
+/// "手动代理服务器",不执行"自动配置脚本"(PAC)——PAC 模式下等于直连。页面的网络栈(WebView2)两种都认,
+/// 所以页面先问这里、取不到再自己去取,把报文交回来。判断(解析与比较)仍然只在这一份。
 #[tauri::command]
-async fn update_check(app: tauri::AppHandle) -> Result<UpdateCheck, String> {
-    tauri::async_runtime::spawn_blocking(move || update_check_blocking(&app)).await.map_err(|e| e.to_string())?
+async fn update_check(app: tauri::AppHandle, json: Option<String>) -> Result<UpdateCheck, String> {
+    tauri::async_runtime::spawn_blocking(move || match json {
+        Some(text) => Ok(from_release_json(&text, &app.package_info().version.to_string())),
+        None => update_check_blocking(&app),
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
+
+const RELEASES_LATEST: &str = "https://api.github.com/repos/hizml/KingfisherPet/releases/latest";
 
 fn update_check_blocking(app: &tauri::AppHandle) -> Result<UpdateCheck, String> {
     let client = shell::weather::http_client().ok_or_else(|| "HTTP 客户端建不起来".to_string())?;
     let current = app.package_info().version.to_string();
-    const URL: &str = "https://api.github.com/repos/hizml/KingfisherPet/releases/latest";
     let mut last_err = String::new();
     for attempt in 0..2 {
         if attempt == 1 {
             std::thread::sleep(std::time::Duration::from_secs(3));
             crate::kflog::kflog(&format!("update: 检查网络失败({last_err}),3s 后重试一次"));
         }
-        let resp = client.get(URL).header("Accept", "application/vnd.github+json").send();
+        let resp = client.get(RELEASES_LATEST).header("Accept", "application/vnd.github+json").send();
         match resp {
             Ok(r) if !r.status().is_success() => return Err(format!("HTTP {}", r.status().as_u16())),
             Ok(r) => {
-                let tag = r
-                    .json::<serde_json::Value>()
-                    .map_err(|e| e.to_string())?
-                    .get("tag_name")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                // 拿不到 tag_name(限流 / 异常响应)= 当没有新版:宁可这次不提示,不弹"发现新版本 undefined"
-                let has_new = tag.as_deref().map(|t| kf_core::version::is_newer(t, &current)).unwrap_or(false);
-                return Ok(UpdateCheck { latest: tag, current, has_new });
+                let text = r.text().map_err(|e| e.to_string())?;
+                crate::kflog::kflog(&format!("update: 取到 release 信息({} 字节)", text.len()));
+                return Ok(from_release_json(&text, &current));
             }
             Err(e) => last_err = e.to_string(),
         }
     }
     Err(format!("网络失败({last_err})"))
+}
+
+/// 从 GitHub release 接口的报文里取 tag 并与当前版本比。拿不到 tag_name(限流 / 异常响应)= 当没有新版:
+/// 宁可这次不提示,不弹"发现新版本 undefined"
+fn from_release_json(text: &str, current: &str) -> UpdateCheck {
+    let tag = serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| v.get("tag_name").and_then(|t| t.as_str()).map(str::to_string));
+    let has_new = tag.as_deref().map(|t| kf_core::version::is_newer(t, current)).unwrap_or(false);
+    UpdateCheck { latest: tag, current: current.to_string(), has_new }
 }
 
 /// 渲染器启动时问一句:现在该画什么(状态在 Rust,页面重载后要能对上)
@@ -1315,4 +1329,29 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 页面网络栈取回的报文与这里自己取回的走同一个解析:tag 在就有,比较只问 kf-core
+    #[test]
+    fn release_json_yields_the_tag_and_lets_kf_core_compare() {
+        let r = from_release_json(r#"{"tag_name":"v1.8.0","name":"x"}"#, "1.7.29");
+        assert_eq!(r, UpdateCheck { latest: Some("v1.8.0".into()), current: "1.7.29".into(), has_new: true });
+        // 本地比线上新:不提示(比较的边界在 kf-core 测过)
+        let r = from_release_json(r#"{"tag_name":"v1.7.28"}"#, "1.7.29");
+        assert_eq!((r.latest.as_deref(), r.has_new), (Some("v1.7.28"), false));
+    }
+
+    /// 拿不到 tag_name(限流 / 异常响应 / 坏 JSON)= 当没有新版,不弹"发现新版本 undefined"
+    #[test]
+    fn release_json_without_a_tag_means_no_new_version() {
+        for text in [r#"{"message":"API rate limit exceeded"}"#, "{}", "not json", ""] {
+            let r = from_release_json(text, "1.7.29");
+            assert_eq!((r.latest, r.has_new), (None, false), "{text}");
+            assert_eq!(r.current, "1.7.29");
+        }
+    }
 }

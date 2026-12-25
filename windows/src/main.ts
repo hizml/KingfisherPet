@@ -23,6 +23,8 @@ interface RendererState {
 }
 /** Rust 的更新检查结果(比较逻辑在 kf-core,与 Mac 同一份) */
 interface UpdateCheck { latest?: string | null; current: string; has_new: boolean }
+/** GitHub 的 release 接口。页面自己只在一个时候碰它:Rust 取不到报文时的兜底运输(见 fetchUpdateCheck) */
+const RELEASES_API = "https://api.github.com/repos/hizml/KingfisherPet/releases";
 
 const petWin = getCurrentWindow();
 const lib = new SpriteLibrary();
@@ -138,7 +140,7 @@ function tick(now?: number) {
   requestAnimationFrame(tick);
 }
 
-// ───────── 更新流程(查版本与比较在 Rust 的 update_check;这里只管弹窗与走更新插件)─────────
+// ───────── 更新流程(查版本与比较在 Rust 的 update_check;这里只管弹窗、走更新插件,以及 Rust 取不到时的兜底运输)─────────
 
 async function setupUpdateFlow() {
   // 手动(托盘):总是给反馈;自动(Rust 定时叫):静默,有新版且没提示过才弹一次
@@ -159,6 +161,22 @@ async function setupUpdateFlow() {
     await run;
   }
   const zhUI = () => zh;
+  /** 查更新:先让 Rust 查(比较逻辑只有它那一份)。Rust 的网络库取不到时,改由页面的网络栈把报文取回来交给 Rust 解析。
+   *  留这条兜底是因为 Windows 的"自动配置脚本"(PAC)代理只有浏览器的网络栈认,Rust 的 HTTP 库只读"手动代理服务器"那一项,
+   *  PAC 模式下等于直连。页面只运输,不判断 */
+  async function fetchUpdateCheck(): Promise<UpdateCheck> {
+    try {
+      return await invoke<UpdateCheck>("update_check");
+    } catch (e) {
+      emit("log", "update: Rust 侧没取到(" + String(e) + "),改由页面网络栈兜底").catch(() => {});
+      const res = await fetch(`${RELEASES_API}/latest`, {
+        headers: { Accept: "application/vnd.github+json" },
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      return await invoke<UpdateCheck>("update_check", { json: await res.text() });
+    }
+  }
   async function doCheckUpdate(silent: boolean) {
     // 单窗单框流(老板要求,Mac 同款):手动检查立即开窗「正在检查新版本…」,
     // 结果 emitTo update 窗原地变形;emit 失败(窗没了)回退传统开窗
@@ -169,7 +187,7 @@ async function setupUpdateFlow() {
       catch { await openUpdateDialog(qs, ttCk); }
     };
     try {
-      const r = await invoke<UpdateCheck>("update_check");
+      const r = await fetchUpdateCheck();
       if (!r.latest) throw new Error("响应无 tag_name");   // 限流 / 异常响应:走 catch,不弹"发现新版本 undefined"
       if (silent) {
         invoke("set_update_badge", { on: r.has_new }).catch(() => {});

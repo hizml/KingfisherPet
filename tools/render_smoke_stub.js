@@ -10,7 +10,7 @@
 
 (() => {
   const page = (location.pathname.split("/").pop() || "index.html").replace(/\.html$/, "");
-  const report = { page, checks: [], errors: [], unknown: [], calls: [], emits: [], listens: [] };
+  const report = { page, checks: [], errors: [], unknown: [], calls: [], emits: [], listens: [], windows: [], updates: [], fetches: [] };
   const check = (name, ok, detail) => {
     report.checks.push({ name, ok: !!ok, detail: detail === undefined ? "" : String(detail) });
   };
@@ -26,7 +26,28 @@
     index: {
       migrate_local_storage: () => null,
       renderer_state: () => ({ anim: "idle", facing_right: true, sleeping: false, theme: "flat", speed: 1, sound: true, zh: true }),
+      // 更新检查:不带报文 = 让 Rust 自己联网,桩里模拟"连不上"(PAC 代理下 Rust 的 HTTP 库就是这个结果);
+      // 带报文 = 页面网络栈兜底取回来的,照 Rust 的 update_check 解析 tag 再交给 kf-core 比较
+      update_check: (args) => {
+        if (args.json === undefined) return Promise.reject(new Error("网络失败(桩:Rust 的 HTTP 库连不上)"));
+        const tag = JSON.parse(args.json).tag_name ?? null;
+        return Promise.resolve({ latest: tag, current: "1.0.0", has_new: tag === "v9.9.9" });
+      },
+      set_update_badge: () => null,
+      "plugin:window|get_all_windows": () => [],                       // 还没有弹窗 → 新建
+      "plugin:webview|create_webview_window": (args) => { report.windows.push(args.options.label); return null; },
+      "plugin:app|version": () => "1.0.0",
+      "plugin:updater|check": () => Promise.reject(new Error("桩:没有更新包")),   // 探测失败 → 页面走"前往下载"那种结果
     },
+  };
+
+  // 页面网络栈兜底那次 fetch 不许真的出网:拦下来,给一份 GitHub 样式的报文
+  const realFetch = window.fetch;
+  window.fetch = (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (!url.startsWith("https://api.github.com/")) return realFetch(input, init);
+    report.fetches.push({ url, accept: (init && init.headers && init.headers.Accept) ?? null });
+    return Promise.resolve({ ok: true, status: 200, text: async () => JSON.stringify({ tag_name: "v9.9.9" }) });
   };
 
   window.__TAURI_INTERNALS__ = {
@@ -51,6 +72,7 @@
         return Promise.resolve(null);
       }
       report.calls.push(cmd);
+      if (cmd === "update_check") report.updates.push({ json: args.json });
       const table = ANSWERS[page] || {};
       if (Object.hasOwn(table, cmd)) return Promise.resolve(table[cmd](args));
       report.unknown.push(cmd);
@@ -141,6 +163,20 @@
     deliver("lang", "zh");
     await sleep(200);
     check("醒来回 walk", src().includes("/ink/walk_"), src());
+
+    // 更新流程(手动检查):开弹窗 → 先问 Rust → Rust 的网络库连不上(模拟 PAC 代理)→ 页面网络栈兜底取回报文
+    // → 交给 Rust 解析比较 → 结果发给弹窗。更新插件的探测在桩里失败,所以是"前往下载"那种结果
+    const before = report.emits.length;
+    deliver("check-update", null);
+    await until(() => report.emits.slice(before).some((e) => e.event === "update-result"));
+    const asked = report.updates.map((a) => (a.json === undefined ? "rust" : "json:" + JSON.parse(a.json).tag_name));
+    check("check-update: 先问 Rust,取不到才由页面兜底运输", asked.join(" → ") === "rust → json:v9.9.9", asked.join(" → "));
+    check("check-update: 兜底只取 release 接口,带 GitHub 要的 Accept 头", report.fetches.length === 1
+      && report.fetches[0].url === "https://api.github.com/repos/hizml/KingfisherPet/releases/latest"
+      && report.fetches[0].accept === "application/vnd.github+json", JSON.stringify(report.fetches));
+    check("check-update: 开了更新弹窗", report.windows.includes("update"), JSON.stringify(report.windows));
+    const result = report.emits.slice(before).find((e) => e.event === "update-result");
+    check("check-update: 结果发给弹窗", !!result && result.payload.qs === "t=found&latest=v9.9.9&cur=1.0.0", JSON.stringify(result && result.payload));
   }
 
   // ───────── 特效舞台(阴影 / 树枝 / 屎 / 特效 / 访客)─────────

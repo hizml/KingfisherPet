@@ -92,5 +92,9 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    # Windows 上 Python 的标准输入输出默认不是 UTF-8( runner 上是 cp1252):读报告、打印带中文的结论都会炸——
+    # 2026-12-25 第一次上 CI 就死在打印"通过"那一行(页面其实都过了)。三个流一律按 UTF-8 走,坏字节替换不抛
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
     threading.excepthook = lambda a: None   # 客户端提前断开是常事(Chrome 丢弃预加载),不刷屏
     sys.exit(main(sys.argv))

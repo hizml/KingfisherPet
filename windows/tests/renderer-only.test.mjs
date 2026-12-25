@@ -32,11 +32,21 @@ test("页面不持有权威状态(localStorage 只许启动时读一次做迁移
   assert.ok(read("src/main.ts").includes('invoke("migrate_local_storage"'), "老版本的 localStorage 迁移不能丢");
 });
 
-test("页面不自己联网查天气或查版本(都在 Rust;只留设置窗的和风 Key 测试)", () => {
+test("页面不自己联网查天气或查版本(都在 Rust;只留两处例外)", () => {
+  // 例外一:设置窗的和风 Key 测试
   for (const [f, s] of all) {
-    assert.ok(!/api\.open-meteo\.com|geocoding-api\.open-meteo\.com|ipapi\.co|api\.github\.com/.test(s), `${f} 里不该再有联网地址`);
+    if (f !== "src/main.ts") {
+      assert.ok(!/api\.open-meteo\.com|geocoding-api\.open-meteo\.com|ipapi\.co|api\.github\.com/.test(s), `${f} 里不该有联网地址`);
+    }
+    assert.ok(!/api\.open-meteo\.com|geocoding-api\.open-meteo\.com|ipapi\.co/.test(s), `${f} 里不该再查天气`);
   }
   assert.ok(read("settings.html").includes("qweatherapi.com") || read("settings.html").includes("fetch("), "设置窗的 Key 测试保留");
+  // 例外二:主窗在 Rust 取不到 GitHub 报文时(Rust 的 HTTP 库不认 PAC 代理),用自己的网络栈把报文取回来交给 Rust。
+  // 只运输、不判断:解析与比较在 Rust 的 update_check,所以报文必须原样交回去
+  const main = read("src/main.ts");
+  assert.equal((main.match(/api\.github\.com/g) ?? []).length, 1, "GitHub 地址只许出现在兜底运输这一处");
+  assert.equal((main.match(/\bfetch\(/g) ?? []).length, 1, "主窗只许 fetch 这一次");
+  assert.ok(main.includes('invoke<UpdateCheck>("update_check", { json:'), "兜底取回的报文必须交给 Rust 解析与比较");
 });
 
 test("页面里没有行为状态机(帧序列名只从 Rust 的 anim 事件来)", () => {

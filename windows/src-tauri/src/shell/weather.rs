@@ -316,7 +316,8 @@ pub fn url_encode(s: &str) -> String {
 // ───────── 真正联网的抓取器 ─────────
 
 /// 联网抓取:15 秒超时;非 2xx / 网络失败 / 解析失败都记一行日志并返回 None。
-/// 走系统代理设置(reqwest 的 `system-proxy`:读注册表里的静态代理;自动配置脚本 PAC 不在覆盖范围内)。
+/// 走系统代理设置(reqwest 的 `system-proxy`:读注册表里的静态代理;自动配置脚本 PAC 不在覆盖范围内——
+/// 查更新因此留了"页面网络栈兜底"那条路,见 `lib.rs` 的 `update_check`)。
 pub fn http_get_json<'a>(
     client: &'a reqwest::blocking::Client,
     log: &'a dyn Fn(&str),
@@ -347,6 +348,8 @@ pub fn http_client() -> Option<reqwest::blocking::Client> {
     // rustls 在没人装过加密提供方时要自己装(ring;与更新插件同款,装过了会返回 Err,忽略即可)
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::blocking::Client::builder()
+        // 连接阶段单列一个短超时:连不上(代理没认出来、节点死了)要尽快失败,别把 15 秒整个耗在握手上
+        .connect_timeout(std::time::Duration::from_secs(6))
         .timeout(std::time::Duration::from_secs(15))
         .user_agent(concat!("KingfisherPet/", env!("CARGO_PKG_VERSION")))
         .build()
