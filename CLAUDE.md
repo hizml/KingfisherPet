@@ -38,7 +38,7 @@ swift run kf-tests                               # Mac 纯逻辑单测(零依赖
 ./tools/dev.sh                                   # 带测试菜单启动(先 ./build.sh)
 
 # ---- Windows(除真机运行外,在 Mac 上都能跑)----
-(cd windows/src-tauri && cargo test)             # Rust 单测:壳的执行器 / 输入 / 持久化 / 天气 / 屎监测……(85 条,用假平台)
+(cd windows/src-tauri && cargo test)             # Rust 单测:壳的执行器 / 输入 / 持久化 / 天气 / 屎监测……(87 条,用假平台)
 npm --prefix windows test                        # 页面边界测试(5 条)+ Rust↔页面契约(8 条):事件名 / 命令名 / 载荷键两边对得上
 npm --prefix windows run build                   # tsc --noEmit + vite build
 bash tools/render_smoke.sh                       # 页面渲染冒烟(先 build;需要 Chrome):update / settings 直接渲染,主窗与两个舞台页带 Tauri 桩
@@ -204,7 +204,8 @@ Mac 的 `Behavior.swift` 是执行器,不是状态机:它没有行为判断,只�
   主窗与两个舞台页离开 Tauri 一步走不了,冒烟给它们注入一个假的 `__TAURI_INTERNALS__`(`tools/render_smoke_stub.js`)。
 - **`.html` 内联脚本是纯 JS**:不能带 TS 语法;`const` 声明前的立即调用会 TDZ 崩掉整个脚本——初始化调用一律放全部声明之后。
 - **资产路径用模板串 `${import.meta.env.BASE_URL}Sprites/…`**,禁止 `new URL(x, import.meta.env.BASE_URL)`(运行时抛错,静默杀掉后面所有 DOM 创建)。**关键控件先创建,装饰放最后。**
-- **CSP 只在打包版注入**:页面要联网的只剩设置窗的和风 Key 测试(查版本、查天气在 Rust,不受 CSP 管)。
+- **CSP 只在打包版注入**:页面联网只有两处——设置窗的和风 Key 测试,主窗在 Rust 取不到 GitHub 报文时的兜底运输
+  (`fetchUpdateCheck`)。查版本与查天气的判断都在 Rust;新增外部请求域名必须同步 `tauri.conf.json` 的 `connect-src`,dev 下测不出来。
 
 **Rust 壳**(`windows/src-tauri/src/`):
 
@@ -226,6 +227,10 @@ Mac 的 `Behavior.swift` 是执行器,不是状态机:它没有行为判断,只�
 - **前端资源在生产包里是嵌进程序的,运行时磁盘上没有**:Rust 要用的资源(命中掩码 `hit.bin`)在编译期 `include_bytes!` 嵌进来
   (`shell/masks.rs`)。开发时读得到、装好之后读不到——这种"开发对、发布坏"必须从结构上排除。
 - **"跟鸟走"的坐标要加上鸟窗原点**:脑给的 `Effect` 偏移是相对鸟窗左上角的,不是屏幕本地坐标(`Shell::bird_point`)。
+- **Rust 的 HTTP 库不认 PAC 代理**:reqwest 的 `system-proxy` 在 Windows 上只读注册表的 `ProxyEnable` / `ProxyServer` / `ProxyOverride`
+  (hyper-util `client/proxy/matcher.rs`),不读 `AutoConfigURL`——系统代理用"自动配置脚本"时等于直连。WebView2 的网络栈两种都认。
+  所以查更新是:页面先问 Rust,取不到再用自己的网络栈把报文取回来交给 Rust 解析(`update_check(json)`);判断仍只有 Rust 那一份。
+  把联网从页面搬进 Rust 时,凡是用户可能走 PAC 的请求都要留这条兜底(天气没留:PAC 下走直连,国内源反而更快)。
 - **看门狗只有 Rust 一套**(`lib.rs`,15 秒):页面的看门狗随 `behavior.ts` 删了,自愈项一条没少,全在 Rust——含"主窗渲染器
   心跳丢失 → 重载页面"(页面每 30 秒报一次;只在它该活着时判,隐藏期间 WebView2 把定时器节流到近乎停,拿那一刻的心跳定罪会误杀)
   与"泄漏窗清理"。往里加自愈项时想想旧页面看门狗有没有对应的那条,别漏。

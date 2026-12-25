@@ -6,10 +6,10 @@
 |---|---|---|---|---|
 | **kf-core 单测 + 脑模拟器** | 共享核心:脑的全部动作与不变量(无头模拟器,假时钟 + 种子随机)、成长 / 局域网 / 昼夜 / 天气的纯函数、C ABI;两端原来的对账用例并成一份 | `cd kf-core && cargo test` | 117 条(46 模拟 + 27 单元 + 44 对账) | 本机、`lint.yml`(core-check、mac-check、windows-check)、`release.yml`(native-mac) |
 | Mac 纯逻辑单测 | 版本比较、Settings clamp、语言回退、昼夜节律、天气映射、成长的规则与持久化、局域网编解码 / 冷却 / 令牌、和风新版判定;成长一节经 Swift 包装直打真脑 | `swift run kf-tests` | 172 条 | 本机、`lint.yml`(mac-check)、`release.yml`(native-mac) |
-| Windows 壳单测 | 壳的执行器(命令 → 窗口 / 舞台事件 / 显隐 / 节拍)、输入(命中掩码、拖拽状态机)、主循环、坐标换算、阴影与树枝规则、舞台没就绪时的补发、设置文件的读写与迁移、天气抓取逻辑、屎的承载面监测;用假平台与脚本化的等待器,在 Mac 上跑 | `cd windows/src-tauri && cargo test` | 85 条 | 本机(Mac / Windows 都行)、`lint.yml`(windows-check,Windows runner 上再跑一遍)、`release.yml`(build) |
+| Windows 壳单测 | 壳的执行器(命令 → 窗口 / 舞台事件 / 显隐 / 节拍)、输入(命中掩码、拖拽状态机)、主循环、坐标换算、阴影与树枝规则、舞台没就绪时的补发、设置文件的读写与迁移、天气抓取逻辑、屎的承载面监测;用假平台与脚本化的等待器,在 Mac 上跑 | `cd windows/src-tauri && cargo test` | 87 条 | 本机(Mac / Windows 都行)、`lint.yml`(windows-check,Windows runner 上再跑一遍)、`release.yml`(build) |
 | Windows 页面测试 | 页面里不许有行为 / 权威状态 / 移窗 / 点击穿透 / 联网查天气查版本;Rust↔页面的事件名、命令名、载荷键两边对得上(读两边源码) | `npm --prefix windows test` | 13 条(边界 5 + 契约 8) | 本机、`lint.yml`(windows-check)、`release.yml`(build) |
 | Mac 场景回归 | 真进程跑剧本,日志断言 + 快照像素校验 + **追踪对账**(脑与壳对"鸟在哪"始终一致、落点在屏内) | `./tools/run_tests.sh [场景…]` | 7 个场景 | 仅本机(需图形会话) |
-| HTML 渲染冒烟 | headless 真渲染 `dist` 页面:update / settings 断言按钮 / 控件存在;主窗与两个舞台页带 Tauri 桩,把 Rust 会发的事件演一遍,断言画得出来、零抛错 | `bash tools/render_smoke.sh` | update 七项 + settings 五控件 + 带桩三页 87 项 | 本机、`lint.yml`(windows-check) |
+| HTML 渲染冒烟 | headless 真渲染 `dist` 页面:update / settings 断言按钮 / 控件存在;主窗与两个舞台页带 Tauri 桩,把 Rust 会发的事件演一遍,断言画得出来、零抛错 | `bash tools/render_smoke.sh` | update 七项 + settings 五控件 + 带桩三页 91 项 | 本机、`lint.yml`(windows-check) |
 | CI 静态门 | 见下 | 推送即跑 | — | `lint.yml` |
 
 **没被覆盖的**:真实平台——窗口真的动了没、拖拽跟不跟手、特效在屏幕上什么样、系统睡眠唤醒之后活不活。
@@ -71,7 +71,7 @@ runner 先 `tools/core.sh` 编核心、`swift build`、`KF_NO_LAUNCH=1 ./build.s
 其余调试用环境变量(Mac):`KF_TRACE=1` 行为追踪(见上)、`KF_SNAPSHOT=1` 出快照、`KF_DEMO=1` 2.5 秒后自动拉一坨、
 `KF_OPEN_SETTINGS=1` 自动弹设置窗、`KF_HOUR_OVERRIDE=<0-23>` 模拟时刻、`KF_DEV_MENU=1` 测试菜单。
 
-## Windows 壳的单测(`cd windows/src-tauri && cargo test`,85 条)
+## Windows 壳的单测(`cd windows/src-tauri && cargo test`,87 条)
 
 壳(`src-tauri/src/shell/`)除 `win.rs` 外都不碰 Win32:系统交互全走 `Platform` 这一个小接口。测试用一个**假平台**
 (`shell/test_support.rs`):记下壳让它干的每件事、按物理坐标挪"窗口"、提供几个假桌面窗口。所以壳的全部逻辑在 Mac 上就能验,
@@ -89,6 +89,7 @@ Win32 那层只剩薄薄的取事实、调系统。
 | `shell/stage.rs` | 4 | 舞台包围盒 = 工作区并集,按第一块显示器的缩放算,负坐标与坏 DPI 不出 NaN |
 | `shell/runtime.rs` | 5 | 主循环:闲着 30Hz、移动 60Hz、隐藏后无限期等消息;快照对别的线程可读 |
 | `shell/masks.rs` | 2 | 六个主题的掩码都嵌进来了,每个状态都有实体也都有空处;嵌的确实是素材管线写出来的那份 |
+| `src/lib.rs` | 2 | 从 GitHub release 报文里取 tag 并交给 kf-core 比较(页面兜底取回的报文与自己取的走同一个解析);拿不到 tag = 当没有新版 |
 | `src/prefs.rs`、`src/lan.rs` | 5 | 落盘与老键共用一个 JSON 根;虚拟网卡判据 |
 
 **这些测试证明不了 Win32 调用本身对不对**(`SetWindowPos` 的标志、`MonitorFromWindow` 的结果、`GetAsyncKeyState` 的读数、
@@ -130,7 +131,7 @@ bash tools/render_smoke.sh         # 需要 Chrome / Edge,可用 CHROME_BIN 指�
 
 | 页面 | 项数 | 演什么 |
 |---|---|---|
-| 主窗渲染器 | 45 | 按 `renderer_state` 画出第一帧与朝向;17 个监听都挂上了;脑的 21 种动画状态在素材表里都有序列、渲染器换得出帧;朝向、原地换装、速度 / 声音 / 睡眠 / 静音 / 媒体 / 语言事件 |
+| 主窗渲染器 | 49 | 按 `renderer_state` 画出第一帧与朝向;17 个监听都挂上了;脑的 21 种动画状态在素材表里都有序列、渲染器换得出帧;朝向、原地换装、速度 / 声音 / 睡眠 / 静音 / 媒体 / 语言事件;**整条手动检查更新的流程**:开弹窗 → 先问 Rust → Rust 连不上 → 页面网络栈兜底取回报文(桩里拦下这次 fetch,不出网)→ 交给 Rust → 结果发给弹窗 |
 | 特效舞台 | 33 | 握手报 `child-ready`;阴影与树枝画在载荷说的位置、发隐藏就收;12 种特效当场加东西;访客首帧穿来客皮肤;屎落下、落定、重落;`stage-origin` 平移 |
 | 裂纹舞台 | 9 | 握手;啄一下有裂纹、再啄变多(累积)、清屏擦干净 |
 

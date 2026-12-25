@@ -175,7 +175,7 @@ for c in brain.tick(now_ms, &world) { … }      // 壳:按固定节拍推进,�
 | WP1 纯函数 | 完成 | 版本比较 / 昼夜节律 / 天气映射与权重 / 成长 / 局域网协议进核心;Mac 的 Swift 孪生与 Windows `lan.rs` 改走核心;两端对账用例并成 `kf-core/tests/win_parity.rs`(44 条) |
 | WP2 脑与模拟器 | 完成 | `kf-core/src/brain/`(`mod.rs` 状态与 think、`act.rs` 全部动作与续体、`perch.rs` 栖窗跟随、`cmd.rs` 契约、`types.rs`、`rng.rs`、`sim.rs` 无头模拟器)+ `ffi.rs` 的脑 ABI;`tests/brain_sim.rs` 46 条(6 种子 × 2 小时长跑不变量 + 每个动作的覆盖) |
 | WP3 Mac 壳 | 完成 | `Behavior.swift` 从 1376 行状态机改写为执行器(事件进 / 命令出,一个由 `wantsTick` 开关的定时器);`Growth.swift` 改成脑的门面 + 可单测的持久化纯函数;场景回归 7 项打到新脑并加追踪对账 |
-| WP4 Windows 壳 | 代码完成,真机验收未做 | `windows/src-tauri/src/shell/`:Rust 壳线程接管行为(执行器 / 输入 / 持久化 / 天气 / 屎监测),页面缩成渲染器与表单;壳的单测 85 条(Mac 上用假平台跑)、Windows 目标交叉编译零警告、页面测试 13 条(边界 5 + Rust↔页面契约 8)、构建与渲染冒烟全过(update / settings 直接渲染,主窗与两个舞台页带 Tauri 桩)。**没在真 Windows 上跑过** |
+| WP4 Windows 壳 | 代码完成,真机验收未做 | `windows/src-tauri/src/shell/`:Rust 壳线程接管行为(执行器 / 输入 / 持久化 / 天气 / 屎监测),页面缩成渲染器与表单;壳的单测 87 条(Mac 上用假平台跑)、Windows 目标交叉编译零警告、页面测试 13 条(边界 5 + Rust↔页面契约 8)、构建与渲染冒烟全过(update / settings 直接渲染,主窗与两个舞台页带 Tauri 桩)。**没在真 Windows 上跑过** |
 | WP5 美术 | 样稿阶段 | v2 三款样稿待拍板 |
 | 收口 | 未开始 | 双端真机验收、发版(本文件届时归档到 `history/`) |
 
@@ -251,14 +251,14 @@ for c in brain.tick(now_ms, &world) { … }      // 壳:按固定节拍推进,�
 
 **WP4 实测(2026-12-25,全部在 Mac 上做的)**:
 
-- Windows 壳单测:`cd windows/src-tauri && cargo test` 85 条全过。除 `win.rs` 外的壳都不碰 Win32,用假平台与脚本化的等待器验:
+- Windows 壳单测:`cd windows/src-tauri && cargo test` 87 条全过。除 `win.rs` 外的壳都不碰 Win32,用假平台与脚本化的等待器验:
   命令 → 动作的映射、坐标换算、命中与拖拽、主循环的节拍、舞台没就绪时的补发、设置文件与迁移、天气、屎的承载面监测、舞台包围盒。
   其中埋在二进制里的六个 `hit.bin` 都被解析器原样读回,并有一条守着"嵌进去的 = 磁盘上那份"。
 - Windows 目标交叉编译(`cargo check --target x86_64-pc-windows-gnu --all-targets`,debug 与 release):零错误零警告。
-  **交叉编译过只证明 Windows 那层能编出来,不算跑过。**(推送后 `lint.yml` 的 windows-check 会在 Windows runner 上把这 85 条再跑一遍。)
+  **交叉编译过只证明 Windows 那层能编出来,不算跑过。**(推送后 `lint.yml` 的 windows-check 会在 Windows runner 上把这 87 条再跑一遍。)
 - Rust↔页面契约(`npm test`,8 条):读两边源码,核事件名、命令名、载荷键——25 个 Rust 事件、35 个页面监听、12 个命令、11 处载荷键,
   两个方向都对得上。四种故意制造的不一致都被抓住。
-- 页面渲染冒烟:update 七项、settings 五控件直接渲染;主窗渲染器 45 项、特效舞台 33 项、裂纹舞台 9 项带 Tauri 桩演了一遍,
+- 页面渲染冒烟:update 七项、settings 五控件直接渲染;主窗渲染器 49 项、特效舞台 33 项、裂纹舞台 9 项带 Tauri 桩演了一遍(主窗那 49 项里有整条手动检查更新的流程),
   连跑六次全绿。故意弄死页面、让处理函数抛错、漏挂监听,三种都被抓住。
 - **全没验的:在真 Windows 上跑起来。** Win32 调用本身(`SetWindowPos` 的标志、`MonitorFromWindow`、`GetAsyncKeyState`)、
   Tauri 从非主线程发事件 / 移窗 / 建窗的行为、WebView2 从隐藏恢复后的渲染、托盘——这些只有真机能证明。
@@ -308,7 +308,7 @@ for c in brain.tick(now_ms, &world) { … }      // 壳:按固定节拍推进,�
 | 6 | 屎的承载面监测在壳里:每秒看一眼承载窗口,连续 3 次不在才重落,只重落一次 | 以前在舞台页的 JS 里每 350 毫秒一跳、三跳查一次 Rust 的命令;新落点找原落点下方最近的表面(原实现的找法有笔误,实际总是掉 600 像素) |
 | 7 | 脑的时钟抹平"系统睡过一觉"(`clock.rs`) | `GetTickCount64` 把睡眠时间算进去,唤醒瞬间钟跳几小时,脑会以为所有待办都到期了;抹平后和 Mac 的时钟一个行为 |
 | 8 | 状态全在 `settings.json`;老版本的 localStorage 首次启动时由页面全量交给 Rust 迁移,只搬一次 | 页面不再持有任何状态,两个 WebView 的存储互不相通的老问题随之消失。**代价**:升级后的第一次启动出生在右下角而不是上次的位置(迁移发生在壳启动之后);第二次起恢复 |
-| 9 | 查版本与比较在 Rust(`update_check`),页面只管弹窗与走更新插件 | 版本比较只有核心那一份。**注意**:reqwest 读的是系统代理的静态配置,不支持自动配置脚本(PAC);纯 PAC 环境下自动检查会失败(静默降级为不提示)——更新插件自己下载时本来就有同样的限制 |
+| 9 | 查版本与比较在 Rust(`update_check`),页面只管弹窗与走更新插件;Rust 取不到报文时页面用自己的网络栈兜底运输 | 版本比较只有核心那一份。Rust 的 HTTP 库只读系统代理的"手动代理服务器",不执行"自动配置脚本"(PAC),PAC 下等于直连;WebView2 的网络栈认。所以页面先问 Rust,取不到再自己取回报文交给 Rust 解析(判断仍只有一份)。更新插件自己下载包时仍有同样的限制:PAC 下下载会失败,回退浏览器 |
 | 10 | 页面权限收回移窗 / 穿透 / 设尺寸 / 隐藏(`capabilities/default.json`) | 页面只是渲染器与表单;`npm test` 另外从源码上守着这条边界 |
 | 11 | 看门狗只剩 Rust 一套(15 秒),自愈项一条没少 | 页面的看门狗随 `behavior.ts` 删了。Rust 这套:壳线程 5 秒没跑一拍 → 熔断;鸟醒着却没有待办 60 秒 → 熔断;卡隐身自愈;尺寸对账;出屏找回;主窗渲染器心跳丢失 120 秒 → 重载页面(只在它该活着时判);泄漏窗清理 |
 | 12 | Rust↔页面的名字由测试对账(`windows/tests/contract.test.mjs`) | 两边只要有一个字母对不上,页面不报错、只是永远不动;假平台的单测查不出,Mac 上又没有真机。读两边源码逐个名字核,动态拼的名字一律不许 |

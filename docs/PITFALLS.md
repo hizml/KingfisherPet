@@ -92,6 +92,11 @@
   (开发时读得到,装好之后读不到,"开发对、发布坏")。
 - **不要用 Tauri 原生 `startDragging`**:那是 Win32 模态移动循环,窗口直接跟鼠标走,只能事后追着纠正,永远堵不住出界。
   现在拖拽整个在 Rust 壳里(`GetAsyncKeyState` 轮询左键 + 光标,`shell/input.rs`),页面是穿透的、不参与。
+- **Rust 的 HTTP 库在 Windows 上不认 PAC 代理**:reqwest 的 `system-proxy`(hyper-util `client/proxy/matcher.rs`)只读注册表的
+  `ProxyEnable` / `ProxyServer` / `ProxyOverride`,`ProxyEnable = 0` 就当没代理,不读 `AutoConfigURL`。Clash 一类工具的"PAC 模式"
+  正是只写 `AutoConfigURL`,于是 Rust 直连、WebView2 走代理——同一段时间里浏览器能通、Rust 不通(2026-12-25 把查版本搬进 Rust 时带进来,
+  对着库的源码才确认)。联网从页面搬进 Rust 时,用户可能走 PAC 的请求要留"页面网络栈兜底"那条路。更新插件自己下载包时同理,
+  PAC 下会失败并回退浏览器(老版本就这样)。
 - **`app.emit` 是广播,会落到每一个 WebView 里**(主窗、两个舞台、设置窗、弹窗),不只是发件人以为的那个窗口。
   发给某个窗口用 `emit_to`;两个舞台都监听同名事件时(握手时的 `stage-origin`),广播会让先就绪的被后到的改写。
 - **舞台窗的建窗与握手是异步的**(几百毫秒),这期间发往舞台的事件直接丢。发完就记进"已发"缓存的话,那一帧永远补不回来
@@ -104,6 +109,10 @@
 - **headless Chrome 的 `--virtual-time-budget` 只快进定时器,不出合成帧**:`requestAnimationFrame` 整个过程只触发一次
   (2026-12-25 实测:定时器 157 次,rAF 1 次)。靠"下一帧再动"的页面逻辑(屎下落、访客逐帧飞)在冒烟里根本没执行,而冒烟是绿的。
   桩里把 rAF 换成按定时器走;读回来的 `style.transition` 是浏览器序列化过的写法(逗号后带空格),别拿页面写的原串去比。
+- **Windows 上 Python 的标准输入输出默认不是 UTF-8**(Git Bash 的 runner 上是 cp1252):打印一句带中文的"通过"就
+  `UnicodeEncodeError`(2026-12-25 冒烟脚本第一次上 CI:三个页面其实都过了,死在打印结论那一行);读 UTF-8 的 JSON 则是
+  `UnicodeDecodeError`(发版版本门踩过)。脚本入口把 `sys.stdin / stdout / stderr` 一律 `reconfigure(encoding="utf-8")`,
+  文件读写显式写 `encoding="utf-8"`。本地 macOS 永远是 UTF-8,测不出来。
 - **`npm test` 的脚本里不能用通配符,也不能用目录参数**:`node --test tests/*.test.mjs` 在 Mac 上由 zsh 展开、本地绿;
   Windows 上 npm 经 cmd 跑脚本,cmd 不展开,CI 钉的 Node 20 也不自己展开 → `Could not find '…\*.test.mjs'`,CI 必红
   (2026-12-25 一度改成了通配符,写踩坑档案时才对着 CI 的 Node 版本与 shell 看出来)。目录参数 `node --test tests`
