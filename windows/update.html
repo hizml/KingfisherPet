@@ -34,7 +34,10 @@
       listen("update-result", (e) => { try { location.replace("update.html?" + (e.payload?.qs ?? "t=error")); } catch { /* */ } })
         .catch((err) => { emit("log", "update-win: 变形监听注册失败 " + String(err)).catch(() => {}); });
     };
-    const lang = localStorage.getItem("kf_lang") || "system";
+    // 界面语言由 Rust 定(settings.json 的 lang;老版本存在主窗的 localStorage 里,已迁走)。
+    // 包在 Promise 里再 catch:不在 Tauri 里打开(渲染冒烟的 headless Chrome)时 invoke 是同步抛的,
+    // 直接 .catch 接不住,整页脚本会死——按钮全不渲染
+    const lang = await Promise.resolve().then(() => invoke("ui_lang")).catch(() => "system");
     const zh = lang === "zh" || (lang === "system" && (navigator.language || "en").toLowerCase().startsWith("zh"));
     const close = () => getCurrentWindow().close();
     const open = (url) => invoke("open_url", { url });   // 失败(Reject)由调用方决定是否关窗

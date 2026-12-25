@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Mac 自动化回归:KF_TEST 场景 + 日志断言 + 快照正立像素校验。
-# 用法:./tools/run_tests.sh [场景...]  (默认全部:smoke sleepwake themecycle vis_toggle)
+# 用法:./tools/run_tests.sh [场景...]  (默认全部 7 个)
+# 每个场景都开 KF_TRACE:执行器把脑进出的每条事件 / 命令记进日志,跑完由 tools/check_trace.py 对账
+# (每段移动接着上一个位置、落点都在屏内、没有命令循环)——场景只断言状态字符串,坐标换算和时序靠对账兜。
 # 退出码 0=全过;非 0=有失败(CI/发版前跑)。
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -20,16 +22,16 @@ seg_grep() { # $1=start_marker $2=end_marker $3=pattern
 run_one() {
   local name="$1"
   local start_line="TEST-START $name"
-  local before=$(wc -l < "$LOG" 2>/dev/null || echo 0)
+  local before; before=$(wc -l < "$LOG" 2>/dev/null || echo 0); before=${before:-0}
   echo "── 场景 $name"
-  KF_TEST="$name" "$BIN" >/dev/null 2>&1 &
+  KF_TRACE=1 KF_TEST="$name" "$BIN" >/dev/null 2>&1 &
   local pid=$!
   local result=""
   for i in $(seq 1 $TIMEOUT); do
     sleep 1
-    result=$(tail -n +"$((before+1))" "$LOG" | grep -E "TEST $name (PASS|FAIL)" | tail -1 || true)
+    result=$(tail -n +"$((before+1))" "$LOG" 2>/dev/null | grep -E "TEST $name (PASS|FAIL)" | tail -1 || true)
     [ -n "$result" ] && break
-    kill -0 $pid 2>/dev/null || { sleep 1; result=$(tail -n +"$((before+1))" "$LOG" | grep -E "TEST $name (PASS|FAIL)" | tail -1 || true); break; }
+    kill -0 $pid 2>/dev/null || { sleep 1; result=$(tail -n +"$((before+1))" "$LOG" 2>/dev/null | grep -E "TEST $name (PASS|FAIL)" | tail -1 || true); break; }
   done
   kill $pid 2>/dev/null; wait $pid 2>/dev/null
   if [ -z "$result" ]; then echo "  ❌ TIMEOUT(无 TEST 结果行)"; return 1; fi
@@ -53,6 +55,11 @@ run_one() {
       [ "$bad" -eq 0 ] && echo "  ✅ 6 主题帧数齐全" || { echo "  ❌ $bad 个主题帧数不足"; rc=1; }
       ;;
   esac
+
+  # 追踪对账(脑与壳对"鸟在哪"始终一致、落点在屏内)
+  if [ -x "$PY" ]; then
+    "$PY" tools/check_trace.py "$LOG" "$before" all || rc=1
+  fi
 
   # 快照正立校验(鸟头窄在上;倒立则上宽下窄)——针对之前的倒鸟回归
   if [ -f "$SNAP" ] && [ -x "$PY" ]; then
@@ -82,6 +89,9 @@ EOF
 
 # 判编译自身退出码(之前 grep "^error":非该格式的失败——段错误/非标准输出——会漏过,
 # 拿旧二进制继续测还全绿)
+# kf-core(Rust 核心)先编出静态库,SwiftPM 才链接得上
+if ! bash tools/core.sh; then echo "❌ kf-core 编译失败,中止"; exit 1; fi
+
 if ! swift build -c release --product KingfisherPet > /tmp/kf_test_build.log 2>&1; then
   echo "编译失败:"; grep -E "error" /tmp/kf_test_build.log | head -20
   exit 1
@@ -94,9 +104,11 @@ if ! KF_NO_LAUNCH=1 ./build.sh >/dev/null 2>&1; then
 fi
 BIN="$APP_BIN"
 
-SCENARIOS=("${@:-smoke sleepwake themecycle vis_toggle}")
+# 注意必须 "${SCENARIOS[@]}":此前的 `for s in $SCENARIOS` 只展开数组首元素——
+# 显式传多个场景名时只跑第一个(不带参数时靠字符串拆分碰巧跑全),2026-12-23 实跑时暴露
+SCENARIOS=("${@:-smoke sleepwake themecycle vis_toggle weather_acts growth_acts growth_hatch}")
 FAILED=0
-for s in $SCENARIOS; do
+for s in ${SCENARIOS[*]}; do
   run_one "$s" || FAILED=1
 done
 echo "════════"

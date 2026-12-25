@@ -10,14 +10,18 @@ BUNDLE_ID="com.hizml.kingfisher-pet"
 EXEC="$APP_NAME"
 APP="build/${APP_NAME}.app"
 
-echo "==> 1/6 swift build (release)"
+# kf-core(Rust 核心)是 Mac 应用的组成部分:先编出静态库,SwiftPM 才链接得上
+echo "==> 1/7 kf-core(Rust 核心)"
+bash tools/core.sh
+
+echo "==> 2/7 swift build (release)"
 swift build -c release --product KingfisherPet   # 只编应用(测试壳 kf-tests 另走 swift run)
 BIN=".build/release/${EXEC}"
 if [[ ! -f "$BIN" ]]; then
   echo "找不到编译产物 $BIN"; exit 1
 fi
 
-echo "==> 2/6 组装 .app 包"
+echo "==> 3/7 组装 .app 包"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/${EXEC}"
@@ -32,13 +36,14 @@ for theme_dir in "$SPRITES_SRC"/*/; do
   cp "$theme_dir"*.png "$APP/Contents/Resources/Sprites/$theme_name/" 2>/dev/null || true
   cp "$theme_dir"sprites.json "$APP/Contents/Resources/Sprites/$theme_name/" 2>/dev/null || true
   cp "$theme_dir"colors.json "$APP/Contents/Resources/Sprites/$theme_name/" 2>/dev/null || true
+  # hit.bin(点击穿透的命中掩码)只有 Windows 用,是 Rust 壳在编译期嵌进去的;Mac 的 PetView 运行时读帧的 alpha,不拷
   # 检查图不进包
   rm -f "$APP/Contents/Resources/Sprites/$theme_name/contact.png"
 done
 # 叫声(多种,不随主题)
 cp Resources/peep_*.wav "$APP/Contents/Resources/" 2>/dev/null || true
 
-echo "==> 3/6 生成图标"
+echo "==> 4/7 生成图标"
 ICONSET="$(mktemp -d)/AppIcon.iconset"
 mkdir -p "$ICONSET"
 SRC="Resources/Sprites/flat/idle_0.png"
@@ -60,7 +65,7 @@ else
   ICON_NAME=""
 fi
 
-echo "==> 4/6 写 Info.plist"
+echo "==> 5/7 写 Info.plist"
 ICON_LINE=""
 [[ -n "$ICON_NAME" ]] && ICON_LINE="<key>CFBundleIconFile</key><string>${ICON_NAME}</string>"
 APP_VER=$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')
@@ -95,7 +100,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-echo "==> 5/6 签名(v1.6.0:优先 Developer ID 正式签名→退回自签→ad-hoc)"
+echo "==> 6/7 签名(v1.6.0:优先 Developer ID 正式签名→退回自签→ad-hoc)"
 DEV_ID="Developer ID Application: MengLong Zhao (5CTLSL2C9X)"
 if security find-identity -v -p codesigning 2>/dev/null | grep -q "$DEV_ID"; then
     # 正式分发签名:hardened runtime(公证硬性要求)+ 安全时间戳(离线可验)
@@ -114,7 +119,7 @@ fi
 
 # 可选公证(本地开发默认不做;设置 KF_NOTARIZE=1 且三凭证在环境时走 CI 同款流程)
 if [ -n "${KF_NOTARIZE:-}" ] && [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
-    echo "==> 5.5/6 公证(notarytool)"
+    echo "==> 6.5/7 公证(notarytool)"
     ZIP="$(dirname "$APP")/$(basename "$APP" .app)-notarize.zip"
     ditto -c -k --keepParent "$APP" "$ZIP"
     if xcrun notarytool submit "$ZIP" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
@@ -126,7 +131,7 @@ if [ -n "${KF_NOTARIZE:-}" ] && [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD
     fi
 fi
 
-echo "==> 6/6 启动"
+echo "==> 7/7 启动"
 # 若已在运行先关掉
 pkill -x "$EXEC" 2>/dev/null || true
 sleep 0.2

@@ -2,6 +2,11 @@
 # html 渲染冒烟(v1.7.27 测试补全批):headless 真渲染 dist 页面断言按钮/控件存在。
 # 背景:v1.7.4~24 关于窗无按钮潜伏 8 版——`new URL(x, BASE_URL)` 运行时抛错静默杀脚本,
 # build/grep 全绿但页面半死。grep/build 只证"代码在",本脚本证"页面活"。
+# 两段:
+#   1) update / settings:不在 Tauri 里也要能画出来,直接数按钮 / 控件;
+#   2) 主窗渲染器 / 两个舞台页(抽脑后它们一上来就 invoke / listen,离开 Tauri 一步走不了):服务器往页面里
+#      注入一个假的 __TAURI_INTERNALS__,按页面把 Rust 会发来的事件演一遍,看画没画出来、抛没抛错
+#      (tools/render_smoke.py serve / check + tools/render_smoke_stub.js)。
 # 跨平台 Chrome 探测(mac/linux/Windows git-bash);CI(lint.yml)与本地通用。
 # 用法:bash tools/render_smoke.sh   (须先 npm run build 出 windows/dist)
 set -uo pipefail
@@ -24,12 +29,13 @@ fi
 echo "chrome: $CHROME"
 
 PORT=8137
-cd "$DIST"
+ROOT="$(pwd)"
 PY=python3; command -v python3 >/dev/null 2>&1 || PY=python   # Windows runner 只有 python
-"$PY" -m http.server $PORT >/dev/null 2>&1 &
+"$PY" "$ROOT/tools/render_smoke.py" serve $PORT "$ROOT/$DIST" >/dev/null 2>&1 &
 SRV=$!
 sleep 2
 trap 'kill $SRV 2>/dev/null' EXIT
+cd "$DIST"
 
 dump() { "$CHROME" --headless --disable-gpu --virtual-time-budget=4000 --dump-dom "http://127.0.0.1:$PORT/$1" 2>/dev/null; }
 nbtn() { dump "$1" | grep -o '<button' | wc -l | tr -d ' '; }
@@ -57,10 +63,21 @@ dump 'update.html?t=install&auto=1&latest=9.9.9&cur=1.0.0' | grep -q '正在自�
 dump 'update.html?t=install&auto=1&latest=9.9.9&cur=1.0.0' | grep -q 'display: block' \
   || { echo "::error::渲染冒烟:自动更新窗进度条未显示"; fail=1; }
 
+# 带 Tauri 桩的三页:页面自己把逐项结论写进 <pre id="kf-report">(JSON),交给 render_smoke.py check 判
+kdump() { "$CHROME" --headless --disable-gpu --virtual-time-budget=8000 --dump-dom "http://127.0.0.1:$PORT/$1" 2>/dev/null; }
+kcheck() { # $1=页面名 $2=路径
+  r=$(kdump "$2" | grep -o '<pre id="kf-report"[^>]*>[^<]*' | sed 's/^[^>]*>//')
+  [ -n "$r" ] || { echo "::error::渲染冒烟:$1 页面没交报告(脚本在初始化就死了?)"; fail=1; return; }
+  "$PY" "$ROOT/tools/render_smoke.py" check "$1" <<< "$r" || fail=1
+}
+kcheck index index.html
+kcheck poop poop.html
+kcheck crack crack.html
+
 # settings.html 关键控件存在(TDZ/脚本死=全失踪)
 sdom=$(dump 'settings.html')
 for id in lanOn lanDuet wxKeyTest themes langs; do
   echo "$sdom" | grep -q "id=\"$id\"" || { echo "::error::渲染冒烟:settings.html 缺 #$id"; fail=1; }
 done
-[ $fail -eq 0 ] && echo "渲染冒烟全过(update 六状态+更新流手动/自动 + settings 五控件)"
+[ $fail -eq 0 ] && echo "渲染冒烟全过(update 六状态+更新流手动/自动 + settings 五控件 + 带桩三页:主窗渲染器 / 特效舞台 / 裂纹舞台)"
 exit $fail

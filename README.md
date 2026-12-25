@@ -32,11 +32,10 @@ Mac 原生 Swift + Windows Tauri 双平台,行为照着当年的它比着做,再
 
 | 平台 | 文件 |
 |---|---|
-| macOS(原生版,推荐) | `KingfisherPet-mac-native.zip`(解压即用)· [直接下载](https://github.com/hizml/KingfisherPet/releases/latest/download/KingfisherPet-mac-native.zip) |
-| macOS(Tauri 版) | `.dmg` / `.app.tar.gz` |
-| Windows | `x64-setup.exe`(NSIS,中/英可选)或 `zh-CN.msi` / `en-US.msi` |
+| macOS(Apple Silicon,原生版) | `KingfisherPet-mac-native.zip`(解压即用)· [直接下载](https://github.com/hizml/KingfisherPet/releases/latest/download/KingfisherPet-mac-native.zip) |
+| Windows(x64) | `x64-setup.exe`(NSIS,安装语言跟随系统)或 `zh-CN.msi` / `en-US.msi` |
 
-> **签名**:v1.6.0 起 CI 产物用 **Developer ID 签名 + Apple 公证**——下载 zip 解压双击即开,无"无法验证开发者"拦截;本地开发构建退回固定自签证书(签名固定=辅助功能授权一次、升级不失效)。Windows SmartScreen 仍选"仍要运行"(自签,见分发说明)。
+> **签名**:v1.6.0 起 CI 产物用 **Developer ID 签名 + Apple 公证**——下载 zip 解压双击即开,无"无法验证开发者"拦截。Windows 安装包是自签的,SmartScreen 可能提示"仍要运行"。
 >
 > **辅助功能授权(Mac 可选)**:勿扰模式(全屏看片鸟自动隐身)需要;未授权时鸟会弹窗引导,一键直达系统设置。不给也能用,只是没有勿扰。
 
@@ -62,6 +61,16 @@ Mac 原生 Swift + Windows Tauri 双平台,行为照着当年的它比着做,再
 - 走和飞自动转向
 - 叫声有 4 种(短啾 / 长颤 / 低咕 / 兴奋),每次随机
 
+**天气、昼夜与成长**
+- **昼夜节律**:清晨爱唱,黄昏爱晒太阳,深夜收敛多睡
+- **天气联动**(默认关,在设置里开):数据源用 Open-Meteo(免 key)或和风天气(自填 Key + 专属 Host);下雨躲雨抖毛,下雪寒颤飘雪,雷暴躲起来。城市必填,留空按北京
+- **亲密度**:点它、喂鱼、召唤都会涨,分六档;喂鱼有冷却,每天有上限;满档解锁孵化彩蛋
+- 随机小事件:炸毛、寒颤、觅食叼虫、访客小鸟飞过
+
+**局域网小鸟**(默认关)
+- 同一网络里的翡会互相发现,可以对唱、串门、送鱼;纯局域网,没有服务器也没有账号
+- 广播的只有随机代号和主题;两边都确认后才算配对;串门有冷却;来串门的访客穿的是它自己那边主题的皮肤
+
 **勿扰模式(全自动)**
 - **全屏看片/游戏**:检测到全屏应用,鸟带着树枝、鸟屎、裂纹一起消失,绝不盖视频;退出全屏按层级原样恢复(Mac 用辅助功能的窗口属性 + pid 直连判定;Windows 比对前台窗口与屏幕矩形)
 - **系统在放音**:听歌/看片时鸟不叫(Mac:想叫的那一刻查一次系统 Now Playing,在播就吞掉这声;Windows:后台每 2 秒查音频输出峰值),放完自动恢复
@@ -74,8 +83,8 @@ Mac 原生 Swift + Windows Tauri 双平台,行为照着当年的它比着做,再
 - 支持多屏 / 外接屏:可拖拽跨屏,屎/裂纹/阴影跟随鸟所在屏
 
 **菜单栏控制(右上角翠鸟图标)**
-- 召唤过来 / 去抓条鱼 / 唱一个 / 停到窗口上 / 啄一下 / 显示·隐藏 / 啾鸣声开关 / 开机自启 / 修复屏幕 / **设置…** / 语言(跟随系统 / 中文 / English)/ 检查更新…(发现新版时该项变为「发现新版本」)/ 关于 / 退出
-- 自动检查更新:启动 30 秒后与每 24 小时静默查一次,有新版只改菜单项名称,点击才弹详情
+- 召唤过来 / 去抓条鱼 / 唱一个 / 喂条鱼 / 停到窗口上 / 啄一下 / 显示·隐藏 / 啾鸣声开关 / 开机自启 / 修复屏幕 / **设置…** / 语言(跟随系统 / 中文 / English)/ 检查更新… / 关于 / 退出;开启局域网小鸟后多出「去邻居家串门」「给邻居送条鱼」
+- 自动更新:启动 30 秒后与每 24 小时静默查一次,发现新版直接下载、安装并重启(进度窗就是通知,关掉即取消);手动「检查更新…」全程在同一个窗里完成
 - 显示 = 破壳而出(整蛋→裂纹→探头);隐藏 = 死掉(✕眼翻肚)从天上掉出屏幕
 - 记住上次位置与声音设置;可选开机自启
 
@@ -85,6 +94,8 @@ Mac 原生 Swift + Windows Tauri 双平台,行为照着当年的它比着做,再
 - 动画速度:0.5×–1.5×
 - 啾鸣声开关
 - 啄屏幕开关(关掉后鸟不再自发啄裂屏幕;菜单手动「啄一下」不受限)
+- 天气联动:开关 / 城市 / 数据源 / 和风 Key + Host(带「测试」按钮)/ 状态行
+- 局域网小鸟:开关 / 参与对唱 / 我的代号 / 邻居名单(允许、拒绝、移除)
 
 ## 构建
 
@@ -105,28 +116,32 @@ python3 -m venv .venv && .venv/bin/pip install pillow
 
 ```
 KingfisherPet/
-├── Package.swift                  # SwiftPM
-├── build.sh                       # 编译 + 打包 .app + 启动
-├── tools/gen_sprites.py           # 生成 6 主题 sprite / sprites.json / 4 种 peep 音效
+├── Package.swift                  # SwiftPM:核心库 + 应用薄壳 + 单测 runner
+├── build.sh                       # Mac:编译 + 打包 .app + 签名 + 启动
+├── kf-core/                       # 两端共享的 Rust 核心:行为状态机"脑" + 昼夜节律 / 天气映射 / 成长 / 局域网协议
+├── CLAUDE.md                      # 给 AI 协作者的入口:不变量与承重知识
+├── docs/                          # 开发备忘 / 决策 / 踩坑 / 测试 / 验收 / 待办
+├── tools/
+│   ├── gen_sprites.py             # 生成 6 主题 sprite / sprites.json / colors.json / 4 种叫声
+│   ├── core.sh / check_ffi.sh     # 编 kf-core 静态库 / 核对 C ABI 头文件
+│   ├── run_tests.sh               # Mac 场景回归
+│   ├── check_trace.py             # 行为追踪对账(移动连续、落点在屏内)
+│   └── render_smoke.sh / .py / _stub.js   # Windows 页面渲染冒烟(headless Chrome;给页面注入 Tauri 桩)
 ├── Resources/
-│   ├── Sprites/<theme>/*.png      # 各主题各状态帧(6 个子目录)
-│   ├── Sprites/<theme>/sprites.json
-│   ├── peep_0..3.wav              # 4 种啾鸣音效
-│   ├── zh-Hans.lproj/             # 中文本地化
-│   └── en.lproj/                  # 英文本地化
-└── Sources/KingfisherPet/
-    ├── KingfisherPetApp.swift     # 入口 + AppDelegate + 菜单栏 + 设置窗口托管
-    ├── PetWindowController.swift  # 透明置顶窗口
-    ├── PetView.swift              # 逐帧动画 + alpha 命中穿透 + 拖拽
-    ├── Behavior.swift             # 状态机: idle/walk/fly/sleep/happy...(代际取消)
-    ├── SpriteLibrary.swift        # 按主题加载 png/json + 多种叫声 + 主题切换
-    ├── Settings.swift             # 设置单例(activity/speed/sound/theme)+ 设置窗口
-    ├── WindowTracker.swift        # CGWindowList 找普通窗口上沿
-    ├── Effects.swift              # 水花/音符/zzz/太阳 短命特效
-    ├── ShadowController.swift     # 地面阴影(随鸟移动同步)
-    ├── BranchController.swift     # 树枝(高处停靠)
-    ├── PoopController.swift       # 鸟屎物理(下落/落地/消失)
-    └── CrackController.swift      # 啄屏裂纹(全屏覆盖)
+│   ├── Sprites/<theme>/           # 各主题:各状态帧 png + sprites.json + colors.json + hit.bin 点击实体格(6 个子目录)
+│   └── peep_0..3.wav              # 4 种啾鸣音效
+├── Sources/
+│   ├── KingfisherPet/main.swift   # 入口薄壳
+│   └── KingfisherPetCore/         # 全部实现:AppDelegate、Behavior 执行器(行为判断在 kf-core 的"脑"里)、PetView、
+│                                 #   SpriteLibrary、Settings、Effects 与四个覆盖层、
+│                                 #   WeatherService / DayRhythm / Growth、LanBirds、
+│                                 #   UpdateService / KFDialog、DndMonitor、WatchdogService …
+├── Tests/KingfisherPetTests/      # Mac 纯逻辑单测
+└── windows/                       # Windows 版(Tauri 2)
+    ├── index.html / poop.html / crack.html / settings.html / update.html   # 五个窗口
+    ├── src/                       # 页面:主窗渲染器、叫声、日志(没有任何行为与状态)
+    ├── tests/                     # 页面边界测试 + Rust↔页面契约测试
+    └── src-tauri/                 # Rust 壳:脑的执行器(拖拽 / 点击命中 / 持久化 / 天气)、托盘、Win32、局域网、看门狗
 ```
 
 ## 技术要点
@@ -143,13 +158,22 @@ KingfisherPet/
 
 ## Windows
 
-Windows 版是 Tauri 2 移植(`windows/`),行为与 Mac 版对齐(走/飞/捕鱼/睡眠/屎物理/裂纹/主题/托盘菜单,锁屏检测,勿扰模式)。构建:`cd windows && npm install && npm run tauri build`。
+Windows 版是 Tauri 2 移植(`windows/`),行为与 Mac 版对齐:走 / 飞 / 捕鱼 / 睡眠 / 屎物理 / 裂纹 / 六种主题 / 天气联动 / 成长 / 局域网小鸟 / 托盘菜单 / 锁屏检测 / 勿扰模式 / 应用内自动更新。托盘菜单比 Mac 多一个「主题」子菜单,语言切换在设置窗里。两端共用 kf-core 里同一颗"脑",Windows 这边由 Rust 壳演出来,页面只渲染。
+安装包由 CI 产出;本地开发与调试见 [`docs/DEV_NOTES.md`](docs/DEV_NOTES.md)。
 
 ## 稳健性
 
 - 睡眠/唤醒端到端处理:睡前停掉全部定时器(防回调积压),唤醒延迟 3 秒轻启动
 - 看门狗 + 熔断:卡死自动复位/自我重启;窗口泄漏有守卫
 - 多屏插拔自动钳位;勿扰期间菜单动作一律不响应
+
+## 开发文档
+
+- [`CLAUDE.md`](CLAUDE.md)——架构大图、必须遵守的不变量、性能红线
+- [`docs/DEV_NOTES.md`](docs/DEV_NOTES.md)——环境、构建、两端架构、存储
+- [`docs/DECISIONS.md`](docs/DECISIONS.md)——已拍板的决策与工程纪律
+- [`docs/PITFALLS.md`](docs/PITFALLS.md)——踩坑档案
+- [`docs/TESTING.md`](docs/TESTING.md) / [`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md) / [`docs/TODO.md`](docs/TODO.md)
 
 ## License
 
@@ -194,11 +218,10 @@ Grab the latest from [Releases](https://github.com/hizml/KingfisherPet/releases/
 
 | Platform | File |
 |---|---|
-| macOS (native, recommended) | `KingfisherPet-mac-native.zip` (unzip & run) · [direct link](https://github.com/hizml/KingfisherPet/releases/latest/download/KingfisherPet-mac-native.zip) |
-| macOS (Tauri) | `.dmg` / `.app.tar.gz` |
-| Windows | `x64-setup.exe` (NSIS, zh/en selectable) or `zh-CN.msi` / `en-US.msi` |
+| macOS (Apple Silicon, native) | `KingfisherPet-mac-native.zip` (unzip & run) · [direct link](https://github.com/hizml/KingfisherPet/releases/latest/download/KingfisherPet-mac-native.zip) |
+| Windows (x64) | `x64-setup.exe` (NSIS, installer language follows the system) or `zh-CN.msi` / `en-US.msi` |
 
-> **Signing**: since v1.6.0, CI builds are signed with a **Developer ID certificate and notarized by Apple** — download, unzip, double-click, no Gatekeeper dance. Local dev builds fall back to a stable self-signed certificate (so a one-time Accessibility grant survives upgrades). On Windows, SmartScreen may still ask "More info → Run anyway".
+> **Signing**: since v1.6.0, CI builds are signed with a **Developer ID certificate and notarized by Apple** — download, unzip, double-click, no Gatekeeper dance. The Windows installer is self-signed, so SmartScreen may ask "More info → Run anyway".
 >
 > **Accessibility (optional, macOS)**: the DND mode (auto-hide during fullscreen video) needs it; if missing, the bird pops a dialog with a shortcut to System Settings. Everything else works without it.
 
@@ -223,6 +246,16 @@ different palette + post-processing, switchable live from the settings panel.
 - Auto-turns when walking/flying
 - 4 chirp variants (short/long-trill/low/excited), random each time
 
+**Weather, day rhythm & growth**
+- **Day rhythm**: sings more at dawn, sunbathes at dusk, winds down late at night
+- **Weather link** (off by default, enable in Settings): Open-Meteo (no key) or QWeather (your own key + dedicated host). Rain → hides and shakes off water; snow → shivers with falling snow; thunderstorms → takes cover. City is required and defaults to Beijing
+- **Bonding**: petting, feeding and calling all raise it, across six stages; feeding has a cooldown and a daily cap; the top stage unlocks a hatching easter egg
+- Little random events: fluffing up, shivering, foraging for a worm, a visitor bird flying past
+
+**LAN Birds** (off by default)
+- KingfisherPets on the same network discover each other and can sing duets, visit, and send fish — purely local, no server, no account
+- Only a random codename and the current theme are broadcast; pairing needs both sides to confirm; visits have a cooldown; a visiting bird wears the theme from its own machine
+
 **Do-not-disturb (all automatic)**
 - **Fullscreen video/games**: on detecting a fullscreen app, the bird vanishes together with its branch, poops and screen cracks — nothing floats over your video; everything is restored by layer on exit. (macOS: AX window attribute + pid-direct lookup; Windows: foreground window vs. monitor rect)
 - **While audio is playing**: no chirping — at the moment it wants to sing, it checks the system playing state once and swallows that chirp if something is playing (macOS: Now Playing; Windows: audio output peak). Resumes when quiet.
@@ -235,8 +268,8 @@ different palette + post-processing, switchable live from the settings panel.
 - Multi-display: poops/cracks/effects follow the bird's screen
 
 **Menu bar control (kingfisher icon, top-right)**
-- Call Over / Catch a Fish / Sing / Perch on a Window / Peck / Show·Hide / Sound / Launch at Login / Repair Screen / **Settings…** / Language / Check for Updates (renames to "New Version Available" when one is found) / About / Quit
-- Auto update check: silent at launch +30s and every 24h; a new version only renames the menu item, click for details
+- Call Over / Catch a Fish / Sing / Feed a Fish / Perch on a Window / Peck / Show·Hide / Sound / Launch at Login / Repair Screen / **Settings…** / Language / Check for Updates… / About / Quit; with LAN Birds on, "Visit a Neighbor" and "Send a Fish" appear too
+- Auto update: silent check at launch +30s and every 24h; a new version is downloaded, installed and relaunched automatically (the progress window is the notice — close it to cancel). Manual "Check for Updates…" stays in one window throughout
 - Show = hatch from an egg; Hide = plays dead and falls off-screen
 - Remembers last position & sound; optional launch-at-login
 
@@ -246,6 +279,8 @@ different palette + post-processing, switchable live from the settings panel.
 - Animation speed: 0.5×–1.5×
 - Sound on/off
 - Peck-the-screen toggle (stops autonomous screen pecking; manual menu "Peck" unaffected)
+- Weather link: on/off, city, provider, QWeather key + host (with a "Test" button), status line
+- LAN Birds: on/off, join duets, my codename, neighbor list (allow / deny / remove)
 
 **Bilingual** (中文 / English): follows system language by default; switch anytime from the menu.
 
@@ -260,19 +295,25 @@ python3 -m venv .venv && .venv/bin/pip install pillow
 ./build.sh
 ```
 
-Output: `build/KingfisherPet.app` — double-click or `open`. Signed with a stable self-signed identity when present (falls back to ad-hoc).
+Output: `build/KingfisherPet.app` — double-click or `open`. Signing picks the best available: Developer ID (hardened runtime + timestamp) → the stable self-signed `KingfisherPet Dev` identity → ad-hoc. Official releases are built, signed, notarized and stapled by CI.
 
 ## Windows
 
-A Tauri 2 port lives in `windows/`: same behaviors (walking/fishing/sleeping/poop physics/
-cracks/themes/tray with checkable submenus, language switch, lock-screen detection,
-plus DND: fullscreen-app hide & audio-playing mute). Build with `cd windows && npm install && npm run tauri build`.
+A Tauri 2 port lives in `windows/`, behavior-aligned with the Mac version: walking / flying / fishing / sleep / poop physics / cracks / six themes / weather link / bonding / LAN Birds / tray menu / lock-screen detection / DND / in-app auto update. The tray has one extra "Theme" submenu compared with Mac, and the language switch lives in the Settings window. Both platforms share the same behavior "brain" in `kf-core`; on Windows a Rust shell performs it and the webviews only render. Installers are produced by CI; for local development and debugging see [`docs/DEV_NOTES.md`](docs/DEV_NOTES.md).
 
 ## Robustness
 
 - Sleep/wake handled end-to-end: timers suspended before sleep, maintenance (DarkWake) events ignored, wake is gentle (3s delay + lie-in)
 - Window-leak root-caused & fixed; watchdog with circuit breaker (auto-reset / self-relaunch)
 - Multi-display: overlays follow the bird's screen; display hot-plug auto-clamps
+
+## Developer docs (Chinese)
+
+- [`CLAUDE.md`](CLAUDE.md) — architecture overview, invariants, performance red lines
+- [`docs/DEV_NOTES.md`](docs/DEV_NOTES.md) — environment, build, architecture of both platforms, storage
+- [`docs/DECISIONS.md`](docs/DECISIONS.md) — decisions already made, and the engineering rules behind them
+- [`docs/PITFALLS.md`](docs/PITFALLS.md) — the pitfall archive
+- [`docs/TESTING.md`](docs/TESTING.md) / [`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md) / [`docs/TODO.md`](docs/TODO.md)
 
 ## License
 

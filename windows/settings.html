@@ -70,97 +70,83 @@
     <div class="themes" id="langs"></div>
   </div>
   <script type="module">
-    import { emit, listen } from "@tauri-apps/api/event";
     import { invoke } from "@tauri-apps/api/core";
-    // 初始值直接读共享 localStorage(与主窗同源互通,无竞态——之前页面写死默认值
-    // 靠事件推送初始化,关掉重开时推送已被错过 = 滑杆"自动还原");
-    // 语言/自启是 Rust 侧状态,打开时主动拉
-    const fin = (n, d) => (Number.isFinite(n) ? n : d);   // 脏存储回默认(与 settings.ts 同防护)
-    const savedAct = fin(Number(localStorage.getItem("kf_activity") ?? 0.5), 0.5);
-    const savedSpd = fin(Number(localStorage.getItem("kf_speed") ?? 1), 1);
-    const savedSnd = localStorage.getItem("kf_sound") !== "0";
+    import { listen } from "@tauri-apps/api/event";
+    // 设置窗只是一张表单:真值全在 Rust(settings.json),打开时拉一份(settings_get),
+    // 改一项就交一项(settings_set / lan_config)。页面自己不留任何状态——
+    // 以前靠两个 WebView 的 localStorage 互推,关窗丢勾、换窗不对,全是那么来的。
     const act = document.getElementById("act"), spd = document.getElementById("spd"),
           snd = document.getElementById("snd"), peck = document.getElementById("peck"),
           actV = document.getElementById("actV"),
           spdV = document.getElementById("spdV"), themesEl = document.getElementById("themes"),
           langsEl = document.getElementById("langs");
     const NAMES = [["flat","扁平"],["clay","粘土"],["pixel","像素"],["neon","霓虹"],["ink","水墨"],["watercolor","水彩"]];
-    let curTheme = localStorage.getItem("kf_theme") || "flat";
-    act.value = savedAct; actV.textContent = savedAct.toFixed(2);
-    spd.value = savedSpd; spdV.textContent = savedSpd.toFixed(2);
-    snd.checked = savedSnd;
-    const savedPeck = localStorage.getItem("kf_peck") !== "0";
-    peck.checked = savedPeck;
+    const LANGS = [["system","跟随系统"],["zh","中文"],["en","English"]];
+    let curTheme = "flat", curLang = "system", zh = true;
+
+    const paintTheme = () => { for (const b of themesEl.children) b.classList.toggle("on", b.dataset.t === curTheme); };
+    const paintLang = () => { for (const b of langsEl.children) b.classList.toggle("on", b.dataset.l === curLang); };
+    const zhUI = () => zh;
     for (const [id, name] of NAMES) {
       const b = document.createElement("button");
       b.textContent = name; b.dataset.t = id;
-      b.onclick = () => { emit("theme", id); };
+      b.onclick = () => set("theme", id);
       themesEl.appendChild(b);
     }
-    function paintTheme() {
-      for (const b of themesEl.children) b.classList.toggle("on", b.dataset.t === curTheme);
-    }
-    paintTheme();
     // 语言(自启已回托盘直达,设置窗只留语言)
-    let curLang = "system";
-    for (const [id, name] of [["system","跟随系统"],["zh","中文"],["en","English"]]) {
+    for (const [id, name] of LANGS) {
       const b = document.createElement("button");
       b.textContent = name; b.dataset.l = id;
-      b.onclick = () => emit("lang", id);
+      b.onclick = () => set("lang", id);
       langsEl.appendChild(b);
     }
-    function paintLang() {
-      for (const b of langsEl.children) b.classList.toggle("on", b.dataset.l === curLang);
-    }
-    paintLang();
-    listen("lang", (e) => { curLang = e.payload; paintLang(); applyLang(); });   // v1.7.2:切语言全窗即时适配
-    listen("theme", (e) => { curTheme = e.payload; paintTheme(); });
-    emit("settings-need-state", null);   // 主动拉 Rust 侧权威状态(语言;经 settings-open/settings-sync 回传)
-    // 滑杆:标签即时,设置载荷 250ms 节流(每 tick emit 会触发 Rust 重建托盘菜单,拖一路重建一路,白烧)
+
+    // 滑杆:标签即时,提交 250ms 节流(每 tick 都交会触发 Rust 重建托盘菜单,拖一路重建一路,白烧)
     let actT = 0, spdT = 0;
-    act.oninput = () => { actV.textContent = Number(act.value).toFixed(2); clearTimeout(actT); actT = setTimeout(() => emit("setting", "activity:" + act.value), 250); };
-    spd.oninput = () => { spdV.textContent = Number(spd.value).toFixed(2); clearTimeout(spdT); spdT = setTimeout(() => emit("setting", "speed:" + spd.value), 250); };
-    snd.onchange = () => emit("setting", "sound:" + snd.checked);
-    peck.onchange = () => emit("setting", "peck:" + peck.checked);
-    // ── 天气联动(v1.5.0):默认关,开启才发首个请求;载荷走主窗 setting 事件重启服务 ──
+    act.oninput = () => { actV.textContent = Number(act.value).toFixed(2); clearTimeout(actT); actT = setTimeout(() => set("activity", act.value), 250); };
+    spd.oninput = () => { spdV.textContent = Number(spd.value).toFixed(2); clearTimeout(spdT); spdT = setTimeout(() => set("speed", spd.value), 250); };
+    snd.onchange = () => set("sound", String(snd.checked));
+    peck.onchange = () => set("peck", String(peck.checked));
+
+    // ── 天气联动(v1.5.0):默认关,开启才发首个请求;改了就交,Rust 那边重启天气服务 ──
     const wxOn = document.getElementById("wxOn"), wxCity = document.getElementById("wxCity"),
           wxProv = document.getElementById("wxProv"), wxKey = document.getElementById("wxKey"),
           wxHost = document.getElementById("wxHost"), wxStat = document.getElementById("wxStat");
-    // 语言判定与状态行文案:必须先于 applyLang 声明(v1.7.17 TDZ 复发实锤——
-    // 初始化调用曾插在本声明之前,点击「测试」处理器里 zhUI() 永久 TDZ 静默崩)
-    const zhUI = () => (localStorage.getItem("kf_lang") || "system") === "zh"
-      || ((localStorage.getItem("kf_lang") || "system") === "system"
-          && (navigator.language || "en").toLowerCase().startsWith("zh"));
     const paintWxStat = (st) => {
       if (!zhUI()) { wxStat.textContent = "Status: " + (st === "ok" ? "ok" : st === "unavailable" ? "unavailable (degraded silently)" : "off"); return; }
       wxStat.textContent = "状态:" + (st === "ok" ? "正常" : st === "unavailable" ? "天气源不可用(已静默降级,不干预行为)" : "未开启");
     };
     // v1.7.2 设置窗完整中英适配(老板:切语言所有内容都要适配;此前天气/LAN 区中文硬编码)
+    // 注意声明顺序:applyLang 会用到下面还没赋值的控件变量——全部用 const 先声明完,初始化调用一律放脚本末尾
+    // (v1.7.16 / v1.7.17 两次 TDZ 事故:初始化调用插在声明之前,整个脚本静默死掉)
+    const lanOn = document.getElementById("lanOn"),
+          lanName = document.getElementById("lanName"),
+          lanPeers = document.getElementById("lanPeers"),
+          lanDuet = document.getElementById("lanDuet");
     const applyLang = () => {
-      const zh = zhUI();
       const T = (e, z, en) => { if (e) e.textContent = zh ? z : en; };
       T(document.getElementById("wxOnL"), "启用天气联动", "Enable weather integration");
       document.getElementById("wxNote").textContent = zh
         ? '开启后将请求所选天气源查询天气(约 30 分钟一次);城市必填,留空默认北京;填短名(如 北京/顺义,勿带"市/区"后缀)。'
         : "When on, the selected provider is queried every ~30 min; city is required and defaults to Beijing; use short names (no suffix).";
       T(document.getElementById("cityK"), "城市", "City");
-      document.getElementById("wxCity").placeholder = zh ? "如:北京 / 顺义;留空 = 北京" : "e.g. Beijing; empty = Beijing";
+      wxCity.placeholder = zh ? "如:北京 / 顺义;留空 = 北京" : "e.g. Beijing; empty = Beijing";
       T(document.getElementById("provK"), "数据源", "Provider");
-      document.getElementById("wxProv").options[0].textContent = zh ? "Open-Meteo(免费,无需 Key)" : "Open-Meteo (free, no key)";
-      document.getElementById("wxProv").options[1].textContent = zh ? "和风天气(需 API Key)" : "QWeather (API key required)";
+      wxProv.options[0].textContent = zh ? "Open-Meteo(免费,无需 Key)" : "Open-Meteo (free, no key)";
+      wxProv.options[1].textContent = zh ? "和风天气(需 API Key)" : "QWeather (API key required)";
       T(document.getElementById("lanOnL"), "发现同一网络里的翡(对唱/串门/送鱼)", "Discover other KingfisherPets on this network");
+      T(document.getElementById("lanDuetL"), "参与对唱(听见邻居唱就应和;关=只唱给自己听)", "Join the duet (answer neighbors' songs; off = sing alone)");
       document.getElementById("lanNote").textContent = zh
         ? '需同一路由器且未开「AP 隔离/客户端隔离」;Windows 首次启动若弹防火墙询问请点「允许」(专用网络),拦了就互相发现不了。公司/公共 WiFi 可能发现不到邻居。广播仅代号与主题,不含 IP/主机名。'
         : "Needs the same router without AP/client isolation; allow the app through Windows Firewall when prompted (private network), or peers cannot find each other. Corporate/public Wi-Fi may block discovery. Broadcasts codename + theme only, never IP/hostname.";
-      document.getElementById("wxStat").textContent = zh ? "状态:未开启" : "Status: off";
+      paintWxStat(lastStatus);
       renderPeers();
     };
     const paintQW = () => {
       const qw = wxProv.value === "qweather";
       for (const el of document.querySelectorAll(".qw-only")) el.hidden = !qw;
     };
-    // v1.7.8:两窗 localStorage 隔离——以主窗推来的真值填充(自己的存储是空/陈旧的);
-    // v1.7.18:载荷带 status,状态行初值也由真值驱动(此前读隔离存储恒显示「未开启」)
+    let lastStatus = "off";
     const fillWeather = (w) => {
       if (!w) return;
       wxOn.checked = !!w.on;
@@ -169,10 +155,9 @@
       wxKey.value = w.key || "";
       wxHost.value = w.host || "devapi.qweather.com";
       paintQW();   // 按真 provider 显隐 Key/Host 行(老板实锤:选和风再开窗输入框消失)
-      paintWxStat(w.status || (w.on ? "ok" : "off"));
+      lastStatus = w.status || (w.on ? "ok" : "off");
+      paintWxStat(lastStatus);
     };
-    listen("settings-weather", (e) => fillWeather(e.payload));
-    wxOn.checked = false; wxCity.value = ""; wxKey.value = ""; wxHost.value = "";   // 等主窗真值
     // 粘贴净化(实时):Key/Host 不得含空白/换行(控制台复制常带尾部换行)
     const cleanWX = () => {
       for (const el of [wxKey, wxHost]) {
@@ -181,70 +166,19 @@
       }
     };
     wxKey.oninput = wxHost.oninput = () => { cleanWX(); };
-    // (初始化调用移到脚本末尾——applyLang 内调 renderPeers,此处其 const 尚未声明,
-    // TDZ ReferenceError 会杀死整个脚本:wxProv.onchange/lanOn.onchange 全都挂不上
-    // =选和风无反应+LAN 勾不上的真根因,老板 v1.7.16 实锤)
-    // (天气文本框的提交统一走下方 commitOnDone:失焦/回车才提交,且 trim——
-    //  此处曾有三行 onchange 先挂后被覆盖的死代码,v1.7.18 清理)
-    wxOn.onchange = () => emit("setting", "weather_on:" + wxOn.checked);
-    // 局域网小鸟(v1.7.0):开关走 lansvc;邻居列表支持允许/拒绝(配对=隐私红线)
-    const lanOn = document.getElementById("lanOn"),
-          lanName = document.getElementById("lanName"),
-          lanPeers = document.getElementById("lanPeers");
-    /// 名单管理(v1.7.20,老板令):在线邻居 + 已允许/已拒绝(含离线的)统一列出;
-    /// 状态=我允许?(✅) 对方允许我?(🤝) 已拒绝(⛔);动作=允许/拒绝/移除
-    const renderPeers = async () => {
-      const zh = zhUI();
-      if (lanSvc) { try { await lanSvc.loadCfg(); } catch { /* */ } }   // 权威名单(点完按钮立即回真值)
-      const myName = (lanSvc && lanSvc.cfg && lanSvc.cfg.name) || "";
-      if (lanName) lanName.textContent = myName ? ((zh ? "我的代号:" : "My name: ") + myName) : (zh ? "我的代号:…" : "My name: …");
-      let peers = [];
-      try { peers = await invoke("lan_peers"); } catch { peers = []; }   // html 内联脚本纯 JS:禁 TS 泛型
-      const allowed = (lanSvc && lanSvc.allowed) || [];
-      const denied = (lanSvc && lanSvc.denied) || [];
-      const inbound = (lanSvc && lanSvc.inbound) || [];
-      const roster = [...new Set([...peers, ...allowed, ...denied])];
-      lanPeers.innerHTML = "";
-      if (!roster.length) { lanPeers.textContent = zh ? "邻居:暂无(开着会自动发现同一网络里的翡)" : "Neighbors: none (auto-discovered on this LAN)"; return; }
-      for (const n of roster) {
-        const row = document.createElement("div");
-        row.style.cssText = "display:flex;align-items:center;gap:6px;margin:3px 0;flex-wrap:wrap;";
-        const isOn = peers.includes(n);
-        const iAllowed = allowed.includes(n), iDenied = denied.includes(n), theyAllowed = inbound.includes(n);
-        const tag = document.createElement("span");
-        tag.textContent = n + (isOn ? "" : (zh ? "(离线)" : " (offline)"));
-        tag.style.cssText = "font-size:12px;min-width:90px;";
-        row.appendChild(tag);
-        const chip = (txt, color) => { const c = document.createElement("span"); c.textContent = txt; c.style.cssText = `font-size:11px;color:${color};`; row.appendChild(c); };
-        if (iDenied) chip(zh ? "⛔已拒绝" : "denied", "#b33");
-        else if (iAllowed && theyAllowed) chip(zh ? "🤝双向已配对" : "mutual", "#0e7c86");
-        else if (iAllowed) chip(zh ? "✅已允许·等对方确认" : "allowed·awaiting", "#996b00");
-        else if (theyAllowed) chip(zh ? "🤝对方已允许你" : "they allowed you", "#996b00");
-        else chip(zh ? "❓未配对" : "unknown", "#777");
-        const mkBtn = (txt, primary, fn) => {
-          const b = document.createElement("button");
-          b.textContent = txt;
-          b.style.cssText = "margin-left:auto;padding:1px 8px;border-radius:6px;border:1px solid " + (primary ? "#0e7c86" : "#999") + ";background:#fff;cursor:pointer;font-size:11px;color:" + (primary ? "#0e7c86" : "#555") + ";";
-          b.onclick = () => { fn(); renderPeers(); };
-          row.appendChild(b);
-        };
-        if (!iAllowed && !iDenied) mkBtn(zh ? "允许" : "Allow", true, () => lanSvc && lanSvc.allowPeer(n));
-        else if (iDenied) mkBtn(zh ? "解除拒绝" : "Undeny", false, () => lanSvc && lanSvc.removePeer(n));
-        else mkBtn(zh ? "移除" : "Remove", false, () => lanSvc && lanSvc.removePeer(n));
-        if (!iDenied) mkBtn(zh ? "拒绝" : "Deny", false, () => lanSvc && lanSvc.denyPeer(n));
-        lanPeers.appendChild(row);
-      }
+    wxOn.onchange = () => set("weather_on", String(wxOn.checked));
+    wxProv.onchange = () => { paintQW(); set("weather_provider", wxProv.value); };
+    // 文本框:失焦/回车才提交(逐键提交 = 服务反复重启、请求轰炸)
+    const commitOnDone = (el, key) => {
+      el.onchange = () => set(key, el.value.trim());
+      el.onkeydown = (ev) => { if (ev.key === "Enter") el.blur(); };
     };
-    let lanSvc = null;   // lansvc 动态加载(es2021 无顶层 await)
-    import("./src/lansvc").then(async (m) => {
-      lanSvc = m.lan;
-      const cfg = await m.lan.loadCfg().catch(() => null);   // Rust 权威(老板实锤:localStorage 关窗丢勾)
-      lanOn.checked = cfg ? cfg.on : m.lan.enabled;
-      renderPeers();
-    });
+    commitOnDone(wxCity, "weather_city");
+    commitOnDone(wxKey, "weather_key");
+    commitOnDone(wxHost, "weather_host");
     // API Key 测试(老板要求):打和风 geo 探一口,通不通状态行直说
     document.getElementById("wxKeyTest").onclick = async () => {
-      // 粘贴净化(与主窗天气服务同口径):剥空白/换行+协议前缀(老板实测:粘贴带脏字符→不通)
+      // 粘贴净化(与 Rust 天气服务同口径):剥空白/换行+协议前缀(老板实测:粘贴带脏字符→不通)
       const key = wxKey.value.replace(/\s+/g, "");
       const host0 = wxHost.value.replace(/\s+/g, "").replace(/^https?:\/\//, "");
       const host = host0 || "devapi.qweather.com";
@@ -264,48 +198,99 @@
         wxStat.textContent = ok
           ? (zhUI() ? `状态:Key 有效(${host})` : `Status: key works (${host})`)
           : (zhUI() ? `状态:Key 无效(HTTP ${r.status}${errDetail})` : `Status: key rejected (HTTP ${r.status}${errDetail})`);
-        // 测试通过 → 把这份 Key/Host 推给主窗重刷天气服务(对齐 Mac「测试通过即重刷」;
-        // 此前成功只改文案,状态要等下个周期才翻身——v1.7.13 老板实锤的同款问题)
+        // 测试通过 → 把这份 Key/Host 交上去重刷天气(对齐 Mac「测试通过即重刷」;
+        // v1.7.13 老板实锤:成功只改文案,状态要等下个周期才翻身)
         if (ok) {
-          emit("setting", "weather_key:" + encodeURIComponent(key));
-          emit("setting", "weather_host:" + encodeURIComponent(host));
+          await set("weather_key", key);
+          await set("weather_host", host);
+          wxStat.textContent = zhUI() ? `状态:Key 有效(${host})` : `Status: key works (${host})`;   // set 不会动状态行,这里保住测试结果
         }
       } catch (e) {
         wxStat.textContent = zhUI() ? `状态:测试失败(网络/Host 不通)` : "Status: test failed (network/host)";
       }
     };
-    lanOn.onchange = () => { if (lanSvc) lanSvc.enabled = lanOn.checked; emit("setting", "lan:" + lanOn.checked); renderPeers(); };
+    // ── 局域网小鸟(v1.7.0):配置与启停都在 Rust;邻居名单支持允许/拒绝(配对=隐私红线)──
+    lanOn.onchange = () => lanConfig({ on: lanOn.checked });
     // 对唱开关(v1.7.23 老板令):关=不应答邻居对唱+自己的鸣唱不广播;点鸟/本地唱不受影响
-    const lanDuet = document.getElementById("lanDuet");
-    lanDuet.checked = localStorage.getItem("kf_lan_duet") !== "0";   // 隔离存储只作初值,真值以 settings-sync 回填为准
-    lanDuet.onchange = () => emit("setting", "lan_duet:" + lanDuet.checked);
-    const applyLanDuet = (v) => { if (typeof v === "boolean") lanDuet.checked = v; };
-    renderPeers();
-    import("@tauri-apps/api/event").then(({ listen: _lsn }) => _lsn("lan-peers-changed", () => renderPeers()));
-    wxProv.onchange = () => { paintQW(); emit("setting", "weather_provider:" + wxProv.value); };
-    // 文本框:失焦/回车才提交(逐键触发服务重启=请求轰炸)
-    const commitOnDone = (el, key) => {
-      el.onchange = () => emit("setting", key + ":" + encodeURIComponent(el.value.trim()));
-      el.onkeydown = (ev) => { if (ev.key === "Enter") el.blur(); };
+    lanDuet.onchange = () => set("lan_duet", String(lanDuet.checked));
+    const lanConfig = async (change) => {
+      try {
+        const cfg = await call("lan_config", { on: change.on ?? null, allow: change.allow ?? null, deny: change.deny ?? null,
+                                                 unallow: change.unallow ?? null, undeny: change.undeny ?? null });
+        lanOn.checked = !!cfg.on;
+        renderPeers();
+      } catch (e) { console.warn("lan_config", e); }
     };
-    commitOnDone(wxCity, "weather_city");
-    commitOnDone(wxKey, "weather_key");
-    commitOnDone(wxHost, "weather_host");
-    // 初始化(zhUI/paintWxStat 已上移至 applyLang 之前声明;状态行初值等主窗 settings-weather 真值)
-    applyLang();
-    paintQW();
-    listen("wx-state", (e) => paintWxStat(e.payload?.status));   // 主窗天气状态变化 → 实时标注
-    // 主窗回推的当前值(打开时同步真实状态)
-    listen("settings-sync", (e) => {
-      const v = e.payload;
+    /// 名单管理(v1.7.20,老板令):在线邻居 + 已允许/已拒绝(含离线的)统一列出;
+    /// 状态=我允许?(✅) 对方允许我?(🤝) 已拒绝(⛔);动作=允许/拒绝/移除
+    const renderPeers = async () => {
+      if (!lanPeers) return;
+      let cfg = { allowed: [], denied: [], inbound: [], name: "", on: false }, peers = [];
+      try { cfg = await call("lan_config", { on: null, allow: null, deny: null, unallow: null, undeny: null }); } catch { /* */ }
+      try { peers = await call("lan_peers"); } catch { peers = []; }
+      lanOn.checked = !!cfg.on;
+      lanName.textContent = cfg.name ? ((zh ? "我的代号:" : "My name: ") + cfg.name) : (zh ? "我的代号:…" : "My name: …");
+      const allowed = cfg.allowed || [], denied = cfg.denied || [], inbound = cfg.inbound || [];
+      const roster = [...new Set([...peers, ...allowed, ...denied])];
+      lanPeers.innerHTML = "";
+      if (!roster.length) { lanPeers.textContent = zh ? "邻居:暂无(开着会自动发现同一网络里的翡)" : "Neighbors: none (auto-discovered on this LAN)"; return; }
+      for (const n of roster) {
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;align-items:center;gap:6px;margin:3px 0;flex-wrap:wrap;";
+        const isOn = peers.includes(n);
+        const iAllowed = allowed.includes(n), iDenied = denied.includes(n), theyAllowed = inbound.includes(n);
+        const tag = document.createElement("span");
+        tag.textContent = n + (isOn ? "" : (zh ? "(离线)" : " (offline)"));
+        tag.style.cssText = "font-size:12px;min-width:90px;";
+        row.appendChild(tag);
+        const chip = (txt, color) => { const c = document.createElement("span"); c.textContent = txt; c.style.cssText = `font-size:11px;color:${color};`; row.appendChild(c); };
+        if (iDenied) chip(zh ? "⛔已拒绝" : "denied", "#b33");
+        else if (iAllowed && theyAllowed) chip(zh ? "🤝双向已配对" : "mutual", "#0e7c86");
+        else if (iAllowed) chip(zh ? "✅已允许·等对方确认" : "allowed·awaiting", "#996b00");
+        else if (theyAllowed) chip(zh ? "🤝对方已允许你" : "they allowed you", "#996b00");
+        else chip(zh ? "❓未配对" : "unknown", "#777");
+        const mkBtn = (txt, primary, change) => {
+          const b = document.createElement("button");
+          b.textContent = txt;
+          b.style.cssText = "margin-left:auto;padding:1px 8px;border-radius:6px;border:1px solid " + (primary ? "#0e7c86" : "#999") + ";background:#fff;cursor:pointer;font-size:11px;color:" + (primary ? "#0e7c86" : "#555") + ";";
+          b.onclick = () => { void lanConfig(change); };
+          row.appendChild(b);
+        };
+        if (!iAllowed && !iDenied) mkBtn(zh ? "允许" : "Allow", true, { allow: n });
+        else if (iDenied) mkBtn(zh ? "解除拒绝" : "Undeny", false, { undeny: n });
+        else mkBtn(zh ? "移除" : "Remove", false, { unallow: n });
+        if (!iDenied) mkBtn(zh ? "拒绝" : "Deny", false, { deny: n });
+        lanPeers.appendChild(row);
+      }
+    };
+    // ── 状态:打开时拉一份真值;之后谁改了(托盘 / 另一窗)Rust 会广播,跟着刷 ──
+    const paint = (v) => {
+      if (!v) return;
+      zh = !!v.zh;
       act.value = v.activity; actV.textContent = Number(v.activity).toFixed(2);
       spd.value = v.speed; spdV.textContent = Number(v.speed).toFixed(2);
-      snd.checked = v.sound;
-      if (v.peck !== undefined) peck.checked = v.peck;
-      curTheme = v.theme; paintTheme();
-      if (v.lang !== undefined) { curLang = v.lang; paintLang(); }
-      if (v.lanDuet !== undefined) applyLanDuet(v.lanDuet);
-    });
+      snd.checked = !!v.sound;
+      peck.checked = !!v.peck;
+      lanDuet.checked = !!v.lan_duet;
+      curTheme = v.theme; curLang = v.lang || "system";
+      paintTheme(); paintLang();
+      fillWeather(v.weather);
+      applyLang();
+    };
+    // 命令一律包在 Promise 里再 catch:不在 Tauri 里打开(渲染冒烟)时 invoke 是同步抛的,直接 .catch 接不住
+    const call = (cmd, args) => Promise.resolve().then(() => invoke(cmd, args));
+    const set = async (key, value) => {
+      try { paint(await call("settings_set", { key, value })); }   // 返回改完的真值
+      catch (e) { console.warn("settings_set", key, e); }
+    };
+    // 托盘切了主题 / 语言,或邻居名单变了(事件是 Rust 广播的)。listen 在非 Tauri 下同步抛,包一层
+    const on = (name, fn) => { try { listen(name, fn).catch(() => {}); } catch { /* */ } };
+    on("theme", async () => paint(await call("settings_get").catch(() => null)));
+    on("lang", async () => paint(await call("settings_get").catch(() => null)));
+    on("lan-peers-changed", () => { void renderPeers(); });
+    on("wx-state", (e) => { lastStatus = e.payload?.status || lastStatus; paintWxStat(lastStatus); });
+    paint(await call("settings_get").catch(() => null));   // 初始化(放最后:上面全声明完了)
+  </script>
   </script>
 </body>
 </html>

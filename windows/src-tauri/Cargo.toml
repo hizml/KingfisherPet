@@ -19,6 +19,11 @@ tauri-plugin-autostart = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 open = "5"
+kf-core = { path = "../../kf-core" }   # 两端共用的核心(协议编解码与判定在这里;Tauri 壳直接调用,不走 C ABI)
+# 天气抓取走 Rust(WebView 不再联网查天气)。与更新插件同一条依赖链:reqwest 0.13 + rustls(ring),
+# 不额外引入 TLS 栈;system-proxy = 读系统代理设置(注册表里的静态代理)。
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls-no-provider", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
@@ -33,6 +38,7 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",   # GetAsyncKeyState(壳线程轮询左键:拖拽与点击)
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_System_Com",
