@@ -59,7 +59,7 @@
 - 素材:六主题 montage 目检 + ink/neon 程序化色检(同 B1 轮做法)
 - 成长:档位换算/冷却/满级一次性 单测进 kf-tests + node --test(同口径)
 - 行为:KF_TEST=weather_acts 同款思路加 growth_acts 场景(喂鱼→eat 状态;亲密度注入→affection/孵化事件可控触发)
-- 双端构建 + CI 绿;实机 Mac 场景跑,Win 打包版待 N5105(v1.5.0 的也一并补)
+- 双端构建 + CI 绿;实机 Mac 场景跑,Win 打包版待 测试机(v1.5.0 的也一并补)
 
 ## 顺序与版本
 

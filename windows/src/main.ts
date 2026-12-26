@@ -167,7 +167,7 @@ async function main() {
         try { await emitTo("update", "update-result", { qs }); }
         catch { await openUpdateDialog(qs, ttCk); }
       };
-      // 检查带快重试(老板 N5105 实锤 2026-09-18:系统代理 192.168.31.254:7890 的境外节点抖动,
+      // 检查带快重试(实机验证 2026-09-18:系统代理连接不稳定,
       // api.github.com 秒断 3 次+15s 超时 1 次,直连 curl 全通——WebView2 全流量走系统代理,节点抖=必挂;
       // HTTP 状态码不重试,只重试网络级失败,重试一次熬过短抖)
       const fetchCheck = async (): Promise<Response> => {
@@ -250,7 +250,7 @@ async function main() {
     });
     // v1.6.0:弹窗「立即更新」/自动更新 → 下载验签安装 → 自动重启;失败回退浏览器下载
     // 评审 W3:全路径通知弹窗(无包/失败都 emit update-fail)——按钮清空后不能让用户对死屏
-    // v1.7.28:下载安装带一次重试——下载同样走系统代理(老板 N5105 实锤代理节点抖动),
+    // v1.7.28:下载安装带一次重试——下载同样走系统代理(实机验证代理节点抖动),
     // 一次网络级失败 3s 后整段重来,两连抖概率平方级下降;无包不算网络失败但也无妨多查一次
     let autoUpdating = false;   // 自动更新防重入(24h 周期与手动路径撞车时只跑一份)
     async function runInAppUpdate() {

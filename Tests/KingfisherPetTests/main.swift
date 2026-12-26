@@ -27,7 +27,7 @@ enum TestMain {
         expect("新版提示 v1.4.64 > 1.4.63", UpdateService.isNewer("v1.4.64", than: "1.4.63"))
         expect("大版本 v1.5.0 > 1.4.99", UpdateService.isNewer("v1.5.0", than: "1.4.99"))
         expect("同版本不提示", !UpdateService.isNewer("v1.4.63", than: "1.4.63"))
-        // N5105 实锤场景:本地装未发布的 1.4.63,线上 latest 是 v1.4.59 → 不得误报
+        // 测试机 实锤场景:本地装未发布的 1.4.63,线上 latest 是 v1.4.59 → 不得误报
         expect("本地比线上新不误报(实锤场景 v1.4.59 vs 1.4.63)",
                !UpdateService.isNewer("v1.4.59", than: "1.4.63"))
         expect("明显旧版不提示", !UpdateService.isNewer("v1.4.0", than: "1.4.63"))

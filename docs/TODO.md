@@ -32,7 +32,7 @@
 - [x] 检查更新(2026-09,双平台):手动+每 24h 静默,有新版只标菜单
 - [x] 啄屏幕开关 / Windows 自绘弹窗 / 托盘常显引导(2026-09)
 - [x] Windows/Tauri 全量移植 + 运行时语言切换 + 双看门狗
-- [x] **耗电 / 性能 profiling**(v1.5.0,双端采样器进包 + 实测数据):Mac 常驻 CPU 均值 0.9%/RSS 111MB;Win PERF 30s 采样随包,首份实测待 N5105 回填 → `docs/PERFORMANCE.md`
+- [x] **耗电 / 性能 profiling**(v1.5.0,双端采样器进包 + 实测数据):Mac 常驻 CPU 均值 0.9%/RSS 111MB;Win PERF 30s 采样随包,首份实测待 测试机 回填 → `docs/PERFORMANCE.md`
 - [ ] 动作中拖拽的冲突处理(代际机制已覆盖大部分,边缘 case 待验)
 
 ## 内容扩展

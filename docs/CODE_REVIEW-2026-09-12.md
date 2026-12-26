@@ -43,7 +43,7 @@ CLAUDE.md 里沉淀的历史顽疾（代际取消、粒子 opacity=0、CGWindowL
 - 位置：`Sources/KingfisherPetCore/UpdateService.swift:153-163`（主审亲读确认）
 - 证据：
   ```swift
-  if out.contains("TeamIdentifier=") && !out.contains("TeamIdentifier=5CTLSL2C9X") {
+  if out.contains("TeamIdentifier=") && !out.contains("TeamIdentifier=<TEAM_ID>") {
       DispatchQueue.main.async { done(false, "签名校验不符") }; return
   }
   ```
@@ -235,7 +235,7 @@ CLAUDE.md 里沉淀的历史顽疾（代际取消、粒子 opacity=0、CGWindowL
 |---|---|---|
 | R1/P0-1 CSP 缺 connect-src | ✅ **已修**：connect-src 覆盖 api.github.com/open-meteo/geocoding/ipapi.co/*.qweather.com 全部前端 fetch 域；无 innerHTML，动态内容全走 textContent（无 XSS 面） | 逐域 grep 比对 |
 | R2 capabilities 缺 allow-set-size | ✅ **已修**：本轮 capabilities↔前端调用面双向对照，**零缺口**（15 自定义命令注册/调用全对齐）；反向查出 4 项过度授权（R5） | 全前端 grep + ACL 清单核对 |
-| R3 AX 弹窗硬编码开发机路径 | ✅ **已修**：KingfisherPetApp/DndMonitor grep 无 `~/Developer` | grep |
+| R3 AX 弹窗硬编码开发机路径 | ✅ **已修**：KingfisherPetApp/DndMonitor grep 无 `<开发目录>` | grep |
 | R4 勿扰隐藏死锁 | ⚠️ **半修复发**：streak 累计已移出 guard，但「隐藏态清标志」未落码 → 本轮 🔴A3（Mac 两路独立发现） | 源码全仓 dndActive 赋值点核对 |
 | R5 doCheckUpdate 无 r.ok | ✅ **已修**：main.ts:151-152 有 r.ok + tag_name 类型/空值双校验 | 亲读 |
 | R6 霓虹 13 色键未覆盖 | ✅ **已修**：15 键全覆盖，且 gen_sprites.py:1123-1130 有启动期断言防回归 | 脚本核对 |

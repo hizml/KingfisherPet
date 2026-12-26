@@ -2,12 +2,11 @@
 
 > 2026-09-11 落盘即开工(老板令"跟代码相关的都把它做完");非代码项(30s 宣传视频)延后。
 > 弹药已备齐:Developer ID 证书 + 公证凭证据在 GitHub Secrets( APPLE_DEV_ID_P12_B64/
-> APPLE_DEV_ID_P12_PASS/APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID),本地密钥在 ~/Developer/kf-certs/。
+> APPLE_DEV_ID_P12_PASS/APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID)。本地私钥应保存在系统钥匙串中。
 
 ## A · Mac Developer ID 签名 + notarytool 公证
 
-- **build.sh**:签名身份自动选择——钥匙串里有 "Developer ID Application: MengLong Zhao
-  (5CTLSL2C9X)" 就用它(codesign --deep --force --options runtime --timestamp),
+- **build.sh**:签名身份自动选择——从钥匙串中匹配发布团队的 Developer ID Application 证书，按指纹签名(codesign --deep --force --options runtime --timestamp),
   没有退回自签 "KingfisherPet Dev"(本地开发不受影响);公证仅在 CI 做(本地不强依赖凭证)。
 - **release.yml native-mac job**:导入 p12(Secrets)→ 签名 → ditto zip →
   `notarytool submit --wait` → 解包 staple → 重打 zip 上传。
@@ -43,4 +42,4 @@ A(公证)→ B(Win updater)→ C(Mac updater)→ 双端实测 → **v1.6.0**。
   xcrun stapler validate;更新器:本地旧版 + 手动构造假 latest 触发 UI 流(真跨版本
   更新验证等下个版本自然发生)。
 - Win:tauri-action 产 latest.json + .sig;本地 `npm run tauri build` 出 updater 产物;
-  N5105 实测下载安装重启(打包版必测——dev 不出 updater 产物)。
+  测试机 实测下载安装重启(打包版必测——dev 不出 updater 产物)。

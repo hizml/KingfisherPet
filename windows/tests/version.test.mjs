@@ -9,7 +9,7 @@ test("基础比较", () => {
   assert.equal(isNewer("v1.4.63", "1.4.63"), false);
 });
 
-test("本地比线上新不误报(N5105 实锤场景)", () => {
+test("本地比线上新不误报(测试机 实锤场景)", () => {
   assert.equal(isNewer("v1.4.59", "1.4.63"), false);
   assert.equal(isNewer("v1.4.0", "1.4.63"), false);
 });
