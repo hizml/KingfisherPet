@@ -276,7 +276,7 @@ mod tests {
         assert!(!st.migrated_v2 && st.ui.activity == 0.5);
         st.ui.theme = "ink".into();
         st.pos = Some((1730, 906));
-        st.lan_visits.insert("翠鸟-2AE1".into(), 1_700_000_000_000);
+        st.lan_visits.insert("翠鸟-A001".into(), 1_700_000_000_000);
         let text = save(&root, &st);
         let (back, root2) = load(&text);
         assert_eq!(back, st);
@@ -329,7 +329,7 @@ mod tests {
             ("kf_lan_duet", "0"), ("kf_weather_on", "1"), ("kf_weather_city", "顺义"), ("kf_weather_provider", "qweather"),
             ("kf_weather_key", "ab c"), ("kf_weather_host", "devapi.qweather.com"), ("kf_x", "1730"), ("kf_y", "906"),
             ("kf_intimacy", "63.7"), ("kf_hatchcount", "2"), ("kf_lastfeed", "1700000000000"), ("kf_lastpet", "1700000500000"),
-            ("kf_daystamp", "2026-12-24"), ("kf_daygain", "12"), ("kf_lan_visit_翠鸟-2AE1", "1700000000000"),
+            ("kf_daystamp", "2026-12-24"), ("kf_daygain", "12"), ("kf_lan_visit_翠鸟-A001", "1700000000000"),
             ("kf_hour_override", "3"),
         ]);
         let mut st = State::default();
@@ -340,7 +340,7 @@ mod tests {
         assert_eq!(st.pos, Some((1730, 906)));
         assert_eq!(st.growth, Growth { intimacy: 63, hatch_count: 2, last_feed_ms: Some(1_700_000_000_000),
                                        last_pet_ms: Some(1_700_000_500_000), day: 20_811, day_gain: 12 });
-        assert_eq!(st.lan_visits.get("翠鸟-2AE1"), Some(&1_700_000_000_000));
+        assert_eq!(st.lan_visits.get("翠鸟-A001"), Some(&1_700_000_000_000));
         assert_eq!(st.hour_override, Some(3));
         // 只搬一次:第二次调用不改动、返回 false
         st.ui.activity = 0.1;

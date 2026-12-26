@@ -101,8 +101,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 echo "==> 6/7 签名(v1.6.0:优先 Developer ID 正式签名→退回自签→ad-hoc)"
-DEV_ID="Developer ID Application: MengLong Zhao (5CTLSL2C9X)"
-if security find-identity -v -p codesigning 2>/dev/null | grep -q "$DEV_ID"; then
+DEV_ID="$(bash tools/signing-identity.sh || true)"
+if [ -n "$DEV_ID" ]; then
     # 正式分发签名:hardened runtime(公证硬性要求)+ 安全时间戳(离线可验)
     if codesign -s "$DEV_ID" --force --deep --options runtime --timestamp "$APP"; then
         echo "    Developer ID 签名 ✓"

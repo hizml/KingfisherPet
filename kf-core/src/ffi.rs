@@ -1332,9 +1332,9 @@ mod tests {
         let theme = c.theme.iter().position(|b| *b == 0).expect("有结尾 NUL");
         assert_eq!(theme, 39);
         // 恰好装得下
-        let c = cmd_c(&Cmd::Toast(ToastK::Visit("翠鸟-2AE1".into())));
+        let c = cmd_c(&Cmd::Toast(ToastK::Visit("翠鸟-A001".into())));
         let end = c.name.iter().position(|b| *b == 0).expect("有结尾 NUL");
-        assert_eq!(&c.name[..end], "翠鸟-2AE1".as_bytes());
+        assert_eq!(&c.name[..end], "翠鸟-A001".as_bytes());
     }
 
     #[test]

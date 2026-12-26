@@ -21,7 +21,7 @@ fn version_basic_compare() {
 
 #[test]
 fn version_local_newer_than_remote_does_not_misreport() {
-    // N5105 实锤场景
+    // 测试机 实锤场景
     assert!(!is_newer("v1.4.59", "1.4.63"));
     assert!(!is_newer("v1.4.0", "1.4.63"));
 }

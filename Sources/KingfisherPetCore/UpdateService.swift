@@ -93,14 +93,14 @@ final public class UpdateService {
 
     /// semver 比较:tag(vX.Y.Z)是否比 current 新(逐段数值比较)。
     /// 之前是严格不等(latest != "v"+cur)——本地比线上新(预发布/线上回滚)会误报"发现新版本"
-    /// (N5105 实机验证时实锤:装 63 线上 59 仍提示更新)。解析失败按"不更新"保守处理。
+    /// (测试机 实机验证时实锤:装 63 线上 59 仍提示更新)。解析失败按"不更新"保守处理。
     public static func isNewer(_ tag: String, than current: String) -> Bool {
         KFCore.isNewer(tag, than: current)
     }
 
     /// 拉最新版:(tag, mac 资产 SHA256)。digest 是评审 A1 的完整性第二道防线
     /// (GitHub API 的 assets[].digest 形如 "sha256:…";无该字段的旧 API 返回 nil,验签退化为签名校验)。
-    /// 带快重试:失败(拉不到 tag)3s 后再来一次——老板 N5105 实锤(2026-09-18)系统代理
+    /// 带快重试:失败(拉不到 tag)3s 后再来一次——实机验证(2026-09-18)系统代理
     /// 境外节点抖动会让 api.github.com 秒断连发;自动更新上线后检查失败=24h 内不再看,代价变大,必须熬过短抖。
     private func fetchLatest(_ done: @escaping (String?, String?) -> Void) {
         fetchLatestAttempt { [weak self] latest, digest in
@@ -284,9 +284,12 @@ final public class UpdateService {
             q.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
             q.arguments = ["-dv", unzipped.path]
             let pipe = Pipe(); q.standardOutput = pipe; q.standardError = pipe
-            _ = try? q.run(); q.waitUntilExit()
+            do { try q.run() } catch {
+                DispatchQueue.main.async { done(false, "无法读取签名信息") }; return
+            }
+            q.waitUntilExit()
             let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            guard out.contains("TeamIdentifier=5CTLSL2C9X") else {
+            guard q.terminationStatus == 0, Self.matchesReleaseTeam(out) else {
                 DispatchQueue.main.async { done(false, "签名校验不符(非本团队/未签名)") }; return
             }
             if let expect = expectedSHA256, expect != Self.sha256(of: data) {
@@ -324,6 +327,15 @@ final public class UpdateService {
 }
 
 extension UpdateService {
+    // Pin the original team even for locally built clients. Reject missing or ambiguous fields.
+    static func matchesReleaseTeam(_ output: String) -> Bool {
+        let prefix = "TeamIdentifier="
+        let lines = output.split(whereSeparator: \.isNewline).filter { $0.hasPrefix(prefix) }
+        guard lines.count == 1, let line = lines.first else { return false }
+        let team = line.dropFirst(prefix.count)
+        return sha256(of: Data(team.utf8)) == "2a6e2a4e0fea96874c64dbc27e5d38f59da6c885b1a70e587cfe1c92d57f4387"
+    }
+
     /// 评审 A1:资产 SHA256(GitHub API 的 digest 字段形如 "sha256:abcd…")
     static func sha256(of data: Data) -> String {
         var h = [UInt8](repeating: 0, count: 32)

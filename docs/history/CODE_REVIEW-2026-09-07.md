@@ -131,7 +131,7 @@
 
 ### B2. 更新/权限弹窗绕过本地化 + 写死开发机路径 【已复核】
 
-- `KingfisherPetApp.swift`:`updateAlert`(858-882)硬编码中文;`autoCheckUpdate`(841-850)用 `Language.current == "zh"` 三元而非词条;`promptAccessibilityOnce`(294-312)硬编码中文 + 写死 `~/Developer/KingfisherPet/build/KingfisherPet.app`(发布版用户照做找不到,建议改 `Bundle.main.bundleURL`)。
+- `KingfisherPetApp.swift`:`updateAlert`(858-882)硬编码中文;`autoCheckUpdate`(841-850)用 `Language.current == "zh"` 三元而非词条;`promptAccessibilityOnce`(294-312)硬编码中文 + 写死 `<项目目录>/build/KingfisherPet.app`(发布版用户照做找不到,建议改 `Bundle.main.bundleURL`)。
 - 影响:英文用户看中文弹窗;引导路径对正式用户错误。
 
 ### B3. `Localizable.strings`/`.lproj` 死资源 【已复核】

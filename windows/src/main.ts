@@ -245,7 +245,7 @@ async function setupUpdateFlow() {
   });
   // 弹窗「立即更新」/ 自动更新 → 下载验签安装 → 自动重启;失败回退浏览器下载
   // 评审 W3:全路径通知弹窗(无包 / 失败都 emit update-fail)——按钮清空后不能让用户对死屏
-  // v1.7.28:下载安装带一次重试——同样走系统代理(老板 N5105 实锤代理节点抖动),
+  // v1.7.28:下载安装带一次重试——同样走系统代理(实机验证代理节点抖动),
   // 一次网络级失败 3s 后整段重来,两连抖概率平方级下降;无包不算网络失败但也无妨多查一次
   async function runInAppUpdate() {
     const attempt = async (): Promise<boolean> => {
