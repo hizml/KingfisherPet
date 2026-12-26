@@ -55,7 +55,7 @@
 ## 三、v1.6.0 分发批(双端)
 
 ### Mac 签名 + 公证(发版后验)
-- [ ] 下载 Release 的 zip 解压,右键 → 显示简介:签名「Developer ID Application: …(5CTLSL2C9X)」
+- [ ] 下载 Release 的 zip 解压,右键 → 显示简介:签名「Developer ID Application: …(发布团队)」
 - [ ] 双击打开不被 Gatekeeper 拦(无「无法验证开发者」对话框)
 - [ ] 终端跑 `spctl -a -vv /Applications/KingfisherPet.app` 显示 accepted/notarized
 

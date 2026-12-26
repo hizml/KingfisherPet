@@ -36,7 +36,7 @@
 
 ### R3 Mac:AX 引导弹窗硬编码开发机路径
 - **位置**:`Sources/KingfisherPet/KingfisherPetApp.swift:302`
-- **问题**:辅助功能引导文案硬编码 `~/Developer/KingfisherPet/build/KingfisherPet.app`,其他用户机器路径不存在,引导必失败。
+- **问题**:辅助功能引导文案硬编码 `<项目目录>/build/KingfisherPet.app`,其他用户机器路径不存在,引导必失败。
 - **修法**:改 `Bundle.main.bundleURL.path` 动态生成。
 
 ### R4 Mac:勿扰中隐藏鸟 → 状态机死锁,鸟唤不回

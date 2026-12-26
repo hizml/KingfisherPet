@@ -110,7 +110,6 @@ jobs:
           grep -q "<string>${VERSION}</string>" "$APP/Contents/Info.plist" || { echo "::error::版本号写入失败($VERSION)"; exit 1; }
           # v1.6.0:Developer ID 正式签名 + notarytool 公证(免右键打开的完整链)。
           # 凭证缺失(fork)回退自签证书 → 无自签回退 ad-hoc,均不公证(fork 能出包)
-          DEV_ID="Developer ID Application: MengLong Zhao (5CTLSL2C9X)"
           if [ -n "$APPLE_DEV_ID_P12_B64" ]; then
             security create-keychain -p ci /tmp/kf-ci.keychain-db
             security unlock-keychain -p ci /tmp/kf-ci.keychain-db
@@ -119,8 +118,11 @@ jobs:
             # G2 中介证书(公开物,入库 tools/certs/;runner 镜像没有它信任链会断)
             security import tools/certs/DeveloperIDG2CA.pem -k /tmp/kf-ci.keychain-db
             security list-keychains -s /tmp/kf-ci.keychain-db
-            security set-key-partition-list -S apple-tool:,apple: -k ci /tmp/kf-ci.keychain-db
-            codesign -s "$DEV_ID" --force --deep --options runtime --timestamp "$APP" \
+            security set-key-partition-list -S apple-tool:,apple: -k ci /tmp/kf-ci.keychain-db >/dev/null 2>&1
+            : "${APPLE_TEAM_ID:?Missing signing team}"
+            DEV_ID="$(bash tools/signing-identity.sh /tmp/kf-ci.keychain-db)"
+            test -n "$DEV_ID" || { echo "::error::No matching Developer ID"; exit 1; }
+            codesign -s "$DEV_ID" --force --deep --options runtime --timestamp "$APP" >/dev/null 2>&1 \
               || { echo "::error::Developer ID 签名失败"; exit 1; }
             codesign --verify --strict "$APP" || echo "::warning::签名校验失败"
             security list-keychains -s ~/Library/Keychains/login.keychain-db || true
@@ -142,7 +144,7 @@ jobs:
             security unlock-keychain -p ci /tmp/kf-ci.keychain-db
             security import /tmp/kf.p12 -k /tmp/kf-ci.keychain-db -P "$KF_SIGN_P12_PASS" -T /usr/bin/codesign
             security list-keychains -s /tmp/kf-ci.keychain-db
-            security set-key-partition-list -S apple-tool:,apple: -k ci /tmp/kf-ci.keychain-db
+            security set-key-partition-list -S apple-tool:,apple: -k ci /tmp/kf-ci.keychain-db >/dev/null 2>&1
             if codesign -s "KingfisherPet Dev" --force --deep "$APP"; then
               codesign --verify --strict "$APP" || echo "::warning::签名校验失败"
             else

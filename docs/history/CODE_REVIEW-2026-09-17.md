@@ -109,26 +109,23 @@ open_url 的 host 白名单提取(挡 `github.com@evil.com` 类)、updater minis
 
 ## 附录 A:线上实锤①「和风测试按钮没反应、状态恒未开启」——根因即 R1
 
-现象(N5105,11588 用户,v1.7.17):点「测试」无反应,状态行恒「未开启」。
-证据链:①HTML 静态初值即「状态:未开启」(settings.html:54),`paintWxStat` 初始化(253 行)与 `wx-state` 监听(254 行)都在 TDZ 崩溃点(244)之后,永不执行;②测试按钮 onclick 挂在 206 行(崩溃前,按钮有反应会进 handler),但 handler 211 行 `zhUI()` 永久 TDZ → async 函数内 ReferenceError → 静默 unhandled rejection,表现为「点了没反应」;③主窗天气本身正常(N5105 kf.log 22:32 `weather: ok QW#501`),证明只在设置窗。
+现象(测试机,测试账户,v1.7.17):点「测试」无反应,状态行恒「未开启」。
+证据链:①HTML 静态初值即「状态:未开启」(settings.html:54),`paintWxStat` 初始化(253 行)与 `wx-state` 监听(254 行)都在 TDZ 崩溃点(244)之后,永不执行;②测试按钮 onclick 挂在 206 行(崩溃前,按钮有反应会进 handler),但 handler 211 行 `zhUI()` 永久 TDZ → async 函数内 ReferenceError → 静默 unhandled rejection,表现为「点了没反应」;③主窗天气本身正常(测试机 kf.log 22:32 `weather: ok QW#501`),证明只在设置窗。
 **修复 R1 即愈。** M2/M3 顺手同批。
 
 ## 附录 B:线上实锤②「Mac 与 Win 互不开现在 LAN」——双层根因
 
-**第一层(机器级,主因):N5105 组播源地址选错网卡,mDNS 被 RFC 6762 判火星包丢弃。**
+**第一层(机器级,主因):测试机 组播源地址选错网卡,mDNS 被 RFC 6762 判火星包丢弃。**
 证据链:
-1. 代号:Mac=`翠鸟-2AE1`(/tmp/kf_debug.log),N5105=`翠鸟-21E4`(kf.log 22:23:55「服务启动 翠鸟-21E4」)。规则=小名连大名 → 应由 Win 主动连;Win 日志零条「发现邻居」= Win 的 mdns-sd 浏览从未解析到 Mac。
-2. Mac 侧 `dns-sd -B _kingfisherpet._tcp` 只看到自己(翠鸟-2AE1×3 接口),完全看不见 Win 实例;Mac 日志零「发现邻居」(本例中这是正确行为,21E4<2AE1)。
-3. 防火墙清白:kingfisherpet.exe 入站 Allow×2(Private+Public)。
-4. 双向组播探针(临时 UDP 5354/224.0.0.251):**裸组播双向都通**——Win 收到 Mac 的包(源 192.168.31.218);Mac 收到 Win 的包,**但源 IP=172.18.160.1 = WSL「Hyper-V firewall」虚拟网卡**,不是 LAN(vEthernet (LAN)=192.168.31.86)。
-5. 该机网卡:LAN(27/.86)、内部交换机(39/.35,DHCP!)、Default Switch(172.29.64.1)、ZeroTier(192.168.192.107)、WSL(50/172.18.160.1)、WIFI热点(16/.74,也在 LAN 网段)——多卡混战,组播源/组加入接口选择不稳定(三次探针 Win 收包成功率 1/3,亦证明 wildcard 套接字在该机不可靠)。
-6. mDNS 接收端(含 macOS mDNSResponder)按 RFC 6762 §11 丢弃源地址不属本链路子网的组播包 → **Win 发的一切 mDNS(通告/查询/应答)在 Mac 全被静默丢弃;Mac 的查询 Win 收到了、mdns-sd 的应答源仍是 172.18.160.1,Mac 照丢**。双向全灭。「网络发现」设置与此无关。
+1. 按测试设备的代号排序，Windows 端应主动连接，但两端均未解析到邻居。
+2. 防火墙已允许应用入站。双向组播探针验证了基础连通性，Windows 端却从虚拟网卡地址发包。
+3. 多网卡环境下，组播源地址与物理局域网不在同一子网。接收端会丢弃这类 mDNS 包，导致双端无法发现彼此。
 **机器级处置(二选一或叠加)**:①给 WSL/内部/热点网卡拔高 InterfaceMetric(如 4000/3000),让 LAN 成为最低 metric 的已连接网卡(WSL 网卡重启 WSL 后 metric 会回弹,需留意);②应用级才是根治(见下)。
-**第二层(应用级):lan.rs 的 R2/R6。** 组播修通后,本例由 Win 主动连 Mac(21E4<2AE1),而 Win 主动连接不发 HELLO(R6)→ Mac 永不登记邻居;若反过来 Mac 主动连 Win,则 HELLO 触发 R2 死锁冻结 Win。**即组播修复后仍需修 lan.rs 才能配对。**
+**第二层(应用级):lan.rs 的 R2/R6。** 组播修通后,本例由 Win 主动连 Mac,而 Win 主动连接不发 HELLO(R6)→ Mac 永不登记邻居;若反过来 Mac 主动连 Win,则 HELLO 触发 R2 死锁冻结 Win。**即组播修复后仍需修 lan.rs 才能配对。**
 **应用级修复方向**:mdns-sd 0.11.5 已有 `ServiceDaemon::enable_interface(IfKind)`(service_daemon.rs:387)——lan.rs 应枚举网卡,仅在「已连接、私网地址、非虚拟(vEthernet/WSL/ZeroTier/热点)」的接口上启用 mDNS;至少提供设置项让用户指定网卡。同时 R2-R6 同批重构(STATE 锁内不做网络 IO、HELLO 参数化、bind 成功才置 running、stop 完整清理+BYE、写超时)。
 
 ### 运维备注(本轮诊断期间的操作记录)
-诊断中曾在 N5105 做过一次临时路由试验,清理时 `route delete 224.0.0.0` 误删了系统自带的 5 条 224/4 在链路路由(该命令不做掩码过滤);**已按原快照逐条恢复**(接口/网关一致,metric 偏移 +15,相对顺序不变,功能等价;重启后系统会自动重生成原始值)。教训已记录:Windows 上清理组播路由必须带 mask 且按 if 逐条删。
+诊断中曾在 测试机 做过一次临时路由试验,清理时 `route delete 224.0.0.0` 误删了系统自带的 5 条 224/4 在链路路由(该命令不做掩码过滤);**已按原快照逐条恢复**(接口/网关一致,metric 偏移 +15,相对顺序不变,功能等价;重启后系统会自动重生成原始值)。教训已记录:Windows 上清理组播路由必须带 mask 且按 if 逐条删。
 
 ---
 
@@ -136,7 +133,7 @@ open_url 的 host 白名单提取(挡 `github.com@evil.com` 类)、updater minis
 
 1. **B1 立即(小改,止血线上)**:R1(两行挪位)+ M23(npm test 补挂 lan.test.mjs)+ M21(删 4 行死分支)+ M3(placeholder 文案)。
 2. **B2 天气批**:M1 双端补「失败 5 分钟重试」真实现(这次要带测试,杜绝再交白卷)+ M2/M6/M22。
-3. **B3 LAN 批(动刀最大,单独一轮)**:R2-R6 + M16/M17/M18 + enable_interface 网卡选择;mac 端 R8/R9。**做完这批才能开 Mac↔N5105 组网验收**(先做机器级 metric 处置,再验 app 级)。
+3. **B3 LAN 批(动刀最大,单独一轮)**:R2-R6 + M16/M17/M18 + enable_interface 网卡选择;mac 端 R8/R9。**做完这批才能开 Mac↔测试机 组网验收**(先做机器级 metric 处置,再验 app 级)。
 4. **B4 行为/杂项批**:R7 + M7-M15 + M19/M20 + M4/M5。
 
 —— 评审:ZCode(2026-09-17)。🔴/✅ 条目均经第二遍人工对源码核验;测试基线:Swift 147/147,Win node --test 36+5 全绿。

@@ -10,7 +10,7 @@
 // - 行长上限在读层强制(整行读入后再查=马后炮,无换行垃圾流可撑爆内存)
 // - 外连 connect 2s 超时;全部连接写超时 3s(发送阻塞不再无限期)
 // - 多网卡主机排除虚拟网卡跑 mDNS(WSL/Hyper-V 内部交换机抢组播源地址时,
-//   RFC 6762 接收端按异网段源丢包 → 双端互不可见;N5105 六网卡实锤)
+//   RFC 6762 接收端按异网段源丢包 → 双端互不可见;测试机 六网卡实锤)
 use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -267,7 +267,7 @@ pub fn lan_start(app: AppHandle, name: String, theme: String) -> Result<(), Stri
     let listener_stop = listener.try_clone().map_err(|e| format!("listener clone: {e}"))?;
     let port = listener.local_addr().map_err(|e| format!("addr: {e}"))?.port();
     let daemon = ServiceDaemon::new().map_err(|e| format!("mdns: {e}"))?;
-    // 多网卡防线:虚拟/隧道网卡不跑 mDNS(N5105 实锤:WSL vSwitch 抢组播源地址,
+    // 多网卡防线:虚拟/隧道网卡不跑 mDNS(测试机 实锤:WSL vSwitch 抢组播源地址,
     // 源 IP 不在接收端网段 → RFC 6762 判火星包丢弃 → 双端互不可见)
     for ip in virtual_adapter_ipv4s() {
         match daemon.disable_interface(IfKind::Addr(IpAddr::V4(ip))) {
