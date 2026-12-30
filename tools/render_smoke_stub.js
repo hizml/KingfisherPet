@@ -20,10 +20,16 @@
   window.addEventListener("unhandledrejection", (e) => report.errors.push("reject: " + ((e.reason && e.reason.stack) || e.reason)));
 
   // 各页面会调的命令与返回值(照 Rust 那边的真值写;没列的命令一律拒绝并记进 unknown)
+  let panelTicket = 0;
+  const panelReceipts = [];
   const ANSWERS = {
     poop: { visitor_landed: () => null },
     panel: {
-      panel_state: () => ({ ready:true, dev:[], zh:true, visible:true, dnd:false,
+      panel_rendered: ({ ticket, probe }) => {
+        panelReceipts.push({ ticket, probe });
+        return null;
+      },
+      panel_state: () => ({ ticket:panelTicket, ready:true, dev:[], zh:true, visible:true, dnd:false,
         sound:true, login:false, bond:52, stage:2, hatches:3, daily:5,
         weather:"晴 · 18°", neighbors:true, peers:[{name:"Test",cooldown:2}], update:false }),
     },
@@ -167,8 +173,8 @@
     await sleep(160);
     check("fluff fishing", src().includes("/fluff/miss_"), src());
     deliver("anim","idle");
-    await sleep(90);
-    check("miss interrupt", src().includes("/fluff/idle_"), src());
+    check("翻车中断后立即收翅", src().endsWith("/fluff/settle_0.png"), src());
+    check("收翅后回到待机", await until(() => src().includes("/fluff/idle_"), 20), src());
     deliver("pre-hide", null);
     check("隐藏时停在静态蛋", src().includes("/fluff/egg_0"));
     deliver("anim", "egg"); await sleep(185);
@@ -182,14 +188,16 @@
     deliver("anim", "sleep");
     deliver("settings", { speed: 2, sound: false });
     deliver("sleeping", true);
+    const frozen = src();
     deliver("mute", true);
     deliver("media", true);
     deliver("sound", null);   // 睡着 + 静音时来了叫声:不该出声,更不该抛错
     deliver("stop-sounds", null);
     deliver("lang", "en");
     await sleep(300);
-    check("anim sleep(忽略过期指令后照样换帧)", src().includes("/fluff/sleep_"), src());
+    check("暂停时停在缩头帧", frozen.endsWith("/fluff/drowse_0.png") && src() === frozen, src());
     deliver("sleeping", false);
+    check("恢复后播完缩头再进入睡眠循环", await until(() => src().includes("/fluff/sleep_"), 20), src());
     deliver("anim", "walk");
     deliver("settings", { speed: 1, sound: true });
     deliver("mute", false);
@@ -403,6 +411,14 @@
     const act = name => q('[data-action="'+name+'"]');
     await until(() => act("more"), 40);
     mustListen(["panel-open","panel-refresh"]);
+    check("预热控件回执", panelReceipts.some(r => r.ticket === 0 && r.probe === 0));
+    panelTicket = 17;
+    deliver("panel-open", panelTicket);
+    check("本次打开收到独立绘制回执", await until(() =>
+      panelReceipts.some(r => r.ticket === panelTicket && r.probe === undefined), 20));
+    window.dispatchEvent(new CustomEvent("kf-panel-show", { detail: panelTicket }));
+    await sleep(50);
+    check("重复唤醒只回执一次", panelReceipts.filter(r => r.ticket === panelTicket).length === 1);
     check("托盘 6 个动作", q("#actions").children.length === 6 && act("miss").textContent === "捕鱼翻车");
     check("声音和亲密度", q("#sound").getAttribute("aria-checked") === "true" && q("#bond").textContent.includes("52 / 100"));
     check("天气状态", q("#top").textContent === "晴 · 18°");
