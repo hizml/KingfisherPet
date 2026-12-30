@@ -7,9 +7,9 @@ public enum Language {
     enum Choice: String { case system, zh, en }
 
     static var choice: Choice {
-        get { Choice(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .system }
+        get { Choice(rawValue: PetRun.defaults.string(forKey: key) ?? "") ?? .system }
         set {
-            UserDefaults.standard.set(newValue.rawValue, forKey: key)
+            PetRun.defaults.set(newValue.rawValue, forKey: key)
         }
     }
 
@@ -36,6 +36,8 @@ public enum Language {
         // 菜单
         "menu.callOver": "召唤过来",
         "menu.fish": "去抓条鱼",
+        "menu.miss": "捕鱼翻车",
+        "menu.missHint": "让小毛团试试身手",
         "menu.sing": "唱一个",
         "menu.feed": "喂条鱼",
         "growth.stage.stranger": "陌生",
@@ -49,12 +51,13 @@ public enum Language {
         "menu.perch": "停到窗口上",
         "menu.peck": "啄一下",
         "menu.toggleVisibility": "显示 / 隐藏",
-        "menu.soundOn": "啾鸣声:开",
-        "menu.soundOff": "啾鸣声:关",
+        "menu.soundOn": "声音已开启",
+        "menu.previewSound": "试听叫声",
+        "menu.soundOff": "声音已关闭",
         "menu.autoLogin": "开机自启",
         "menu.repairScreen": "修复屏幕",
         "menu.settings": "设置…",
-        "menu.axUnauthorized": "⚠ 勿扰未生效:辅助功能未授权",
+        "menu.axUnauthorized": "辅助功能可改善全屏识别…",
         "settings.lan": "局域网小鸟",
         "settings.lan.enable": "发现同一网络里的翡(对唱/串门/送鱼)",
         "settings.lan.note": "我的代号:%@(开启后广播代号与主题,不含 IP/主机名)。需同一路由器且未开「AP 隔离/客户端隔离」,公司或公共 WiFi 可能发现不到邻居。",
@@ -76,8 +79,8 @@ public enum Language {
         "lan.noPeer": "没有已配对的在线邻居",
         "lan.manage": "局域网邻居",
         "settings.lan.duet": "参与对唱(听见邻居唱就应和;关=只唱给自己听)",
-        "lan.visitFrom": "%@ 来串门了(它在你屏幕上)",
-        "lan.fishFrom": "收到 %@ 送的鱼(亲密度+2)",
+        "lan.visitFrom": "%@ 来串门了",
+        "lan.fishFrom": "收到 %@ 送的鱼",
         "lan.visitCooldownLeft": "串门冷却中,还剩 %d 分钟",
         "lan.remove": "移除",
         "lan.denyBtn": "拒绝",
@@ -111,7 +114,7 @@ public enum Language {
         "menu.lang.en": "English",
         // 设置
         "settings.title": "翡 · 设置",
-        "settings.theme": "主题",
+        "theme.fluff": "小毛团",
         "settings.activity": "活跃度",
         "settings.speed": "动画速度",
         "settings.peck": "啄屏幕",
@@ -130,7 +133,8 @@ public enum Language {
         "settings.weather.host": "和风 API Host",
         "settings.weather.testKey": "测试",
         "settings.weather.testing": "状态:Key 测试中…",
-        "settings.weather.keyOK": "状态:Key 有效(%@)",
+        "settings.weather.keyOK": "密钥有效（HTTP %d · %@）",
+        "settings.weather.noResponse": "未收到响应，请检查网络和 API Host。",
         "settings.weather.keyBad": "状态:Key 无效(HTTP %d code %@)",
         "settings.weather.status": "状态:%@",
         "settings.weather.status.off": "未开启",
@@ -150,8 +154,8 @@ public enum Language {
         "weather.unavailable": "🌧 天气源不可用",
         "weather.alert.line": "⚠️ %@%@ · 鸟躲起来了",
         // 关于
-        "about.title": "翡",
-        "about.body": "一只住在你 Mac 上的小生灵。\n它会自己活动,也会回应你——\n至于它都会些什么,养着养着就知道了。\n\n点它、拖它,或者就让它待着。",
+        "about.title": "翡 · 翠鸟桌宠",
+        "about.body": "点一下打个招呼，拖一拖给它挪个窝。\n\n想看小毛团捕鱼？点菜单栏里的小鸟，选「捕鱼翻车」。",
         "about.github": "GitHub 主页",
         "about.version": "当前版本 v%@",
         "about.ok": "好",
@@ -166,6 +170,8 @@ public enum Language {
         // Menu
         "menu.callOver": "Call Over",
         "menu.fish": "Go Catch a Fish",
+        "menu.miss": "Fishing mishap",
+        "menu.missHint": "Watch Fluff try to catch a fish",
         "menu.sing": "Sing",
         "menu.feed": "Feed a Fish",
         "growth.stage.stranger": "Stranger",
@@ -179,12 +185,13 @@ public enum Language {
         "menu.perch": "Perch on a Window",
         "menu.peck": "Peck",
         "menu.toggleVisibility": "Show / Hide",
-        "menu.soundOn": "Chirp: On",
-        "menu.soundOff": "Chirp: Off",
+        "menu.soundOn": "Sound on",
+        "menu.previewSound": "Preview chirp",
+        "menu.soundOff": "Sound off",
         "menu.autoLogin": "Launch at Login",
         "menu.repairScreen": "Repair Screen",
         "menu.settings": "Settings…",
-        "menu.axUnauthorized": "⚠ Do Not Disturb inactive: Accessibility not granted",
+        "menu.axUnauthorized": "Improve full-screen detection with Accessibility…",
         "settings.lan": "LAN Birds",
         "settings.lan.enable": "Discover other KingfisherPets on this network",
         "settings.lan.note": "My codename: %@ (broadcasts only codename + theme, never IP/hostname). Requires the same router without AP/client isolation — corporate or public Wi-Fi may not see neighbors.",
@@ -193,7 +200,7 @@ public enum Language {
         "lan.visitMenu": "Visit a neighbor",
         "lan.fishMenu": "Send a fish to a neighbor",
         "lan.pairTitle": "Neighbor found: %@",
-        "lan.pairBody": "Another KingfisherPet is on this network. Allow it to visit, sing duets and send fish?\n(You can manage this anytime in Settings; denying won't ask again.)",
+        "lan.pairBody": "A nearby bird wants to visit, sing with Fei and send fish. Allow these visits?\nYou can change this in Settings. If you decline, Fei won’t ask again.",
         "lan.allow": "Allow",
         "lan.deny": "Don't ask again",
         "lan.dual": "Neighbors: %@ (mutual pair)",
@@ -207,7 +214,7 @@ public enum Language {
         "lan.manage": "LAN Neighbors",
         "settings.lan.duet": "Join duets (answer neighbors; off = sing solo)",
         "lan.visitFrom": "%@ is visiting your screen",
-        "lan.fishFrom": "Fish from %@ (+2 bonding)",
+        "lan.fishFrom": "Fish from %@",
         "lan.visitCooldownLeft": "Visit cooldown, %d min left",
         "lan.remove": "Remove",
         "lan.denyBtn": "Deny",
@@ -232,7 +239,7 @@ public enum Language {
         "update.checking": "Checking…",
         "update.checkingBody": "Checking for updates…",
         "update.downloading": "Downloading Update",
-        "update.autoBody": "New version detected; updating automatically…\nIt will install and restart on its own — nothing to do.\n(Close this window to cancel this update.)",
+        "update.autoBody": "A new version is available. Updating automatically…\nIt will install and restart on its own — nothing to do.\n(Close this window to cancel this update.)",
         "menu.about": "About Fei",
         "menu.quit": "Quit Fei",
         "menu.language": "Language",
@@ -241,7 +248,7 @@ public enum Language {
         "menu.lang.en": "English",
         // Settings
         "settings.title": "Fei · Settings",
-        "settings.theme": "Theme",
+        "theme.fluff": "Fluff",
         "settings.activity": "Activity",
         "settings.speed": "Animation Speed",
         "settings.peck": "Peck the screen",
@@ -260,7 +267,8 @@ public enum Language {
         "settings.weather.host": "QWeather API Host",
         "settings.weather.testKey": "Test",
         "settings.weather.testing": "Status: testing key…",
-        "settings.weather.keyOK": "Status: key works (%@)",
+        "settings.weather.keyOK": "Key verified (HTTP %d · %@)",
+        "settings.weather.noResponse": "No response. Check the connection and API host.",
         "settings.weather.keyBad": "Status: key rejected (HTTP %d code %@)",
         "settings.weather.status": "Status: %@",
         "settings.weather.status.off": "off",
@@ -280,8 +288,8 @@ public enum Language {
         "weather.unavailable": "🌧 Weather unavailable",
         "weather.alert.line": "⚠️ %@ %@ · hiding",
         // About
-        "about.title": "Fei",
-        "about.body": "A little creature living on your Mac.\nIt does its own thing, and answers to you—\nwhat it can do, you'll discover as you keep it around.\n\nClick it, drag it, or just let it be.",
+        "about.title": "Fei · Kingfisher",
+        "about.body": "Click to say hi or drag Fei to a new perch.\n\nFor a little comedy, click the bird in your menu bar and choose “Mishap”.",
         "about.github": "GitHub Page",
         "about.version": "Version v%@",
         "about.ok": "OK",

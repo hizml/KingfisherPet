@@ -21,8 +21,8 @@ pub const LAN_ANSWER_COOLDOWN_MS: i64 = 10_000;
 pub const LAN_TYPES: [&str; 10] =
     ["HELLO", "PING", "PONG", "PEEP", "VISIT", "FISH", "BUSY", "BYE", "PAIR", "UNPAIR"];
 
-/// 访客皮肤白名单(六主题 id)。未知 / 恶意值回退本机主题。
-pub const LAN_THEMES: [&str; 6] = ["flat", "clay", "pixel", "neon", "ink", "watercolor"];
+/// 访客皮肤白名单。未知 / 恶意值回退本机主题。
+pub const LAN_THEMES: [&str; 1] = ["fluff"];
 
 /// 一条协议消息。`mid` / `theme` 只有 HELLO 携带。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -79,7 +79,7 @@ fn encode_line(json: &str) -> Option<String> {
 
 /// 解码一行(不含结尾换行):超长 / 坏 JSON / 版本不符 / 类型不在白名单 → None。
 pub fn decode(line: &str) -> Option<LanMsg> {
-    if line.as_bytes().len() > LAN_MAX_LINE {
+    if line.len() > LAN_MAX_LINE {
         return None;
     }
     let obj = match serde_json::from_str::<serde_json::Value>(line) {
@@ -154,7 +154,9 @@ pub fn theme_valid(theme: &str) -> bool {
 
 /// 访客皮肤:候选在白名单内用它,否则回退本机主题。大小写敏感。
 pub fn visitor_theme(candidate: &str, local: &str) -> String {
-    if theme_valid(candidate) { candidate.to_string() } else { local.to_string() }
+    if theme_valid(candidate) { candidate.to_string() }
+    else if theme_valid(local) { local.to_string() }
+    else { LAN_THEMES[0].into() }
 }
 
 /// 皮肤主题消毒:去首尾空白 + 限 32 字符(IPC 面不信任前端载荷,与代号校验同纪律)。
@@ -267,14 +269,20 @@ mod tests {
 
     #[test]
     fn theme_whitelist_is_case_sensitive_and_exact() {
+        assert_eq!(visitor_theme("fluff", "flat"), "fluff");
+        assert_eq!(visitor_theme("Fluff", "flat"), "fluff");
         for t in LAN_THEMES {
             assert_eq!(visitor_theme(t, "flat"), t);
         }
-        assert_eq!(visitor_theme("../../../etc", "flat"), "flat");
-        assert_eq!(visitor_theme("", "ink"), "ink");
-        assert_eq!(visitor_theme("FLAT", "ink"), "ink");
-        assert_eq!(visitor_theme("fla", "ink"), "ink");
+        assert_eq!(visitor_theme("../../../etc", "flat"), "fluff");
+        assert_eq!(visitor_theme("", "ink"), "fluff");
+        assert_eq!(visitor_theme("FLAT", "ink"), "fluff");
+        assert_eq!(visitor_theme("fla", "ink"), "fluff");
         assert!(!theme_valid(""));
+        for retired in ["clay","neon","flat","ink","pixel","watercolor"] {
+            assert!(!theme_valid(retired));
+            assert_eq!(visitor_theme(retired,retired),"fluff");
+        }
         assert_eq!(clean_theme("  neon "), "neon");
         assert_eq!(clean_theme(&"x".repeat(40)).chars().count(), 32);
     }

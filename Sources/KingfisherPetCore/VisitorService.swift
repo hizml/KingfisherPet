@@ -11,33 +11,41 @@ final class VisitorService {
 
     /// 池化窗(一次建好反复用;同时只允许一场演出,后来的顶掉先来的)
     private var win: NSWindow?
+    var sceneWindow: NSWindow? { PetRun.isIsolated ? win : nil }
     private var layer: CALayer?
     /// 鸟帧专用子层:翻转(朝向跟随)只作用它——此前名牌是 layer 子层,layer 一镜像文字跟着镜像(老板实锤)
     private var birdLayer: CALayer?
     private var timer: Timer?
+    private var visitorToken: UInt32?
+
+    func dismissVisitor(_ token: UInt32) {
+        if visitorToken == token { hide() }
+    }
 
     // MARK: - 演出 1:访客飞过(从屏边进 → 本鸟旁停 ~2.2s 对唱 → 飞出)
+    /// 与 Windows 共用停靠规则。AppKit 纵轴向上，顶部为名牌留出空间。
+    static func visitorStop(near host: CGPoint, in area: CGRect) -> CGPoint {
+        let toward: CGFloat = host.x > area.midX ? -1 : 1
+        return CGPoint(x: min(max(host.x + toward * 114, area.minX + 90), area.maxX - 90),
+                       y: min(max(host.y + 60, area.minY + 86), area.maxY - 114))
+    }
+
     /// birdSings:访客落定开唱时回调(本鸟应答一声;由 Behavior 注入)
     /// nameTag(v1.7.0 局域网串门):停留期间头顶显示邻居代号,读完是谁来了
     /// visitorTheme:对方皮肤(老板令:别的小鸟带着自己的皮肤来串门;空/未知回退本机)
-    func visitorPass(near birdFrame: CGRect, on screen: NSScreen?, birdSings: @escaping () -> Void,
+    func visitorPass(token: UInt32, near birdFrame: CGRect, on screen: NSScreen?, birdSings: @escaping () -> Void,
                      nameTag: String? = nil, visitorTheme: String? = nil) {
         let area = screen?.visibleFrame ?? birdFrame
         let fromLeft = Bool.random()
         let enter = CGPoint(x: fromLeft ? area.minX - 160 : area.maxX + 160,
                             y: area.midY + CGFloat.random(in: 40...140))
-        // 停留点:本鸟斜上方(读作"落在旁边聊两句")
-        var stop = CGPoint(x: birdFrame.midX + (fromLeft ? 90 : -90),
-                           y: birdFrame.midY + 60)
-        stop.x = min(max(stop.x, area.minX + 90), area.maxX - 90)
-        stop.y = min(max(stop.y, area.minY + 200), area.maxY - 90)
+        let stop = Self.visitorStop(near: CGPoint(x: birdFrame.midX, y: birdFrame.midY), in: area)
         let exit = CGPoint(x: fromLeft ? area.maxX + 160 : area.minX - 160,
                            y: area.midY + CGFloat.random(in: 0...120))
         runFlight(points: [enter, stop, exit], total: 8.0, screen: screen, scale: 1.0,
-                  pauseAt: 0.42, pauseDur: 2.2, nameTag: nameTag, visitorTheme: visitorTheme) { [weak self] in
-            self?.showVisitor(seqName: "visitor_sing", t: CACurrentMediaTime(), guestTheme: visitorTheme)
-            birdSings()
-        }
+                  pauseAt: 0.5, pauseDur: 2.2, nameTag: nameTag, visitorTheme: visitorTheme,
+                  hostX: birdFrame.midX, onArrivePause: birdSings)
+        visitorToken = token
         // 名牌不再用 asyncAfter(0.4) 延时挂:偶现首访丢失(老板实锤),改为 runFlight tick 内确定性创建
     }
 
@@ -49,8 +57,10 @@ final class VisitorService {
         t.string = text
         t.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         t.fontSize = 11
-        t.foregroundColor = NSColor.labelColor.cgColor
-        t.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.85).cgColor
+        t.foregroundColor = NSColor(calibratedRed:0.07, green:0.25, blue:0.29, alpha:1).cgColor
+        t.backgroundColor = NSColor(calibratedRed:1, green:0.976, blue:0.93, alpha:0.97).cgColor
+        t.borderColor = NSColor(calibratedRed:0.47, green:0.76, blue:0.69, alpha:1).cgColor
+        t.borderWidth = 1
         t.cornerRadius = 7
         t.masksToBounds = true
         t.alignmentMode = .center
@@ -61,20 +71,31 @@ final class VisitorService {
         nameTagLayer = t
     }
 
-    // MARK: - 演出 2:孵化彩蛋的蛋(原地摇摆 ~2.4s 后收窗;破壳瞬间由调用方接小鸟)
+    // MARK: - 演出 2:孵化彩蛋的蛋(原地摇摆 2.6 动画秒，再接小鸟)
+    private var eggPosition: CGPoint?
+
+    func dismissEgg() {
+        if eggPosition != nil { hide() }
+    }
+
     func eggWobble(at point: CGPoint, on screen: NSScreen?) {
-        prepareWindow(screen: screen)
+        // 主鸟在 statusBar + 1，蛋从尾羽下方探出时必须完整露在前面。
+        prepareWindow(screen: screen, level: .init(rawValue: NSWindow.Level.statusBar.rawValue + 2))
         guard layer != nil else { return }
+        eggPosition = point
         placeWindow(center: point, size: 70, screen: screen, scale: 1.0)   // 蛋改小(老板实测太大)
-        birdLayer?.contents = SpriteLibrary.shared.frame("egg_0")?.image
-        var t: CFTimeInterval = 0
-        startTimer(0.24) { [weak self] tick in
+        let lib = SpriteLibrary.shared
+        let fps = max(1, lib.fps("egg"))
+        let count = lib.sequence("egg")?.count ?? 1
+        // 与核心 HoldNext::EggFly 一样，变速仅影响剩余时段。
+        let duration = 2.6
+        birdLayer?.contents = lib.visitorImage("egg", time: 0)
+        startTimer(min(1.0/30, duration / Double(count))) { [weak self] elapsed in
             guard let self else { return false }
-            t += 0.24
-            if t >= 2.4 { self.hide(); return false }
-            // egg_1/egg_2 交替 = 摇摆;每四拍回 egg_0 = 静止蓄力
-            let name = (tick % 4 == 3) ? "egg_0" : ((tick % 2 == 0) ? "egg_1" : "egg_2")
-            birdLayer?.contents = SpriteLibrary.shared.frame(name)?.image
+            // 两个时钟相差一帧时仍保留末帧和蛋的位置，由 childFlight 接手。
+            if elapsed >= duration + 0.3 { self.hide(); return false }
+            let phase = min(elapsed / duration, 1) * Double(count) / fps
+            birdLayer?.contents = lib.visitorImage("egg", time: phase)
             return true
         }
     }
@@ -84,7 +105,7 @@ final class VisitorService {
         let c = CGPoint(x: birdFrame.midX, y: birdFrame.midY)
         let r: CGFloat = 130
         // 先从蛋位爬升入圈,再两圈(每 15° 一点),结尾拉远飞出
-        var pts: [CGPoint] = [egg, CGPoint(x: c.x, y: c.y + r * 0.9)]
+        var pts: [CGPoint] = [eggPosition ?? egg, CGPoint(x: c.x, y: c.y + r * 0.9)]
         for i in 0..<48 {
             let a = CGFloat(i) / 48.0 * 4 * .pi
             pts.append(CGPoint(x: c.x + cos(a) * r, y: c.y + sin(a) * r * 0.7))
@@ -103,66 +124,62 @@ final class VisitorService {
     private func runFlight(points: [CGPoint], total: CFTimeInterval, screen: NSScreen?,
                            scale: CGFloat, pauseAt: Double?, pauseDur: CFTimeInterval,
                            nameTag: String? = nil, visitorTheme: String? = nil,
+                           hostX: CGFloat? = nil,
                            onArrivePause: (() -> Void)?) {
         prepareWindow(screen: screen)
-        guard let layer, points.count >= 2 else { return }
+        guard layer != nil, let birdLayer, points.count >= 2 else { return }
         placeWindow(center: points[0], size: 160, screen: screen, scale: scale)
         let flyDur = max(0.1, total - pauseDur)
         let pauseStart: CFTimeInterval? = pauseAt.map { $0 * flyDur }
-        let gTheme: String? = (visitorTheme?.isEmpty == false) ? visitorTheme : nil
-        let frameOf: (String) -> NSImage? = { name in
-            if let gTheme, let f = SpriteLibrary.shared.guestFrame(name, theme: gTheme) { return f.image }
-            return SpriteLibrary.shared.frame(name)?.image
-        }
-        let flySeq = (gTheme.flatMap { SpriteLibrary.shared.guestSequence("visitor_fly", theme: $0) }
-                      ?? SpriteLibrary.shared.sequence("visitor_fly")) ?? ["visitor_fly_2"]
-        let idleSeq = (gTheme.flatMap { SpriteLibrary.shared.guestSequence("visitor_idle", theme: $0) }
-                       ?? SpriteLibrary.shared.sequence("visitor_idle")) ?? ["visitor_idle_0"]
-        let singSeq = gTheme.flatMap { SpriteLibrary.shared.guestSequence("visitor_sing", theme: $0) }
-                         ?? SpriteLibrary.shared.sequence("visitor_sing")
-        var arrived = false
+        let lib = SpriteLibrary.shared
+        let gTheme = lib.visitorTheme(visitorTheme)
+        var reachedPerch = false
+        var duet = VisitorDuet(style: VisitorDuet.Style.allCases.randomElement() ?? .bow)
         var tagShown = false
-        var t: CFTimeInterval = 0
         let dt = 1.0 / 30.0
-        var lastX: CGFloat? = nil       // 朝向跟随:绕飞/折返时按水平速度翻转,不"倒着飞"
-        var facingRightFly = false      // 当前镜像态(只在变化时改,防每 tick 重设闪没)
-        startTimer(dt) { [weak self] _ in
+        var lastX = points[0].x
+        var facingRight = points[1].x > points[0].x
+        func face(_ right: Bool, tilt: Double = 0, lift: Double = 0) {
+            facingRight = right
+            // The nameplate stays upright. Flip the bird and its local tilt together.
+            let transform = CGAffineTransform(translationX: 0, y: lift)
+                .scaledBy(x: right ? -1 : 1, y: 1)
+                .rotated(by: -tilt)
+            if birdLayer.affineTransform() != transform { birdLayer.setAffineTransform(transform) }
+        }
+        face(points[1].x > points[0].x)
+        birdLayer.contents = lib.visitorImage("visitor_fly", time: 0, theme: gTheme)
+        startTimer(dt) { [weak self] t in
             guard let self else { return false }
-            t += dt
             if t >= total { self.hide(); return false }
             if let nameTag, !tagShown, t >= 0.4 {   // 名牌:起飞半拍后出现,随窗收走
                 tagShown = true
                 self.showNameTag(nameTag)
             }
             let inPause = pauseStart.map { t >= $0 && t < $0 + pauseDur } ?? false
-            if inPause {
-                if !arrived, t >= (pauseStart ?? 0) + 0.3 {   // 落定半拍后:开唱 + 本鸟应答
-                    arrived = true
+            if inPause, let pauseAt, let pauseStart {
+                let local = t - pauseStart
+                let pose = duet.pose(at: local)
+                let stop = self.interpolate(points: points, t: pauseAt)
+                if !reachedPerch {
+                    reachedPerch = true
+                    self.moveWindow(center: stop)
+                }
+                face(hostX.map { stop.x < $0 } ?? facingRight, tilt: pose.tilt, lift: pose.lift)
+                lastX = stop.x
+                birdLayer.contents = lib.visitorImage(pose.sequence, time: pose.phase, theme: gTheme)
+                let visible = self.win?.isVisible == true && birdLayer.contents != nil
+                if duet.shouldAnswer(at: local, singing: pose.sequence == "visitor_sing", visible: visible) {
                     onArrivePause?()
                 }
-                // 停留前段 idle 张望,应答后转 sing(对唱)
-                let seqNow = arrived ? (singSeq ?? idleSeq) : idleSeq
-                let idx = Int(t / 0.2) % seqNow.count
-                birdLayer?.contents = frameOf(seqNow[idx])
             } else {
                 let tt = inPauseIsBehind(t: t, pauseStart: pauseStart, pauseDur: pauseDur)
                 let prog = min(1.0, tt / flyDur)
                 let c = self.interpolate(points: points, t: prog)
                 self.moveWindow(center: c)
-                if let lx = lastX, abs(c.x - lx) > 1.5 {
-                    // 访客帧默认朝左;向右飞 → 镜像。只在朝向变化时设置(每 tick 重设会闪),
-                    // 锚点先钉几何中心防跳变
-                    let goingRight = c.x > lx
-                    if goingRight != facingRightFly {
-                        facingRightFly = goingRight
-                        birdLayer?.setAffineTransform(goingRight
-                            ? CGAffineTransform(scaleX: -1, y: 1)
-                            : .identity)   // 只翻鸟层:名牌(兄弟层)不连坐镜像
-                    }
-                }
+                face(abs(c.x - lastX) > 0.1 ? c.x > lastX : facingRight)
                 lastX = c.x
-                let idx = Int(t / 0.12) % flySeq.count
-                birdLayer?.contents = frameOf(flySeq[idx])
+                birdLayer.contents = lib.visitorImage("visitor_fly", time: t, theme: gTheme)
             }
             return true
         }
@@ -172,15 +189,6 @@ final class VisitorService {
     private func inPauseIsBehind(t: CFTimeInterval, pauseStart: CFTimeInterval?, pauseDur: CFTimeInterval) -> CFTimeInterval {
         guard let ps = pauseStart, t >= ps + pauseDur else { return t }
         return t - pauseDur
-    }
-
-    /// 停留期外部想换帧给 visitor_sing(应答回调里同步换唱姿,免等下一拍)
-    private func showVisitor(seqName: String, t: CFTimeInterval, guestTheme: String? = nil) {
-        let seq = (guestTheme.flatMap { SpriteLibrary.shared.guestSequence(seqName, theme: $0) }
-                   ?? SpriteLibrary.shared.sequence(seqName)) ?? ["visitor_idle_0"]
-        let idx = Int(t / 0.2) % seq.count
-        birdLayer?.contents = (guestTheme.flatMap { SpriteLibrary.shared.guestFrame(seq[idx], theme: $0) }
-                               ?? SpriteLibrary.shared.frame(seq[idx]))?.image
     }
 
     private func interpolate(points: [CGPoint], t: Double) -> CGPoint {
@@ -194,8 +202,10 @@ final class VisitorService {
 
     // MARK: - 窗与定时器
 
-    private func prepareWindow(screen: NSScreen?) {
+    private func prepareWindow(screen: NSScreen?, level: NSWindow.Level = .floating) {
         cancelTimer()
+        visitorToken = nil
+        eggPosition = nil
         // 池化窗复用前清残影:上次演出的最后一帧会先闪一帧(老板实锤"蛋出来前闪过鸟")
         birdLayer?.contents = nil
         birdLayer?.setAffineTransform(.identity)
@@ -207,7 +217,6 @@ final class VisitorService {
             w.isOpaque = false
             w.backgroundColor = .clear
             w.hasShadow = false
-            w.level = .floating          // 与本鸟同层(盖阴影,不盖裂纹层)
             w.ignoresMouseEvents = true  // 点击穿透:访客是风景,不是交互对象
             w.collectionBehavior = [.canJoinAllSpaces]
             w.isReleasedWhenClosed = false
@@ -216,6 +225,7 @@ final class VisitorService {
             let l = CALayer()
             l.frame = CGRect(x: 0, y: 0, width: 160, height: 160)
             let bl = CALayer()
+            bl.actions = ["contents": NSNull(), "transform": NSNull(), "position": NSNull(), "bounds": NSNull()]
             bl.frame = l.bounds
             bl.contentsGravity = .resize
             l.addSublayer(bl)
@@ -225,6 +235,8 @@ final class VisitorService {
             birdLayer = bl
             win = w
         }
+        // 中途直接顶掉上一场不会经过 hide，每个新演出都要重设层级。
+        win?.level = level
         win?.orderFrontRegardless()
     }
 
@@ -242,12 +254,19 @@ final class VisitorService {
         win?.setFrameOrigin(CGPoint(x: center.x - f.width / 2, y: center.y - f.height / 2))
     }
 
-    private func startTimer(_ interval: TimeInterval, _ step: @escaping (Int) -> Bool) {
-        var tick = 0
+    private func startTimer(_ interval: TimeInterval, _ step: @escaping (TimeInterval) -> Bool) {
+        // 访客路径、翅膀、停留和对唱用同一条动画时间，滑杆中途变速也不会跳帧或倒放。
+        var previous = CACurrentMediaTime()
+        var elapsed: TimeInterval = 0
         let t = Timer(timeInterval: interval, repeats: true) { [weak self] tm in
-            guard let self else { tm.invalidate(); return }
-            tick += 1
-            if !step(tick) { tm.invalidate(); self.timer = nil }
+            guard let self, self.timer === tm else { tm.invalidate(); return }
+            let current = CACurrentMediaTime()
+            elapsed += (current - previous) * Settings.shared.speed
+            previous = current
+            if !step(elapsed) {
+                tm.invalidate()
+                if self.timer === tm { self.timer = nil }
+            }
         }
         RunLoop.main.add(t, forMode: .common)
         timer = t
@@ -258,8 +277,11 @@ final class VisitorService {
         timer = nil
     }
 
-    private func hide() {
+    func hide() {
+        visitorToken = nil
         win?.orderOut(nil)
+        win?.level = .floating
+        eggPosition = nil
         cancelTimer()
         nameTagLayer?.removeFromSuperlayer()
         nameTagLayer = nil

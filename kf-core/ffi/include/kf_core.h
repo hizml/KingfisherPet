@@ -87,7 +87,7 @@ void kf_weather_factors(int32_t kind, int32_t hot, int32_t cold, KfWxFactors *ou
 /* 和风新版 API:专属 *.qweatherapi.com(必须是子域,大小写不敏感)。 */
 int32_t kf_weather_qw_is_new_api(const char *host);
 
-/* 剥协议前缀 / 空白;清洗后仍非法返回 NULL。返回值用 kf_string_free 释放。 */
+/* 仅允许和风天气的服务域名。清洗后仍非法返回 NULL。返回值用 kf_string_free 释放。 */
 char *kf_weather_sanitized_host(const char *raw);
 
 /* 刷新周期:成功 30 分钟,失败 5 分钟。 */
@@ -176,6 +176,7 @@ typedef struct KfWorld {
     int32_t flags;        /* KF_SET_* */
     int32_t has_perched;  /* 被跟踪窗口的矩形是否有效(0 = 没在跟踪 / 窗口没了) */
     KfRect perched;       /* 被跟踪窗口的当前矩形 */
+    int64_t unix_ms;      /* 持久化冷却的时间戳，单位毫秒 */
 } KfWorld;
 
 /* 事件种类 */
@@ -185,15 +186,18 @@ enum {
     KF_EV_DND, KF_EV_SCREEN_CHANGED, KF_EV_LAN_PEEP, KF_EV_LAN_VISIT, KF_EV_LAN_FISH, KF_EV_LAN_DEPART,
     KF_EV_FORCE_IDLE
 };
-/* KF_EV_MENU 的 arg0 */
-enum { KF_MENU_CALL_OVER = 0, KF_MENU_FISH, KF_MENU_SING, KF_MENU_FEED, KF_MENU_PERCH, KF_MENU_PECK, KF_MENU_TOGGLE_VISIBILITY };
+/* KF_EV_MENU 的 arg0，7 保留 */
+enum { KF_MENU_CALL_OVER = 0, KF_MENU_FISH, KF_MENU_SING, KF_MENU_FEED, KF_MENU_PERCH, KF_MENU_PECK,
+       KF_MENU_TOGGLE_VISIBILITY, KF_MENU_MISS = 8,
+       KF_MENU_SCENE_SUN, KF_MENU_SCENE_RAIN, KF_MENU_SCENE_SHAKE, KF_MENU_SCENE_SNOW, KF_MENU_SCENE_FORAGE, KF_MENU_SCENE_PUFF, KF_MENU_SCENE_SLEEP, KF_MENU_SCENE_VISITOR, KF_MENU_SCENE_POOP };
 /* KF_EV_DEV 的 arg0 */
 enum { KF_DEV_VISITOR = 0, KF_DEV_VISIT, KF_DEV_HATCH, KF_DEV_FORAGE, KF_DEV_HIDE, KF_DEV_SHAKE, KF_DEV_SHIVER,
        KF_DEV_PUFF, KF_DEV_SLEEP, KF_DEV_SUN, KF_DEV_POOP, KF_DEV_FISH, KF_DEV_FEED };
 /* 动画码(KF_CMD_ANIM 的 code) */
 enum { KF_ANIM_IDLE = 0, KF_ANIM_WALK, KF_ANIM_FLY, KF_ANIM_HOVER, KF_ANIM_DIVE, KF_ANIM_FLY_FISH, KF_ANIM_EAT,
        KF_ANIM_SING, KF_ANIM_WATCH, KF_ANIM_SUN, KF_ANIM_SLEEP, KF_ANIM_HAPPY, KF_ANIM_EGG, KF_ANIM_DEAD,
-       KF_ANIM_POOP, KF_ANIM_PECK, KF_ANIM_HIDE, KF_ANIM_SHAKE, KF_ANIM_PUFF, KF_ANIM_SHIVER, KF_ANIM_FORAGE };
+       KF_ANIM_POOP, KF_ANIM_PECK, KF_ANIM_HIDE, KF_ANIM_SHAKE, KF_ANIM_PUFF, KF_ANIM_SHIVER, KF_ANIM_FORAGE,
+       KF_ANIM_MISS };
 
 /* 事件:一个够装所有种类的扁平结构,各字段按种类取义(不用到的忽略)。 */
 typedef struct KfEvent {
@@ -201,11 +205,11 @@ typedef struct KfEvent {
     int32_t arg0;          /* MENU / DEV:动作码 */
     int32_t flag0;         /* LAUNCH:有记住的位置;USER_AWAY:系统睡眠;DND:进入;VISITOR_SETTLED:是邻居串门;
                               PERCH_FOUND:有窗口;OCCLUSION:前面有窗口;WEATHER:有快照 */
-    int32_t flag1;         /* DND:鸟显示着才恢复;DRAG_END:表面是窗口;WEATHER:热 */
+    int32_t flag1;         /* VISITOR_SETTLED:舞台失败;DND:鸟显示着才恢复;DRAG_END:表面是窗口;WEATHER:热 */
     int32_t flag2;         /* DRAG_END:悬空;WEATHER:冷 */
     int32_t weather_main;  /* WEATHER:主档编码(同 kf_weather_* 的档位码) */
     int32_t n_alerts;      /* WEATHER:预警个数(最多记 8 个) */
-    uint32_t token;        /* PERCH_FOUND / OCCLUSION:回答的是哪个查询 */
+    uint32_t token;        /* PERCH_FOUND / OCCLUSION / VISITOR_SETTLED:原样返回查询或访客编号 */
     uint64_t win;          /* DRAG_END:表面窗口;PERCH_FOUND:窗口 */
     uint64_t win1;         /* OCCLUSION:最前面的窗口 */
     KfPoint p0;            /* LAUNCH:记住的位置;DRAG_MOVE / DRAG_END:鸟窗左上角;OCCLUSION:查询点 */
@@ -243,7 +247,7 @@ enum { KF_MOOD_SNOWFLAKE = 0, KF_MOOD_ANGER };
 /* KF_CMD_CUE 的 code:成套的舞台指令,各壳按自己的窗口体系实现,两端逐条对应 */
 enum { KF_CUE_HATCH = 0, KF_CUE_RETURN, KF_CUE_HIDDEN, KF_CUE_AWAY, KF_CUE_DND_ENTER, KF_CUE_DND_EXIT, KF_CUE_RESUME_FRAMES };
 /* KF_CMD_VISITOR 的 code */
-enum { KF_VISITOR_PASS = 0, KF_VISITOR_EGG_WOBBLE, KF_VISITOR_CHILD_FLIGHT };
+enum { KF_VISITOR_PASS = 0, KF_VISITOR_EGG_WOBBLE, KF_VISITOR_CHILD_FLIGHT, KF_VISITOR_DISMISS, KF_VISITOR_LANDED };
 /* KF_CMD_TOAST 的 code */
 enum { KF_TOAST_VISIT = 0, KF_TOAST_FISH_GIFT };
 /* kf_brain_flags 的位 */
@@ -258,7 +262,7 @@ typedef struct KfCommand {
     int32_t kind;
     int32_t code;          /* ANIM:动画码;EFFECT:特效码;CUE:舞台码;VISITOR:演出码;TOAST:气泡码;MUTE:是否静音;FACE:是否朝右 */
     int32_t arg;           /* MOVE:轨迹(0 直线 / 1 飞行);EFFECT:Mood 码 */
-    uint32_t token;        /* QUERY_*:回答时原样带回 */
+    uint32_t token;        /* QUERY_* / VISITOR_PASS:回答时原样带回；VISITOR_DISMISS:待取消的场次 */
     int32_t has_win;       /* TRACK_WINDOW:是否有窗口(0 = 停止跟踪) */
     uint64_t win;          /* TRACK_WINDOW:窗口 */
     KfPoint from;          /* MOVE:起点 */

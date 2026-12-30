@@ -54,45 +54,6 @@ final class PoopController {
     /// 解析屎应使用的屏:鸟所在屏,否则主屏
     private var screen: NSScreen? { bird?.screen ?? NSScreen.main }
 
-    /// 加载当前主题的屎堆贴图(供 Poop.buildBlob 用)。
-    /// 统一经 SpriteLibrary.themedImage(评审:AssetLoader 统一)。
-    fileprivate static func effectImage(_ name: String) -> CGImage? {
-        guard let cg = SpriteLibrary.shared.themedImage(name) else { return nil }
-        // 裁掉透明边:贴图(poop/zzz 等)通常有大片透明留白,不裁的话内容会悬浮。
-        // 取 alpha 非零区域的 bounding box,裁剪返回。
-        return cropToAlpha(cg)
-    }
-
-    /// 裁剪 CGImage 到非透明内容的 bounding box(去掉四周透明留白)。
-    private static func cropToAlpha(_ cg: CGImage) -> CGImage? {
-        let w = cg.width, h = cg.height
-        guard w > 0, h > 0 else { return cg }
-        // 渲染到 RGBA 缓冲读 alpha
-        var bytes = [UInt8](repeating: 0, count: w * h * 4)
-        guard let ctx = CGContext(data: &bytes, width: w, height: h,
-                                  bitsPerComponent: 8, bytesPerRow: w * 4,
-                                  space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return cg }
-        ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
-        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
-        var minX = w, maxX = 0, minY = h, maxY = 0
-        var found = false
-        for y in 0..<h {
-            for x in 0..<w {
-                if bytes[(y * w + x) * 4 + 3] > 20 {
-                    found = true
-                    if x < minX { minX = x }
-                    if x > maxX { maxX = x }
-                    if y < minY { minY = y }
-                    if y > maxY { maxY = y }
-                }
-            }
-        }
-        guard found else { return cg }
-        let crop = CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
-        return cg.cropping(to: crop)
-    }
-
     func dropPoop(at point: CGPoint) {
         // 上限:防 sitting 屎堆积放大 30fps 全窗口枚举。超出时移除最老的(已 sit 一阵,移除不突兀)。
         if poops.count >= 8 {
@@ -133,6 +94,8 @@ private final class Poop {
     private let blob = CALayer()
     let x: CGFloat
     var y: CGFloat
+    private var fallStartY: CGFloat
+    private var fallElapsed: CGFloat = 0
     var landingY: CGFloat
     var landedID: CGWindowID?
     var state: State = .falling
@@ -143,13 +106,17 @@ private final class Poop {
     var dead = false
     private var occludeFrame = 0   // 遮挡检测降频计数(frontWindowAt 全窗口枚举,贵)
 
-    /// 窗口尺寸:要大于 blob(30x20)× splat 放大倍数(1.35),否则落地压扁时内容被窗口裁掉。
-    private static let winW: CGFloat = 54   // 38×1.35(splat)≈51
-    private static let winH: CGFloat = 26
+    // 两端共用同一张带细小飞点的 38 × 11 贴图。最大横向铺展 43.3 pt，
+    // 最大下落高度 15.4 pt，底边为落点，全程不穿过承载面。
+    private static let winW: CGFloat = 48
+    private static let winH: CGFloat = 20
+    private static let stretched = CATransform3DMakeScale(0.36, 1.40, 1)
+    private static let resting = CATransform3DIdentity
 
     init(start: CGPoint) {
         x = start.x
         y = start.y
+        fallStartY = start.y
         landingY = start.y
         let w = Poop.winW, h = Poop.winH
         // 窗口底边对齐 y(屎落地底边);窗口比 blob 大,blob 在窗口底部居中
@@ -175,21 +142,36 @@ private final class Poop {
     }
 
     private func buildBlob() {
-        let w: CGFloat = 38, h: CGFloat = 13   // 压扁加宽(老板实测太高)
-        blob.bounds = CGRect(x: 0, y: 0, width: w, height: h)
-        // blob 在窗口底部居中:y 偏低 3px 让屎底边压进表面一点(屎摊地上,底边嵌入)
-        // 窗口底 = local y=0,blob 底 ≈ 3px 处(留一点放大空间不贴窗口底)
-        blob.position = CGPoint(x: Poop.winW / 2, y: h / 2 - 2)
-        blob.contents = PoopController.effectImage("poop")
+        blob.bounds = CGRect(x: 0, y: 0, width: 38, height: 11)
+        blob.anchorPoint = CGPoint(x: 0.5, y: 0)
+        blob.position = CGPoint(x: Poop.winW / 2, y: 0)
+        blob.contents = SpriteLibrary.shared.themedImage("poop")
         blob.contentsGravity = .resize
+        blob.minificationFilter = .trilinear
+        present(CATransform3DMakeScale(0.45, 1.12, 1))
+    }
+
+    // 下落用物理时钟逐帧驱动，禁用 CALayer 默认的渐变，否则会拖后落点。
+    private func present(_ transform: CATransform3D) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        blob.transform = transform
+        CATransaction.commit()
     }
 
     func update(dt: TimeInterval, ground: CGFloat, screenH: CGFloat, inGrace: Bool) {
         switch state {
         case .falling:
-            // 下落速度受全局动画速度影响
-            y -= 220 * CGFloat(dt) * CGFloat(Settings.shared.speed)
-            if y <= landingY {
+            // 仍然按 220 pt/s 的平均速度到达，随设置即时调速。
+            // 近似浏览器 ease-in 曲线，先收拢拉长，接触前加速。
+            fallElapsed += CGFloat(dt) * CGFloat(Settings.shared.speed)
+            let distance = fallStartY - landingY
+            let t: CGFloat = distance > 0 ? min(1, fallElapsed * 220 / distance) : 1
+            let ease = t * t * (1.45 - 0.45 * t)
+            y = fallStartY - distance * ease
+            if t < 1 {
+                present(CATransform3DMakeScale(0.45 - 0.09 * t, 1.12 + 0.28 * t, 1))
+            } else {
                 y = landingY
                 state = .sitting
                 sitRemain = Double.random(in: 8...15)
@@ -235,18 +217,25 @@ private final class Poop {
     private func resumeFall(ground: CGFloat) {
         kfLog("POOP refall y=\(Int(y))")   // 测试断言用:唤醒宽限期内不应出现
         state = .falling
+        fallStartY = y
+        fallElapsed = 0
+        blob.removeAnimation(forKey: "splat")
+        present(CATransform3DMakeScale(0.45, 1.12, 1))
         let (ly, nid) = WindowTracker.landingSpot(belowX: x, fromY: y, groundY: ground)
         landingY = ly
         landedID = nid
     }
 
-    /// 落地:轻微压扁一下
+    // 接触后约 50ms 摊开，短促回弹；模型层提前写入最终尺寸。
     private func splat() {
-        let s = CAKeyframeAnimation(keyPath: "transform.scale")
-        s.values = [1.0, 1.35, 1.0]
-        s.keyTimes = [0, 0.4, 1]
+        present(Self.resting)
+        let s = CAKeyframeAnimation(keyPath: "transform")
+        let transforms = [Self.stretched, CATransform3DMakeScale(1.14, 0.62, 1),
+                          CATransform3DMakeScale(0.97, 1.03, 1), Self.resting]
+        s.values = transforms.map { NSValue(caTransform3D: $0) }
+        s.keyTimes = [0, 0.28, 0.68, 1]
         s.duration = 0.18
-        s.timingFunctions = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeIn)]
+        s.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeOut), count: 3)
         blob.add(s, forKey: "splat")
     }
 }

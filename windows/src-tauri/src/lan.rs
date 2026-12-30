@@ -29,6 +29,91 @@ const PEER_TIMEOUT_SECS: u64 = 10;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
+// mDNS 同一服务可以同时返回实体网卡、隧道和无作用域的 IPv6 链路本地地址。
+// 不依赖 HashSet 的迭代顺序。跳过本机与不可拨号地址，优先尝试局域网 IPv4。
+fn candidates(ips: impl IntoIterator<Item = IpAddr>) -> Vec<IpAddr> {
+    let mut ips: Vec<_> = ips.into_iter().filter(|a| {
+        if a.is_unspecified() || a.is_loopback() || a.is_multicast() { return false; }
+        match a {
+            IpAddr::V4(ip) => !ip.is_broadcast() && ip.octets()[0] != 0,
+            IpAddr::V6(ip) => !ip.is_unicast_link_local() && ip.to_ipv4_mapped().is_none(),
+        }
+    }).collect();
+    ips.sort_unstable_by_key(|ip| (match ip {
+        IpAddr::V4(v) if v.is_private() => 0,
+        IpAddr::V4(_) => 1,
+        IpAddr::V6(_) => 2,
+    }, *ip));
+    ips.dedup();
+    ips
+}
+
+
+// A resolver may emit only one ServiceResolved for the lifetime of an
+// advertisement. Do not require an mDNS change after a brief TCP outage.
+// All retries stay on the one browse thread and are dropped with its generation.
+const RETRY_AFTER: [u64; 3] = [3, 8, 20];
+const RETRY_LIMIT: usize = 32;
+const RETRY_MAX_LATENESS: Duration = Duration::from_secs(30);
+type RetryTime = std::time::Instant;
+
+struct Retry {
+    info: ServiceInfo,
+    at: RetryTime,
+    attempt: usize,
+}
+
+#[derive(Default)]
+struct DialRetries(HashMap<String, Retry>);
+
+impl DialRetries {
+    fn schedule(&mut self, info: ServiceInfo, attempt: usize, now: RetryTime) {
+        let Some(&seconds) = RETRY_AFTER.get(attempt) else { return };
+        let key = info.get_fullname().to_owned();
+        if self.0.len() < RETRY_LIMIT || self.0.contains_key(&key) {
+            self.0.insert(key, Retry { info, at: now + Duration::from_secs(seconds), attempt: attempt + 1 });
+        }
+    }
+
+    // Repeated announcements for an unchanged endpoint must not restart the
+    // countdown. A new port or address list supersedes an obsolete retry.
+    fn accept(&mut self, info: &ServiceInfo, now: RetryTime) -> bool {
+        let key = info.get_fullname();
+        if let Some(old) = self.0.get(key) {
+            if now.saturating_duration_since(old.at) <= RETRY_MAX_LATENESS
+                && old.info.get_port() == info.get_port() && old.info.get_addresses() == info.get_addresses() {
+                return false;
+            }
+            self.0.remove(key);
+        }
+        true
+    }
+
+    fn next(&self) -> Option<RetryTime> {
+        self.0.values().map(|r| r.at).min()
+    }
+
+    fn due(&mut self, now: RetryTime) -> Option<Retry> {
+        loop {
+            let (name, r) = self.0.iter().min_by_key(|(_, r)| r.at)?;
+            if r.at > now { return None }
+            let key = name.clone();
+            let item = self.0.remove(&key)?;
+            // Never dial from an old announcement after a long suspend.
+            if now.duration_since(item.at) <= RETRY_MAX_LATENESS { return Some(item) }
+        }
+    }
+}
+
+fn prepare_stream(stream: &TcpStream) -> std::io::Result<()> {
+    // Winsock 的 accept 会继承监听端非阻塞模式；读线程使用阻塞式 read_until。
+    stream.set_nonblocking(false)?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    stream.set_read_timeout(Some(Duration::from_secs(PEER_TIMEOUT_SECS + 5)))?;
+    let _ = stream.set_nodelay(true);
+    Ok(())
+}
+
 /// 本机身份(线程启动时定格;运行期不变)
 #[derive(Clone)]
 struct Ident {
@@ -86,7 +171,7 @@ fn to_shell(app: &AppHandle, kind: &str, name: &str, theme: Option<&str>) {
 }
 
 /// 组一行并写 socket。纪律:只准在**不持有 STATE 锁**的上下文调用(身份由调用方传入)
-fn send_line(stream: &Arc<Mutex<TcpStream>>, t: &str, id: &Ident) {
+fn send_line(stream: &Arc<Mutex<TcpStream>>, t: &str, id: &Ident) -> bool {
     let mut obj = serde_json::json!({ "t": t, "v": PROTO_V, "name": id.name });
     if t == "HELLO" {
         obj["theme"] = serde_json::json!(id.theme);
@@ -96,16 +181,52 @@ fn send_line(stream: &Arc<Mutex<TcpStream>>, t: &str, id: &Ident) {
         obj["token"] = serde_json::json!(id.token);   // 身份令牌:接收端比对(假冒代号即丢)
     }
     let s = obj.to_string();
-    if s.len() + 1 > MAX_LINE { return; }
-    if let Ok(mut g) = stream.lock() {
-        // 写失败(超时/断开)不传播:对端死亡由 10s 无包超时收尸
-        let _ = writeln!(g, "{}", s);
+    if s.len() + 1 > MAX_LINE { return false; }
+    stream.lock().is_ok_and(|mut g| writeln!(g, "{s}").is_ok())
+}
+
+#[derive(Debug, PartialEq)]
+enum Hello { Ignore, Reject, Register { reply: bool } }
+
+fn first_hello(expected: Option<&str>, known: Option<&str>, name: &str) -> Hello {
+    if known.is_some() { return Hello::Ignore; }
+    if name.is_empty() || name.chars().any(char::is_control) || expected.is_some_and(|n| name != n) {
+        return Hello::Reject;
+    }
+    Hello::Register { reply: expected.is_none() }
+}
+
+fn eligible_target(name: &str, wanted: Option<&str>, allowed: &[String], inbound: &[String]) -> bool {
+    wanted.is_none_or(|target|target==name)
+        && allowed.iter().any(|n| n==name) && inbound.iter().any(|n| n==name)
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+    #[test]
+    fn hello_reply_is_only_for_first_inbound_greeting() {
+        assert_eq!(first_hello(None,None,"A"),Hello::Register{reply:true});
+        assert_eq!(first_hello(Some("A"),None,"A"),Hello::Register{reply:false});
+        assert_eq!(first_hello(Some("A"),None,"B"),Hello::Reject);
+        for expected in [None,Some("A")] {
+            assert_eq!(first_hello(expected,Some("A"),"A"),Hello::Ignore);
+            assert_eq!(first_hello(expected,Some("A"),"B"),Hello::Ignore);
+        }
+    }
+    #[test]
+    fn lost_target_never_redirects_to_another_paired_peer() {
+        let allowed = ["A".to_string(),"B".to_string()];
+        assert!(eligible_target("A",Some("A"),&allowed,&allowed));
+        assert!(!eligible_target("B",Some("A"),&allowed,&allowed));
+        assert!(!eligible_target("B",Some("B"),&allowed,&allowed[..1]));
+        assert!(!eligible_target("A",Some("A"),&[],&allowed));
     }
 }
 
 /// 处理一行:登记 / 心跳 / 交给壳(配对与演出由壳和脑裁决)。
 /// 锁内只算不发:所有 send_line 都在 STATE 锁释放之后(评审 R2/R5 的核心修复)
-fn handle_line(app: &AppHandle, line: &str, stream: &Arc<Mutex<TcpStream>>, peer_of_conn: &mut Option<String>) {
+fn handle_line(app: &AppHandle, line: &str, stream: &Arc<Mutex<TcpStream>>, peer_of_conn: &mut Option<String>, expected: Option<&str>, generation: u64) {
     let line = line.trim_end();
     if line.len() > MAX_LINE { return; }
     let obj: serde_json::Value = match serde_json::from_str(line) { Ok(o) => o, Err(_) => return };
@@ -116,18 +237,27 @@ fn handle_line(app: &AppHandle, line: &str, stream: &Arc<Mutex<TcpStream>>, peer
     let token = obj["token"].as_str().unwrap_or("").to_string();
 
     if t == "HELLO" {
+        let reply = match first_hello(expected,peer_of_conn.as_deref(),&name) {
+            Hello::Ignore => return,
+            Hello::Reject => { let _ = stream.lock().map(|c| c.shutdown(Shutdown::Both)); return; }
+            Hello::Register {reply} => reply,
+        };
+        if !lan_token_ok(crate::lan_token_of(&name).as_deref(),&token) {
+            let _ = stream.lock().map(|c| c.shutdown(Shutdown::Both));
+            return;
+        }
         let mid = obj["mid"].as_str().unwrap_or("");
         let mut same_machine = false;
-        let mut is_new = false;
         {
             let mut g = match STATE.lock() { Ok(g) => g, Err(_) => return };
             let Some(st) = g.as_mut() else { return };
+            if !st.running || st.generation!=generation {return;}
             if !mid.is_empty() && mid == st.my_mid {
                 same_machine = true;   // 同机实例:回 BYE 断开(老板红线)
             } else if name.is_empty() || name == st.my_name {
                 return;
             } else {
-                is_new = !st.peers.contains_key(&name);
+                if st.peers.contains_key(&name) {return;}
                 st.peers.entry(name.clone()).or_insert_with(|| (stream.clone(), std::time::Instant::now()));
                 let th = obj["theme"].as_str().unwrap_or("").chars().take(32).collect::<String>();
                 if !th.is_empty() { st.themes.insert(name.clone(), th); }   // 记住对方皮肤(串门访客要用)
@@ -141,14 +271,15 @@ fn handle_line(app: &AppHandle, line: &str, stream: &Arc<Mutex<TcpStream>>, peer
             return;
         }
         *peer_of_conn = Some(name.clone());
-        send_line(stream, "HELLO", &id);   // 回敬 HELLO(入向连接对方不知道我是谁)——锁外发送
-        if crate::lan_allowed(&name) {
+        if reply { send_line(stream, "HELLO", &id); }
+        let cfg = crate::lan_cfg_load();
+        if cfg.allowed.contains(&name) {
             send_line(stream, "PAIR", &id);   // 双向配对状态同步:重连即补报「我允许了你」
+        } else if cfg.denied.contains(&name) {
+            send_line(stream, "UNPAIR", &id);
         }
-        if is_new {
-            crate::kflog::kflog(&format!("lan: 邻居上线 {}", name));
-            to_shell(app, "peersChanged", &name, None);
-        }
+        crate::kflog::kflog(&format!("lan: 邻居上线 {}", name));
+        to_shell(app, "peersChanged", &name, None);
         return;
     }
     // 非 HELLO:须已登记
@@ -156,11 +287,14 @@ fn handle_line(app: &AppHandle, line: &str, stream: &Arc<Mutex<TcpStream>>, peer
     {
         let mut g = match STATE.lock() { Ok(g) => g, Err(_) => return };
         let Some(st) = g.as_mut() else { return };
-        if let Some(p) = st.peers.get_mut(&pname) { p.1 = std::time::Instant::now(); }
+        if !st.running || st.generation!=generation {return;}
+        let Some(p) = st.peers.get_mut(&pname) else {return};
+        if !Arc::ptr_eq(&p.0,stream) {return;}
+        p.1 = std::time::Instant::now();
     }
     let id = ident();
     match t.as_str() {
-        "PING" => send_line(stream, "PONG", &id),
+        "PING" => { send_line(stream, "PONG", &id); },
         "PONG" => {}
         // 双向配对状态同步:「对方端已允许了我」。令牌 first-wins 落账(已存不同令牌=疑似
         // 假冒抢注,整条丢弃);持久化进 lan_cfg.inbound 并广播给前端
@@ -198,24 +332,18 @@ fn handle_line(app: &AppHandle, line: &str, stream: &Arc<Mutex<TcpStream>>, peer
 }
 
 /// 连接读循环:按行喂 handle_line;连接断 → 邻居下线
-fn reader_loop(app: AppHandle, stream: TcpStream, mark_name: Option<String>, id: Ident) {
-    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
-    let stream = Arc::new(Mutex::new(stream));
-    let mut peer: Option<String> = mark_name;
-    // 主动连接方先自我介绍(R6:此前从不发 HELLO,被动方在登记前丢弃一切消息,
-    // 主动方又因收不到 PONG 被 10s 超时踢除 → 永远配不上对)
-    if peer.is_some() {
-        send_line(&stream, "HELLO", &id);
-        if let Some(n) = &peer {
-            if crate::lan_allowed(n) { send_line(&stream, "PAIR", &id); }   // 双向状态随握手同步
-        }
+fn reader_loop(app: AppHandle, stream: TcpStream, mark_name: Option<String>, id: Ident, generation: u64) {
+    if let Err(e) = prepare_stream(&stream) {
+        crate::kflog::kflog(&format!("lan: socket setup failed {:?}", e.kind()));
+        return;
     }
-    // 名字大者主动连的场景,连接前已知对方名(先登记,HELLO 再刷新)
-    if let Some(n) = &peer {
-        let mut g = match STATE.lock() { Ok(g) => g, Err(_) => return };
-        if let Some(st) = g.as_mut() {
-            st.peers.entry(n.clone()).or_insert_with(|| (stream.clone(), std::time::Instant::now()));
-        }
+    let stream = Arc::new(Mutex::new(stream));
+    // Discovery gives us only an expected name. Do not publish a peer or
+    // allow visits until the socket has introduced itself.
+    let mut peer = None;
+    if mark_name.is_some() && !send_line(&stream, "HELLO", &id) {
+        crate::kflog::kflog("lan: outgoing HELLO write failed");
+        return;
     }
     let clone = stream.lock().map(|g| g.try_clone()).ok().map(|r| r.ok()).flatten();
     let Some(read_side) = clone else { return };
@@ -226,7 +354,13 @@ fn reader_loop(app: AppHandle, stream: TcpStream, mark_name: Option<String>, id:
         // 读层强制行长上限(M16:整行读入内存后再检查是马后炮,防无换行垃圾流撑爆内存)
         let n = {
             let mut limited = (&mut reader).take((MAX_LINE + 1) as u64);
-            match limited.read_until(b'\n', &mut buf) { Ok(n) => n, Err(_) => break }
+            match limited.read_until(b'\n', &mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    crate::kflog::kflog(&format!("lan: read failed {:?} greeted={}", e.kind(), peer.is_some()));
+                    break;
+                }
+            }
         };
         if n == 0 { break; }   // EOF
         if buf.len() > MAX_LINE {
@@ -234,8 +368,9 @@ fn reader_loop(app: AppHandle, stream: TcpStream, mark_name: Option<String>, id:
             break;
         }
         let line = String::from_utf8_lossy(&buf).into_owned();
-        let s2 = stream.clone();
-        handle_line(&app, &line, &s2, &mut peer);
+        if !lan_running(generation) {break;}
+        handle_line(&app, &line, &stream, &mut peer, mark_name.as_deref(), generation);
+        if peer.is_none() {break;}
     }
     // 断开:清邻居(仅当映射还是这条连接,防误删新连接)
     if let Some(n) = &peer {
@@ -263,20 +398,17 @@ pub fn lan_start(app: AppHandle, name: String, theme: String) -> Result<(), Stri
     }
     // 资源先备齐,全部成功才置位(R3:此前先置 running=true,失败残留=之后 start 永远假成功)
     let listener = TcpListener::bind("0.0.0.0:0").map_err(|e| format!("bind: {e}"))?;
-    let _ = listener.set_nonblocking(true);   // accept 轮询化:stop 后线程可退(不再永阻塞在 incoming)
+    listener.set_nonblocking(true).map_err(|e| format!("listener: {:?}", e.kind()))?;
     let listener_stop = listener.try_clone().map_err(|e| format!("listener clone: {e}"))?;
     let port = listener.local_addr().map_err(|e| format!("addr: {e}"))?.port();
     let daemon = ServiceDaemon::new().map_err(|e| format!("mdns: {e}"))?;
     // 多网卡防线:虚拟/隧道网卡不跑 mDNS(测试机 实锤:WSL vSwitch 抢组播源地址,
     // 源 IP 不在接收端网段 → RFC 6762 判火星包丢弃 → 双端互不可见)
-    for ip in virtual_adapter_ipv4s() {
-        match daemon.disable_interface(IfKind::Addr(IpAddr::V4(ip))) {
-            Ok(()) => crate::kflog::kflog(&format!("lan: mDNS 排除虚拟网卡 {ip}")),
-            Err(e) => crate::kflog::kflog(&format!("lan: disable_interface({ip}) 失败: {e}")),
-        }
-    }
+    let virtuals = virtual_adapter_ipv4s();
+    let excluded = virtuals.iter().filter(|ip| daemon.disable_interface(IfKind::Addr(IpAddr::V4(**ip))).is_ok()).count();
+    crate::kflog::kflog(&format!("lan: excluded virtual interfaces {excluded}/{}", virtuals.len()));
     let svc = ServiceInfo::new(SERVICE_TYPE, &name, &lan_hostname(),
-                               IpAddr::from(Ipv4Addr::UNSPECIFIED), port, HashMap::<String, String>::new())
+                               (), port, HashMap::<String, String>::new())
         .map_err(|e| format!("svc: {e}"))?
         .enable_addr_auto();
     daemon.register(svc).map_err(|e| format!("register: {e}"))?;
@@ -306,14 +438,18 @@ pub fn lan_start(app: AppHandle, name: String, theme: String) -> Result<(), Stri
         loop {
             match listener.accept() {
                 Ok((c, _)) => {
-                    let _ = c.set_nodelay(true);
-                    let _ = c.set_write_timeout(Some(WRITE_TIMEOUT));
+                    if !lan_running(generation) { break; }
+                    crate::kflog::kflog("lan: accepted TCP");
                     let app2 = app_accept.clone();
                     let id2 = id_accept.clone();
-                    std::thread::spawn(move || reader_loop(app2, c, None, id2));
+                    std::thread::spawn(move || reader_loop(app2, c, None, id2, generation));
                 }
-                Err(_) => {
+                Err(e) => {
                     if !lan_running(generation) { break; }
+                    if e.kind() != std::io::ErrorKind::WouldBlock {
+                        crate::kflog::kflog(&format!("lan: accept failed {:?}", e.kind()));
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
@@ -329,31 +465,69 @@ pub fn lan_start(app: AppHandle, name: String, theme: String) -> Result<(), Stri
         let receiver = match daemon2.browse(SERVICE_TYPE) { Ok(r) => r, Err(e) => {
             crate::kflog::kflog(&format!("lan: browse 失败: {e}")); return;
         } };
-        while let Ok(ev) = receiver.recv() {
+        let mut retry = DialRetries::default();
+        while lan_running(generation) {
+            // No periodic wake-up in the normal, connected case. Give queued
+            // removal/refresh notifications precedence over a due timer.
+            let (ev, attempt) = if let Some(at) = retry.next() {
+                match receiver.recv_timeout(at.saturating_duration_since(RetryTime::now())) {
+                    Ok(event) => (event, 0),
+                    Err(_) if receiver.is_disconnected() => break,
+                    Err(_) => {
+                        let Some(r) = retry.due(RetryTime::now()) else { continue };
+                        (ServiceEvent::ServiceResolved(r.info), r.attempt)
+                    }
+                }
+            } else {
+                match receiver.recv() { Ok(event) => (event, 0), Err(_) => break }
+            };
+            if let ServiceEvent::ServiceRemoved(_, name) = &ev {
+                retry.0.remove(name);
+            }
             if let ServiceEvent::ServiceResolved(info) = ev {
+                if attempt == 0 && !retry.accept(&info, RetryTime::now()) { continue; }
                 let peer = info.get_fullname().to_string();
                 // full_name 形如 "翠鸟-XXXX._kingfisherpet._tcp.local";取实例名部分
-                let short = peer.split('.').next().unwrap_or("").to_string();
+                let short = peer.strip_suffix(SERVICE_TYPE).and_then(|s| s.strip_suffix('.')).unwrap_or("").to_string();
+                let addrs = candidates(info.get_addresses().iter().copied());
+                let v4 = addrs.iter().filter(|ip| ip.is_ipv4()).count();
+                let role = if short == my_name2 { "self" } else if short > my_name2 { "dial" } else { "wait" };
+                crate::kflog::kflog(&format!("lan: ServiceResolved role={role} v4={v4} v6={}", addrs.len()-v4));
                 if short.is_empty() || short <= my_name2 { continue; }
+                if addrs.is_empty() { continue; }
                 {
                     let g = match STATE.lock() { Ok(g) => g, Err(_) => continue };
                     let Some(st) = g.as_ref() else { continue };
                     if st.peers.contains_key(&short) { continue; }
                 }
-                let addrs = info.get_addresses();
-                // 优先 IPv4(虚拟网卡已被排除,这里自然只剩真实地址)
-                let addr = addrs.iter().find(|a| a.is_ipv4()).or_else(|| addrs.iter().next());
-                let Some(addr) = addr else { continue };
-                // connect 限时(M17:默认阻塞式 connect 在 Windows 上 ~21s,一个不可达
-                // 地址会拖住整个 browse 串行循环)
-                let sa = std::net::SocketAddr::new(*addr, info.get_port());
-                let Ok(c) = TcpStream::connect_timeout(&sa, CONNECT_TIMEOUT) else { continue };
-                let _ = c.set_nodelay(true);
-                let _ = c.set_write_timeout(Some(WRITE_TIMEOUT));
-                let app4 = app3.clone();
-                let id4 = id3.clone();
-                crate::kflog::kflog(&format!("lan: 发现邻居 {},发起连接", short));
-                std::thread::spawn(move || reader_loop(app4, c, Some(short), id4));
+                // 共用两秒预算，避免一张失效的虚拟网卡耗尽所有时间。只尝试解析出的地址。
+                if attempt > 0 { crate::kflog::kflog(&format!("lan: retry round={attempt}")); }
+                let mut connected = false;
+                let deadline = std::time::Instant::now() + CONNECT_TIMEOUT;
+                for (i, addr) in addrs.iter().enumerate() {
+                    if !lan_running(generation) { return; }
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    let limit = left / (addrs.len()-i) as u32;
+                    if limit.is_zero() { break; }
+                    let sa = std::net::SocketAddr::new(*addr, info.get_port());
+                    let c = match TcpStream::connect_timeout(&sa, limit) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            crate::kflog::kflog(&format!("lan: connect attempt={} failed {:?}", i+1, e.kind()));
+                            continue;
+                        }
+                    };
+                    if !lan_running(generation) { return; }
+                    let app4 = app3.clone();
+                    let id4 = id3.clone();
+                    crate::kflog::kflog(&format!("lan: connected attempt={}", i+1));
+                    connected = true;
+                    std::thread::spawn(move || reader_loop(app4, c, Some(short), id4, generation));
+                    break;
+                }
+                if !connected && lan_running(generation) {
+                    retry.schedule(info, attempt, RetryTime::now());
+                }
             }
         }
     });
@@ -387,62 +561,53 @@ pub fn lan_start(app: AppHandle, name: String, theme: String) -> Result<(), Stri
 }
 
 pub fn lan_stop() -> Result<(), String> {
-    let (my_name, peers, daemon, listener) = {
-        let mut g = STATE.lock().map_err(|e| e.to_string())?;
-        let Some(st) = g.as_mut() else { return Ok(()) };
-        st.running = false;   // 心跳/accept 轮询线程随后自退(STATE 置 None 亦为退出判据)
-        let peers = std::mem::take(&mut st.peers);
-        let daemon = st.daemon.take();
-        let listener = st.listener.take();
-        (st.my_name.clone(), peers, daemon, listener)
-    };   // 锁到此释放:以下网络收尾绝不持锁
+    // 先在锁内移走本代状态。发送 BYE 时可能已重新开启，不能再清空新一代。
+    let previous = STATE.lock().map_err(|e| e.to_string())?.take();
+    let Some(LanState { my_name, my_token, peers, daemon, listener, .. }) = previous else { return Ok(()) };
     // 先广播 BYE(对端立即感知下线,不再干等 10s 超时),再硬断
-    let bye_id = match crate::lan_cfg_load() { c => Ident { name: my_name, mid: String::new(), theme: String::new(), token: c.my_token } };
+    let bye_id = Ident { name: my_name, mid: String::new(), theme: String::new(), token: my_token };
     for (_, (s, _)) in &peers { send_line(s, "BYE", &bye_id); }
     for (_, (s, _)) in peers {
         let _ = s.lock().map(|c| c.shutdown(Shutdown::Both));   // 读线程随即 EOF 退出
     }
     drop(listener);
     if let Some(d) = daemon { let _ = d.shutdown(); }
-    if let Ok(mut g) = STATE.lock() { *g = None; }
     crate::kflog::kflog("lan: 已关闭");
     Ok(())
 }
 
 /// 主动动作(托盘菜单 / 开发测试)。v1.7.21 点对点纪律(老板实锤"送一条鱼不能全体+亲密度"):
-/// - PEEP 对唱 = 广播(环境音性质,全邻居应答)
+/// - PEEP 对唱与 macOS 一致，只向本机允许的邻居广播
 /// - VISIT/FISH = 点对点:target 指定收件人;未指定则发给第一个【双向已配对】在线邻居
-/// 返回 Some(收件人名) = 送达;None = 没有合格收件人
+/// Some = 已写向对应连接，协议没有收件回执。None = 无合格收件人或写入失败。
 pub fn lan_send(kind: String, target: Option<String>) -> Result<Option<String>, String> {
     let t = match kind.as_str() {
         "peep" => "PEEP", "visit" => "VISIT", "fish" => "FISH",
         _ => return Ok(None),
     };
+    let cfg = crate::lan_cfg_load();
+    if !cfg.on {return Ok(None);}
     let (targets, my_name) = {
         let g = STATE.lock().map_err(|e| e.to_string())?;
         let Some(st) = g.as_ref() else { return Ok(None) };
         let mut targets: Vec<(String, Arc<Mutex<TcpStream>>)> = Vec::new();
-        match (&target, t) {
-            (Some(name), "VISIT") | (Some(name), "FISH") => {
-                if let Some((s, _)) = st.peers.get(name) { targets.push((name.clone(), s.clone())); }
-            }
-            (None, "VISIT") | (None, "FISH") => {
-                // 未指定目标:取第一个双向已配对(我允许+对方允许)的在线邻居
-                let c = crate::lan_cfg_load();
-                if let Some((n, (s, _))) = st.peers.iter()
-                    .find(|(n, _)| c.allowed.contains(n) && c.inbound.contains(n)) {
-                    targets.push((n.clone(), s.clone()));
+        if !st.running {return Ok(None);}
+        for (name,(socket,last)) in &st.peers {
+            if last.elapsed().as_secs() > PEER_TIMEOUT_SECS {continue;}
+            if t=="PEEP" {
+                if cfg.allowed.contains(name) {
+                    targets.push((name.clone(),socket.clone()));
                 }
-            }
-            _ => {   // PEEP:广播
-                for (n, (s, _)) in st.peers.iter() { targets.push((n.clone(), s.clone())); }
+            } else if eligible_target(name,target.as_deref(),&cfg.allowed,&cfg.inbound) {
+                targets.push((name.clone(),socket.clone()));
+                break;
             }
         }
         (targets, st.my_name.clone())
     };   // 锁外发送(评审 R5)
     let id = match crate::lan_cfg_load() { c => Ident { name: my_name, mid: String::new(), theme: String::new(), token: c.my_token } };
     let mut sent_to: Option<String> = None;
-    for (n, s) in &targets { send_line(s, t, &id); if sent_to.is_none() { sent_to = Some(n.clone()); } }
+    for (n, s) in &targets { if send_line(s,t,&id) && sent_to.is_none() { sent_to = Some(n.clone()); } }
     Ok(sent_to)
 }
 
@@ -611,5 +776,75 @@ mod tests {
     fn adapter_physical_names_pass() {
         assert!(!adapter_is_virtual(6, "Realtek PCIe GbE Family Controller"));
         assert!(!adapter_is_virtual(71, "Intel(R) Wi-Fi 6 AX201 160MHz"));   // 71=IEEE80211
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    fn peer(name: &str, port: u16) -> ServiceInfo {
+        ServiceInfo::new(SERVICE_TYPE, name, "bird.local.", "192.0.2.1", port, None).unwrap()
+    }
+
+    #[test]
+    fn transient_failure_retries_without_a_second_announcement_then_stops() {
+        let mut retries = DialRetries::default();
+        let mut now = RetryTime::now();
+        let mut service = peer("test", 10000);
+        for (round, seconds) in [3, 8, 20].into_iter().enumerate() {
+            retries.schedule(service, round, now);
+            now += Duration::from_secs(seconds);
+            assert!(retries.due(now - Duration::from_millis(1)).is_none());
+            let due = retries.due(now).unwrap();
+            assert_eq!(due.attempt, round + 1);
+            service = due.info;
+            assert!(retries.next().is_none());
+        }
+        retries.schedule(service, 3, now);
+        assert!(retries.next().is_none());
+    }
+
+    #[test]
+    fn removal_replacement_and_sleep_invalidate_pending_dials() {
+        let now = RetryTime::now();
+        let mut retries = DialRetries::default();
+        let info = peer("test", 1);
+        retries.schedule(info.clone(), 0, now);
+        assert!(!retries.accept(&info, now));
+        assert_eq!(retries.next(), Some(now + Duration::from_secs(3)));
+        assert!(retries.accept(&peer("test", 2), now));
+        assert!(retries.next().is_none());
+        retries.schedule(info.clone(), 0, now);
+        retries.0.remove(info.get_fullname());
+        assert!(retries.due(now + Duration::from_secs(3)).is_none());
+        retries.schedule(info, 0, now);
+        assert!(retries.due(now + Duration::from_secs(90)).is_none());
+        assert!(retries.next().is_none());
+    }
+
+    #[test]
+    fn new_announcement_after_sleep_wins_over_an_expired_retry() {
+        let mut retries = DialRetries::default();
+        let now = RetryTime::now();
+        let same = peer("returning", 1);
+        retries.schedule(same.clone(), 0, now);
+        let wake = now + Duration::from_secs(90);
+        assert!(retries.accept(&same, wake));
+        assert!(retries.due(wake).is_none());
+        assert!(retries.next().is_none());
+    }
+
+    #[test]
+    fn retries_are_bounded_and_ordered() {
+        let now = RetryTime::now();
+        let mut retries = DialRetries::default();
+        for n in 0..(RETRY_LIMIT + 10) {
+            retries.schedule(peer(&format!("bird{n}"), 1), if n == 1 { 0 } else { 1 }, now);
+        }
+        assert_eq!(retries.0.len(), RETRY_LIMIT);
+        let first = retries.due(now + Duration::from_secs(3)).unwrap();
+        assert_eq!(first.info.get_fullname(), peer("bird1", 1).get_fullname());
+        assert!(retries.due(now + Duration::from_secs(4)).is_none());
     }
 }

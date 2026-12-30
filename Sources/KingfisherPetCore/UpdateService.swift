@@ -2,7 +2,59 @@ import AppKit
 import CommonCrypto
 import Foundation
 
-/// 检查更新(GitHub Releases 对比):手动(菜单)弹详情,自动(启动 30s + 每 24h)静默只标菜单。
+/// One user-visible installation. All transitions are serialized with AppKit
+/// on the main queue. A cancelled request never changes a subsequent one.
+package final class UpdateAttempt {
+    private enum Phase { case preparing, cancelled, replacing }
+    private var phase = Phase.preparing
+    private var abort: (() -> Void)?
+    package init() {}
+    package var cancelled: Bool { phase == .cancelled }
+    package func attach(_ stop: @escaping () -> Void) -> Bool {
+        guard phase == .preparing else { return false }
+        abort = stop
+        return true
+    }
+    @discardableResult
+    package func cancel() -> Bool {
+        guard phase == .preparing else { return false }
+        phase = .cancelled
+        abort?()
+        abort = nil
+        return true
+    }
+    package func beginReplacement() -> Bool {
+        guard phase == .preparing else { return false }
+        phase = .replacing
+        abort = nil
+        return true
+    }
+}
+
+/// 只重试传输。解压、验签、替换与重启都在调用方，不能随网络重试重复执行。
+package enum UpdateDownload: Equatable {
+    case cancelled
+    case failed(Int?)
+    case downloaded(Data)
+
+    package static func fetch(cancelled: () -> Bool, pause: () -> Void,
+                              request: () -> (data: Data?, status: Int?)) -> Self {
+        var retried = false
+        while true {
+            if cancelled() { return .cancelled }
+            let reply = request()
+            if cancelled() { return .cancelled }
+            if reply.status == 200, let data = reply.data, data.count > 1_000_000 {
+                return .downloaded(data)
+            }
+            if retried { return .failed(reply.status) }
+            retried = true
+            pause()
+        }
+    }
+}
+
+/// 手动检查更新弹出详情，自动检查仍沿用已配置的自动安装行为。
 /// 从 AppDelegate 拆分的独立类型(评审待办:AppDelegate 拆分)。
 final public class UpdateService {
 
@@ -11,11 +63,25 @@ final public class UpdateService {
     /// 最近静默发现的新版号(评审 A20:切语言重建菜单后据此恢复标注,不用等下个 24h 周期)
     private(set) var foundVersion: String?
 
+    var shouldDefer: ()->Bool = { false }
+    private var deferred = false
+    private func deferIfBusy() -> Bool {
+        guard shouldDefer() else { return false }
+        if !deferred {
+            deferred=true
+            DispatchQueue.main.asyncAfter(deadline:.now()+60) { [weak self] in
+                self?.deferred=false
+                self?.autoCheck()
+            }
+        }
+        return true
+    }
     private var timer: Timer?
     /// 进度小窗强引用(局部变量会随作用域释放=窗口秒没,老板实测实锤)
     static var progressWin: ProgressWin?
 
     func start() {
+        guard !PetRun.isIsolated, timer == nil else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in self?.autoCheck() }
         timer = Timer.scheduledTimer(withTimeInterval: 24 * 3600, repeats: true) { [weak self] _ in
             self?.autoCheck()
@@ -23,23 +89,22 @@ final public class UpdateService {
         if let t = timer { RunLoop.main.add(t, forMode: .common) }   // 菜单持续打开期间不暂停(与其余服务同口径)
     }
 
-    /// 进度态取消(评审 M20:进度窗没有任何按钮,点关闭后下载照跑、完成即强制重启
-    /// ——用户的"关闭"被静默忽略)。关窗 = 取消下载,失败弹窗对用户取消静默。
-    static fileprivate var activeTask: URLSessionDataTask?
-    static private var installCancelled = false
-    static func cancelInstall() {
-        installCancelled = true
-        activeTask?.cancel()
-        activeTask = nil
-    }
+    private weak var activeDialog: KFDialog?
+    private var activeInstall: UpdateAttempt?
+    private var checkID = UUID()
 
     /// 手动检查(菜单):点下立即弹「正在检查新版本…」框(老板:要弹框,别改菜单标题),
     /// 结果回来【同一个窗口】原地变形为 已是最新/发现新版/失败——全程零窗口闪切。
     func checkNow() {
+        guard !PetRun.isIsolated else { return }
+        if let activeDialog { activeDialog.bringToFront(); return }
+        checkID = UUID()
         let dlg = KFDialog.show(title: Language.t("menu.checkUpdate"),
                                 message: Language.t("update.checkingBody"),
                                 buttons: []) { _ in }
-        fetchLatest { [weak self] latest, digest in
+        activeDialog = dlg
+        fetchLatest { [weak self, weak dlg] latest, digest in
+            guard let dlg, self?.activeDialog === dlg else { return }
             let cur = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "dev"
             self?.menuItem?.title = Language.t("menu.checkUpdate")   // 看过详情,清标注
             self?.alert(latest: latest, current: cur, digest: digest, into: dlg)
@@ -49,46 +114,55 @@ final public class UpdateService {
     /// 自动检查(静默):v1.7.27 起发现新版直接自动更新(老板令:不等用户点);
     /// 无新版/失败 → 清标注一声不吭。自动更新不可用(非 .app 形态)时退回只标菜单老行为。
     private func autoCheck() {
+        guard activeDialog == nil, activeInstall == nil, !deferIfBusy() else { return }
+        let id = UUID()
+        checkID = id
         fetchLatest { [weak self] latest, digest in
+            guard self?.checkID == id, self?.activeDialog == nil, self?.activeInstall == nil else { return }
             let cur = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "dev"
             let has = latest.map { Self.isNewer($0, than: cur) } ?? false
             self?.foundVersion = has ? latest : nil
             self?.menuItem?.title = has
                 ? Language.t("update.found")
                 : Language.t("menu.checkUpdate")
-            if has {
+            if has, let self, !self.deferIfBusy() {
                 kfLog("update: 自动检查发现新版 \(latest!),自动更新启动")
-                self?.autoInstall(latest: latest!, digest: digest)
+                self.autoInstall(latest: latest!, digest: digest)
             }
         }
     }
 
-    /// 自动更新:进度窗即通知(权限明示),关窗=取消本次(不再"关了窗还偷偷下完强制重启",M20 同款);
-    /// 失败弹结果+前往下载兜底(A13 同款);成功路径 installUpdate 内自带重启。
-    private var autoInstalling = false
     private func autoInstall(latest: String, digest: String?) {
-        guard Bundle.main.bundleURL.pathExtension == "app" else { return }   // 裸二进制/开发跑不热替换
-        guard !autoInstalling else { return }   // 24h 周期与唤醒补查撞车只跑一份
-        autoInstalling = true
+        guard Bundle.main.bundleURL.pathExtension == "app", activeDialog == nil, activeInstall == nil else { return }
         let dlg = KFDialog.show(title: Language.t("update.found") + " \(latest)",
-                                message: Language.t("update.autoBody"),
-                                buttons: []) { _ in }
-        dlg.enterProgress(title: Language.t("update.downloading"))
-        dlg.onAction = { [weak self] idx in
-            if idx == -1 {   // 进度态关闭钮/Esc = 取消下载
-                Self.cancelInstall()
-                self?.autoInstalling = false
-            }
+                                message: Language.t("update.autoBody"), buttons: []) { _ in }
+        activeDialog = dlg
+        beginInstall(latest: latest, digest: digest, dialog: dlg)
+    }
+
+    private func beginInstall(latest: String, digest: String?, dialog: KFDialog) {
+        guard activeInstall == nil, !PetRun.isIsolated else { return }
+        let attempt = UpdateAttempt()
+        activeInstall = attempt
+        dialog.enterProgress(title: Language.t("update.downloading"))
+        dialog.onAction = { [weak self] index in
+            guard index == -1, self?.activeInstall === attempt, attempt.cancel() else { return }
+            self?.activeInstall = nil
+            self?.activeDialog = nil
         }
-        Self.installUpdate(tag: latest, expectedSHA256: digest, progress: { pct in
-            dlg.updateProgress(pct)
-        }) { [weak self] ok, why in
-            guard !ok else { return }   // ok 路径进程已重启,回调只在失败时被感知
-            kfLog("update: 自动更新失败(\(why))")
-            dlg.close()
-            self?.reportInstallFailure(why)
-            self?.autoInstalling = false
-        }
+        Self.installUpdate(tag: latest, expectedSHA256: digest, attempt: attempt,
+            progress: { [weak dialog] pct in
+                if !attempt.cancelled { dialog?.updateProgress(pct) }
+            }, replacing: { [weak dialog] in
+                dialog?.markInstalling()
+            }, done: { [weak self, weak dialog] ok, why in
+                guard let self, self.activeInstall === attempt, !ok else { return }
+                self.activeInstall = nil
+                self.activeDialog = nil
+                dialog?.close()
+                kfLog("update: 安装失败(\(why))")
+                self.reportInstallFailure(why)
+            })
     }
 
     /// semver 比较:tag(vX.Y.Z)是否比 current 新(逐段数值比较)。
@@ -151,7 +225,11 @@ final public class UpdateService {
     private func alert(latest: String?, current: String, digest: String? = nil, into dlg: KFDialog? = nil) {
         if latest == nil {
             let show: (String, String, [String], @escaping (Int) -> Void) -> Void = { t, m, b, c in
-                if let d = dlg { d.refresh(title: t, message: m, buttons: b); return }
+                if let d = dlg {
+                    d.refresh(title: t, message: m, buttons: b)
+                    d.onAction = c
+                    return
+                }
                 KFDialog.show(title: t, message: m, buttons: b, onClose: c)
             }
             show(Language.t("update.failed"), Language.t("update.failedBody"),
@@ -171,38 +249,24 @@ final public class UpdateService {
             if canInstall {
                 let ft = Language.t("update.found") + " \(latest!)"
                 let buttons = [Language.t("update.install"), Language.t("update.openReleases"), Language.t("update.later")]
-                let handler: (Int) -> Void = { [weak self, weak dlg] idx in
-                    switch idx {
-                    case 0:
-                        // 同窗进度态(老板:老弹框别消失,新框来得慢):此窗原地变进度条
-                        dlg?.enterProgress(title: Language.t("update.downloading"))
-                        Self.installUpdate(tag: latest!, expectedSHA256: digest, progress: { pct in
-                            dlg?.updateProgress(pct)
-                        }) { ok, why in
-                            // 评审 A13:失败不再只写日志——用户面前给结果,并提供前往下载兜底
-                            guard !ok else { return }
-                            kfLog("update: 应用内更新失败(\(why))")
-                            dlg?.close()
-                            self?.reportInstallFailure(why)
-                        }
-                    case 1: NSWorkspace.shared.open(rel)
-                    default:
-                        // -1(关闭钮/Esc)在进度态 = 取消下载(不再"关了窗还偷偷下完强制重启")
-                        if idx == -1 { Self.cancelInstall() }
-                        dlg?.close()
+                guard let dlg else { return }
+                dlg.refresh(title: ft, message: body, buttons: buttons, noAutoCloseButton: 0)
+                dlg.onAction = { [weak self, weak dlg] idx in
+                    if idx == 0, let dlg {
+                        self?.beginInstall(latest: latest!, digest: digest, dialog: dlg)
+                    } else if idx == 1 {
+                        NSWorkspace.shared.open(rel)
                     }
                 }
-                if let d = dlg {
-                    d.refresh(title: ft, message: body, buttons: buttons, noAutoCloseButton: 0)
-                    d.onAction = handler   // Same window, new content and new callbacks (single-window flow)
-                } else {
-                    KFDialog.show(title: ft, message: body,
-                                  buttons: buttons, noAutoCloseButton: 0, onClose: handler)
-                }
             } else {
-                KFDialog.show(title: Language.t("update.found") + " \(latest!)", message: body,
-                              buttons: [Language.t("update.download"), Language.t("update.later")]) { idx in
-                    if idx == 0 { NSWorkspace.shared.open(rel) }
+                let title = Language.t("update.found") + " \(latest!)"
+                let buttons = [Language.t("update.download"), Language.t("update.later")]
+                let open: (Int) -> Void = { if $0 == 0 { NSWorkspace.shared.open(rel) } }
+                if let dlg {
+                    dlg.refresh(title: title, message: body, buttons: buttons)
+                    dlg.onAction = open
+                } else {
+                    KFDialog.show(title: title, message: body, buttons: buttons, onClose: open)
                 }
             }
         }
@@ -220,10 +284,9 @@ final public class UpdateService {
 
     /// 静态下载入口:progress 主线程回调 0–100;done(ok, 失败原因)。
     /// 成功路径最后一步是 relaunch——done(ok) 只在失败时被感知(进程已重启)。
-    static func installUpdate(tag: String,
-                              expectedSHA256: String? = nil,
-                              progress: ((Int) -> Void)?,
-                              done: @escaping (Bool, String) -> Void) {
+    private static func installUpdate(tag: String, expectedSHA256: String?, attempt: UpdateAttempt,
+                                      progress: @escaping (Int) -> Void, replacing: @escaping () -> Void,
+                                      done: @escaping (Bool, String) -> Void) {
         // 评审 A17:tag 来自 GitHub API 也要防畸形(强解包崩 = 红线同型)
         guard tag.allSatisfy({ $0.isLetter || $0.isNumber || ".-_".contains($0) }),
               let zipURL = URL(string: "https://github.com/hizml/KingfisherPet/releases/download/\(tag)/KingfisherPet-mac-native.zip") else {
@@ -232,19 +295,38 @@ final public class UpdateService {
         let curApp = Bundle.main.bundleURL
         DispatchQueue.global(qos: .userInitiated).async {
             // ① 下载(带进度)
-            let (data, resp) = Download.one(zipURL) { received, total in
-                guard total > 0 else { return }
-                DispatchQueue.main.async { progress?(Int(Double(received) / Double(total) * 100)) }
-            }
-            // 用户取消(关进度窗):静默收场,不弹失败框
-            if Self.installCancelled {
-                Self.installCancelled = false
-                kfLog("update: 用户取消下载")
+            let transfer = UpdateDownload.fetch(cancelled: {
+                DispatchQueue.main.sync { attempt.cancelled }
+            }, pause: {
+                let resume = DispatchSemaphore(value: 0)
+                guard DispatchQueue.main.sync(execute: { attempt.attach { resume.signal() } }) else { return }
+                kfLog("update: 下载中断，3 秒后重试一次")
+                DispatchQueue.main.async { progress(0) }
+                _ = resume.wait(timeout: .now() + 3)
+            }, request: {
+                let (bytes, response) = Download.one(zipURL, attempt: attempt) { received, total in
+                    guard total > 0 else { return }
+                    DispatchQueue.main.async { progress(Int(Double(received) / Double(total) * 100)) }
+                }
+                return (bytes, (response as? HTTPURLResponse)?.statusCode)
+            })
+            let data: Data
+            switch transfer {
+            case .cancelled:
                 return
-            }
-            guard let data, let http = resp as? HTTPURLResponse, http.statusCode == 200, data.count > 1_000_000 else {
-                DispatchQueue.main.async { done(false, "下载失败 HTTP \((resp as? HTTPURLResponse)?.statusCode ?? -1)") }
+            case .failed(let status):
+                DispatchQueue.main.async {
+                    let why: String
+                    if let status, status != 200 {
+                        why = RiverStyle.text("下载失败", "Download failed") + " (HTTP \(status))"
+                    } else {
+                        why = RiverStyle.text("下载未完成，请检查网络后再试。", "Download incomplete. Check your connection and try again.")
+                    }
+                    done(false, why)
+                }
                 return
+            case .downloaded(let bytes):
+                data = bytes
             }
             // 评审 A14:上限防线(防被劫持的无限流;正常包 ~20MB,300MB 绝不该超)
             if data.count > 300 * 1024 * 1024 {
@@ -252,7 +334,7 @@ final public class UpdateService {
             }
             // ② 解压到临时目录
             let tmp = FileManager.default.temporaryDirectory
-                .appendingPathComponent("kf-update-\(Int(CACurrentMediaTime()))", isDirectory: true)
+                .appendingPathComponent("kf-update-\(UUID().uuidString)", isDirectory: true)
             defer { try? FileManager.default.removeItem(at: tmp) }   // 评审 A14:成功/失败都清临时目录
             try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
             let zipPath = tmp.appendingPathComponent("update.zip")
@@ -276,8 +358,7 @@ final public class UpdateService {
             v.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
             v.arguments = ["--verify", "--strict", unzipped.path]
             v.standardOutput = FileHandle.nullDevice; v.standardError = FileHandle.nullDevice
-            _ = try? v.run()
-            guard v.waitUntilExitWithTimeout() == 0 else {
+            guard (try? v.run()) != nil, v.waitUntilExitWithTimeout() == 0 else {
                 DispatchQueue.main.async { done(false, "签名完整性校验失败") }; return
             }
             let q = Process()
@@ -295,6 +376,14 @@ final public class UpdateService {
             if let expect = expectedSHA256, expect != Self.sha256(of: data) {
                 DispatchQueue.main.async { done(false, "SHA256 不符(资产被替换?)") }; return
             }
+            // Last cancellation point. Close/Esc must stop being offered before
+            // either application bundle is moved.
+            let proceed = DispatchQueue.main.sync { () -> Bool in
+                guard attempt.beginReplacement() else { return false }
+                replacing()
+                return true
+            }
+            guard proceed else { return }
             // ④ 热替换:旧包挪 ~/.Trash(可回滚),新包就位;失败把旧包挪回去
             let fm = FileManager.default
             let trashName = "KingfisherPet-\(Int(CACurrentMediaTime())).app"
@@ -346,15 +435,16 @@ extension UpdateService {
 
 /// 一次性下载器(带进度回调;dataTask 简版,20MB 级包足够)
 private enum Download {
-    static func one(_ url: URL, progress: @escaping (Int64, Int64) -> Void) -> (Data?, URLResponse?) {
+    static func one(_ url: URL, attempt: UpdateAttempt, progress: @escaping (Int64, Int64) -> Void) -> (Data?, URLResponse?) {
         let sem = DispatchSemaphore(value: 0)
         var data: Data?, resp: URLResponse?
-        let task = URLSession.shared.dataTask(with: url) { d, r, _ in
-            data = d; resp = r
-            UpdateService.activeTask = nil
+        let task = URLSession.shared.dataTask(with: url) { d, r, error in
+            data = error == nil ? d : nil
+            resp = r
             sem.signal()
         }
-        UpdateService.activeTask = task   // 进度态可取消(评审 M20)
+        let accepted = DispatchQueue.main.sync { attempt.attach { [weak task] in task?.cancel() } }
+        guard accepted else { task.cancel(); return (nil, nil) }
         // 进度:KVO expectedProgress(系统已按 Content-Length 折算)
         let obs = task.progress.observe(\.fractionCompleted) { p, _ in
             progress(Int64(p.fractionCompleted * 100), 100)

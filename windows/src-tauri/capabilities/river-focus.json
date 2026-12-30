@@ -1,0 +1,9 @@
+{
+  "identifier": "river-focus",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:window:allow-set-focus", "core:window:allow-show", "core:window:allow-unminimize"
+  ]
+}

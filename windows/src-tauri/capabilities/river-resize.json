@@ -1,0 +1,11 @@
+{
+  "identifier": "river-resize",
+  "windows": [
+    "settings"
+  ],
+  "permissions": [
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-is-maximized"
+  ]
+}

@@ -116,6 +116,7 @@ final class WatchdogService {
 
     /// 熔断重置:停一切 + 清一切 + 干净恢复。不管根因是什么,保证不卡死系统。
     func emergencyReset() {
+        guard owner?.petController?.behavior.dndActive == false else { return }
         // 停所有 Behavior 定时器 + 代际 bump
         owner?.petController?.behavior.suspend()
         // 停所有常驻 timer
@@ -128,7 +129,12 @@ final class WatchdogService {
         owner?.crackCtl?.purgeLayers()
         // 短暂等待后干净恢复
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            guard let self = self else { return }
+            guard let self else { return }
+            if let behavior = self.owner?.petController?.behavior, behavior.dndActive {
+                // End only the watchdog's suspension. Full-screen suppression remains in force.
+                behavior.wakeFromUserAbsence()
+                return
+            }
             self.owner?.petController?.petView.resumeAnimation()
             self.owner?.poopCtl?.resume()
             self.owner?.branchCtl?.resume()

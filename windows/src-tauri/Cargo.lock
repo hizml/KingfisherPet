@@ -1860,11 +1860,13 @@ dependencies = [
 
 [[package]]
 name = "kingfisherpet"
-version = "1.7.29"
+version = "2.1.6"
 dependencies = [
+ "flate2",
  "kf-core",
  "mdns-sd",
  "open",
+ "png 0.17.16",
  "reqwest",
  "rustls",
  "serde",
@@ -1874,6 +1876,7 @@ dependencies = [
  "tauri-plugin-autostart",
  "tauri-plugin-process",
  "tauri-plugin-updater",
+ "webview2-com",
  "windows",
 ]
 

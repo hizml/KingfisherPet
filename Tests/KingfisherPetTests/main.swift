@@ -1,4 +1,5 @@
 import Foundation
+import ServiceManagement
 import KingfisherPetCore
 
 /// 零依赖测试 runner(CLT 无 XCTest/swift-testing):swift run kf-tests
@@ -20,7 +21,35 @@ func expect(_ name: String, _ cond: Bool, _ detail: @autoclosure () -> String = 
 @main
 enum TestMain {
     static func main() {
+        guard PetRun.isIsolated else { fatalError("测试需要独立的偏好域，请设置 KF_ISOLATED=1") }
+        defer { PetRun.clearIsolatedDefaults() }
         print("== kf-tests 核心纯逻辑(正常流正确、边界态也要正确)==")
+
+        for style in VisitorDuet.Style.allCases {
+            var duet = VisitorDuet(style: style)
+            var beats: [Int] = []
+            var bounded = true
+            for i in 0..<220 {
+                let t = Double(i) / 100
+                let p = duet.pose(at: t)
+                bounded = bounded && abs(p.tilt) <= 0.15 && (0...9).contains(p.lift) && p.phase >= 0
+                if duet.shouldAnswer(at: t, singing: p.sequence == "visitor_sing", visible: true) {
+                    beats.append(i)
+                }
+            }
+            expect("访客 \(style) 只在首句应答一次", beats == [style == .hop ? 44 : 30])
+            let end = duet.pose(at: 2.19)
+            expect("访客 \(style) 收回姿态再起飞", bounded && end.tilt == 0 && end.lift == 0)
+        }
+        var stalledGuest = VisitorDuet(style: .echo)
+        expect("未显示、首帧和晚到的访客均不抢答",
+               !stalledGuest.shouldAnswer(at: 0.35, singing: true, visible: false)
+               && !stalledGuest.shouldAnswer(at: 0.42, singing: true, visible: true)
+               && !stalledGuest.shouldAnswer(at: 1.65, singing: true, visible: true))
+
+        let contrastIssues = RiverContrast.check()
+        expect("浅色与深色外观的菜单、悬停、按下及禁用文字对比度", contrastIssues.isEmpty,
+               contrastIssues.joined(separator: ", "))
 
         // MARK: - 版本比较(UpdateService.isNewer)
         print("[版本比较]")
@@ -36,6 +65,93 @@ enum TestMain {
         expect("畸形 tag 保守不更新", !UpdateService.isNewer("garbage", than: "1.4.63"))
         expect("空串保守不更新", !UpdateService.isNewer("", than: "1.4.63"))
 
+        print("[更新下载离线回归]")
+        do {
+            let packageBytes = Data(repeating: 7, count: 1_000_001)
+            typealias Reply = (Data?, Int?)
+            func verify(_ label: String, _ replies: [Reply], _ expected: UpdateDownload,
+                        cancelAt: String = "", waits: Int = 0) {
+                let attempt = UpdateAttempt()
+                var tries = 0, pauses = 0
+                if cancelAt == "start" { attempt.cancel() }
+                let result = UpdateDownload.fetch(cancelled: { attempt.cancelled }, pause: {
+                    pauses += 1
+                    if cancelAt == "pause" { attempt.cancel() }
+                }, request: {
+                    tries += 1
+                    if cancelAt == "request" { attempt.cancel() }
+                    return tries <= replies.count ? replies[tries - 1] : (nil, nil)
+                })
+                expect(label, tries == replies.count && pauses == waits && result == expected,
+                       "请求 \(tries) 次，等待 \(pauses) 次")
+            }
+            let ok: Reply = (packageBytes, 200)
+            verify("首次下载完成直接交给后续校验", [ok], .downloaded(packageBytes))
+            verify("网络中断后重试一次", [(nil, nil), ok], .downloaded(packageBytes), waits: 1)
+            verify("下载数据不完整时重新取包", [(Data([1]), 200), ok], .downloaded(packageBytes), waits: 1)
+            verify("连续两次 HTTP 错误只报告最后一次", [(nil, 502), (nil, 503)], .failed(503), waits: 1)
+            verify("两次均离线停止重试", [(nil, nil), (nil, nil)], .failed(nil), waits: 1)
+            verify("开始前关闭不发请求", [], .cancelled, cancelAt: "start")
+            verify("关闭后丢弃晚到的下载数据", [ok], .cancelled, cancelAt: "request")
+            verify("等待重试时关闭不再下载", [(nil, 503)], .cancelled, cancelAt: "pause", waits: 1)
+        }
+        print("[更新取消与开机登录]")
+        do {
+            let cancelled = UpdateAttempt()
+            var stops = 0
+            expect("首次下载可绑定取消", cancelled.attach { stops += 1 })
+            expect("关闭下载窗口只取消一次", cancelled.cancel() && !cancelled.cancel() && stops == 1)
+            expect("取消后不能进入替换阶段", !cancelled.beginReplacement())
+            let early = UpdateAttempt()
+            early.cancel()
+            expect("在网络任务创建前取消也有效", !early.attach { stops += 1 })
+            let retry = UpdateAttempt()
+            expect("上次取消不影响重试", !retry.cancelled && retry.beginReplacement())
+            expect("开始替换后不能重复替换或显示已取消", !retry.cancel() && !retry.beginReplacement())
+            expect("只在全新用户第一次启动时默认登记",
+                   firstLoginRegistration(initialized: false, saved: nil, status: .notRegistered))
+            expect("已初始化或旧偏好存在时不重复登记",
+                   !firstLoginRegistration(initialized: true, saved: nil, status: .notRegistered) &&
+                   !firstLoginRegistration(initialized: false, saved: false, status: .notRegistered) &&
+                   !firstLoginRegistration(initialized: true, saved: true, status: .notRegistered))
+            expect("系统已启用或等待审批时不发起登记",
+                   !firstLoginRegistration(initialized: false, saved: nil, status: .enabled) &&
+                   !firstLoginRegistration(initialized: false, saved: nil, status: .requiresApproval))
+            expect("副屏 AX 矩形转到左上原点", screenInAXCoordinates(
+                CGRect(x:1440,y:0,width:1280,height:720),primaryTop:900) == CGRect(x:1440,y:180,width:1280,height:720))
+            expect("主屏上方的副屏 AX 坐标为负", screenInAXCoordinates(
+                CGRect(x:0,y:900,width:1280,height:720),primaryTop:900).minY == -720)
+        }
+
+        print("[全屏勿扰与预览隔离]")
+        do {
+            let active = ["KF_ISOLATED":"1", "KF_PREVIEW_SERVICES":"1", "KF_AUDIO":"1"]
+            expect("正式版启用系统检测", PetRun.servicesAllowed([:], process:"KingfisherPet"))
+            expect("手工有声预览可启用全屏和系统播放检测",
+                   PetRun.servicesAllowed(active, process:"KingfisherPet"))
+            expect("普通隔离不查询前台",
+                   !PetRun.servicesAllowed(["KF_ISOLATED":"1"], process:"KingfisherPet"))
+            expect("自动化进程忽略预览服务开关",
+                   !PetRun.servicesAllowed(active,process:"kf-tests") &&
+                   !PetRun.servicesAllowed(active.merging(["KF_TEST":"audio"]) { _,v in v },process:"KingfisherPet"))
+            let screen = CGRect(x: -1440, y: -200, width: 1440, height: 900)
+            let work = screen.insetBy(dx: 0, dy: 24)
+            func match(_ frames:[CGRect], displays:Int = 2, fullscreen:Bool = false,
+                       hiddenMenu:Bool = false, autohide:Bool = false) -> Bool {
+                FullscreenEvidence.matches(screen:screen, visible:autohide ? screen : work,
+                    screens:displays, systemFullscreen:fullscreen, hidesMenu:hiddenMenu, windows:frames)
+            }
+            expect("单屏原生全屏即使只剩 33 点窗边也能命中",
+                   match([CGRect(x: -1440,y: -200,width:1440,height:33)], displays:1, fullscreen:true))
+            expect("多屏时只响应鸟所在屏的全屏",
+                   !match([screen.offsetBy(dx:1440,dy:0)], fullscreen:true) && match([screen],fullscreen:true))
+            expect("无边框覆盖整屏可进入勿扰", match([screen]))
+            expect("普通最大化、跨屏大窗口、缺窗口均不误判",
+                   !match([work]) && !match([screen.insetBy(dx:-200,dy:0)]) && !match([]))
+            expect("自动隐藏 Dock 和菜单栏时不靠最大化几何猜测",
+                   !match([screen],autohide:true) && match([screen],hiddenMenu:true,autohide:true))
+        }
+
         // MARK: - Settings clamp(写入/读取/NaN)
         print("[Settings clamp]")
         Settings.shared.activity = 5
@@ -49,13 +165,73 @@ enum TestMain {
         Settings.shared.speed = .infinity
         expect("speed Inf→默认1.0", Settings.shared.speed == 1.0)
         // 脏存储:getter 也必须钳(直接塞 UserDefaults 模拟脏 plist)
-        UserDefaults.standard.set(Double.nan, forKey: "kingfisher.settings.activity")
+        PetRun.defaults.set(Double.nan, forKey: "kingfisher.settings.activity")
         expect("脏存储 NaN 读取钳制", Settings.shared.activity == 0.5)
-        UserDefaults.standard.set(42.0, forKey: "kingfisher.settings.speed")
+        PetRun.defaults.set(42.0, forKey: "kingfisher.settings.speed")
         expect("脏存储越界读取钳制 42→1.5", Settings.shared.speed == 1.5)
         // 还原,别污染宿主机设置
         Settings.shared.activity = 0.5
         Settings.shared.speed = 1.0
+
+        print("[二代主题与动画]")
+        let themes = SpriteLibrary.themes
+        expect("只保留小毛团",themes == ["fluff"] && Settings.shared.theme == "fluff")
+        for key in ["kingfisher.settings.theme","kingfisher.settings.themeV2"] {
+            PetRun.defaults.set("ink",forKey:key)
+            expect("忽略旧主题 \(key)", Settings.shared.theme == "fluff")
+            expect("原偏好键不被重写",PetRun.defaults.string(forKey:key)=="ink")
+            PetRun.defaults.removeObject(forKey:key)
+        }
+        func cue(_ state:String, _ request:Bool, _ splash:Bool, _ manual:Bool, _ repeated:String? = nil) -> String? {
+            SpriteLibrary.cueName(state:state,requested:request,splashed:splash,manualFlight:manual,repeatedCue:repeated)
+        }
+        expect("连续点唱仍是歌声", cue("",true,false,true,"sing") == "sing")
+        expect("连续点击和喂食各有自己的声音", cue("",true,false,true,"happy") == "happy" &&
+               cue("",true,false,true,"eat") == "eat")
+        expect("未收到发声命令的重复请求不误响", cue("",false,false,true,"sing") == nil)
+        expect("点击打招呼",cue("happy",true,false,false)=="happy")
+        expect("点唱只发一声",cue("sing",true,false,false)=="sing")
+        expect("吃鱼音效",cue("eat",true,false,false)=="eat")
+        expect("翻车独立音轨",cue("miss",false,false,false)=="miss")
+        expect("入水优先",cue("fly_fish",false,true,false)=="splash")
+        expect("手动呼唤拍翅",cue("fly",false,false,true)=="fly")
+        expect("自主飞行安静",cue("fly",false,false,false)==nil)
+        expect("第一份快照不算媒体推进",!SpriteLibrary.mediaAdvanced(nil,12,changedTitle:true))
+        expect("冻结播放不压制",!SpriteLibrary.mediaAdvanced(4,4.001,changedTitle:false))
+        expect("播放中压制", SpriteLibrary.mediaAdvanced(4,4.11,changedTitle:false))
+        for lang in ["en", "zh"] {
+            PetRun.defaults.set(lang, forKey: "kingfisher.language")
+            expect("小毛团本地化 \(lang)", themes.allSatisfy { Language.t("theme." + $0) != "theme." + $0 })
+            expect("菜单与小毛团文案 \(lang)", Language.t("menu.miss") == (lang == "zh" ? "捕鱼翻车" : "Fishing mishap")
+                   && Language.t("theme.fluff") == (lang == "zh" ? "小毛团" : "Fluff"))
+        }
+        PetRun.defaults.removeObject(forKey: "kingfisher.language")
+        let index = SpriteLibrary.frameIndex
+        expect("翻车播完保持尾帧", index("miss", 6.6, 15, 99) == 98 && index("miss", 8, 15, 99) == 98)
+        for action in ["eat","forage","shake","puff","egg","miss","dive","fly_fish"] {
+            expect("\(action) 在不同帧数下都能停在最后一帧", [1,8,17,31].allSatisfy { count in
+                index(action, 0, 12, count) == 0 &&
+                index(action, Double(count)/12, 12, count) == count - 1 &&
+                index(action, 100, 12, count) == count - 1
+            })
+            expect("\(action) 重复进入从头开始", SpriteLibrary.restartsAnimation(from:action,to:action))
+        }
+        expect("正常循环不会被重复指令打断", !SpriteLibrary.restartsAnimation(from:"fly",to:"fly") &&
+               !SpriteLibrary.restartsAnimation(from:"idle",to:"idle") &&
+               SpriteLibrary.restartsAnimation(from:"fly_fish",to:"idle"))
+        expect("日常动作仍循环", index("idle", 1, 4, 4) == 0 && index("walk", 0.625, 8, 4) == 1)
+        for (name, count, lead) in [("fly",14,4), ("idle",31,3), ("sleep",13,3)] {
+            expect("\(name) 过渡姿势只在开头播放一次",
+                   index(name, 0, 8, count) == 0 &&
+                   index(name, Double(count)/8, 8, count) == lead &&
+                   index(name, Double(2*count-lead)/8, 8, count) == lead)
+        }
+        expect("异常时间与空序列有兜底", index("miss", .nan, 15, 99) == 0 && index("idle", 1, 4, 0) == 0)
+
+        let pixel = SpriteLibrary.pixelIndex
+        expect("左右镜像命中同一羽毛", pixel(0, 0, 8, 8, false) == 0 && pixel(0.999, 0, 8, 8, true) == 0)
+        expect("命中贴图末行", pixel(0, 0.999, 8, 8, true) == 63)
+        expect("窗口右下边界和无效坐标点透", pixel(1, 0, 8, 8, false) == nil && pixel(0, 1, 8, 8, true) == nil && pixel(.nan, 0, 8, 8, false) == nil)
 
         // MARK: - Language 回退
         print("[Language 回退]")
@@ -131,6 +307,60 @@ enum TestMain {
             }
         }
         expect("24h×3 活跃度布局守恒(和=100)", conserveOK)
+
+        print("[天气调度和本地日期]")
+        do {
+            var completions = [([String: Any]?) -> Void]()
+            let service = WeatherService(fetch: { _, reply in
+                completions.append(reply)
+                return nil
+            })
+            let defaults = PetRun.defaults
+            let prefix = "kingfisher.settings.weather"
+            defer {
+                service.stop()
+                for key in ["Provider","Key","City"] { defaults.removeObject(forKey: prefix + key) }
+            }
+            defaults.set("qweather", forKey: prefix + "Provider")
+            defaults.set("", forKey: prefix + "Key")
+            service.start()
+            expect("和风缺少密钥只等五分钟重试，不发请求", service.status == .unavailable && completions.isEmpty
+                   && abs((service.secondsUntilRefresh ?? 0) - 300) < 3)
+            defaults.set("open-meteo", forKey: prefix + "Provider")
+            defaults.set("北京", forKey: prefix + "City")
+            service.start()
+            let geo: [String:Any] = ["results": [["name":"北京", "latitude":39.9, "longitude":116.4]]]
+            completions.first?(geo)
+            expect("查到经纬度后继续查询天气", completions.count == 2)
+            let stale = completions.last
+            defaults.set("杭州", forKey: prefix + "City")
+            service.start()
+            completions.last?(["results":[["name":"杭州","latitude":30.2,"longitude":120.2]]])
+            completions.last?(["current":["weather_code":0,"temperature_2m":20]])
+            stale?(nil)
+            expect("旧城市请求失败不覆盖新城市结果", service.now?.main == .sunny && service.lastFail.isEmpty
+                   && abs((service.secondsUntilRefresh ?? 0) - 1800) < 3)
+            defaults.set("北京", forKey: prefix + "City")
+            service.start()
+            service.stop()
+            let sent = completions.count
+            completions.last?(geo)
+            expect("关闭天气后迟到的定位不触发网络请求和重试", completions.count == sent
+                   && service.status == .off && service.now == nil && service.secondsUntilRefresh == nil)
+        }
+        do {
+            let local = TimeZone(secondsFromGMT: 8*3600)!
+            let rollover = Date(timeIntervalSince1970: 16*3600)
+            expect("午夜前后立即换日", localDay(rollover.addingTimeInterval(-0.01), in: local) == 0 &&
+                   localDay(rollover, in: local) == 1)
+            expect("时区切换后不沿用旧日期", localDay(rollover, in: TimeZone(secondsFromGMT:0)!) == 0)
+            if let pacific = TimeZone(identifier:"America/Los_Angeles") {
+                let iso = ISO8601DateFormatter()
+                let start = iso.date(from:"2026-03-08T08:00:00Z")!
+                let next = iso.date(from:"2026-03-09T07:00:00Z")!
+                expect("夏令时切换当天 23 小时后换日", localDay(next, in:pacific) == localDay(start, in:pacific) + 1)
+            }
+        }
 
         // MARK: - 天气归一化(WeatherService;Windows tests/weather.test.mjs 同一映射同一用例口径)
         print("[天气归一化]")
@@ -270,14 +500,51 @@ enum TestMain {
 
         // —— 脑里的成长规则(经 Swift 包装)——
         // 只在需要时才 tick:think 排了也不会自己触发,每一步的结果都是确定的
-        func world() -> KFCore.World {
+        func world(_ unixMs: Int64 = 0) -> KFCore.World {
             KFCore.World(screen: KFCore.Screen(w: 1440, h: 900, visible: KFCore.Rect(x: 0, y: 25, w: 1440, h: 805)),
                          origin: KFCore.Point(x: 1250, y: 671), cursor: KFCore.Point(x: 700, y: 500),
-                         hour: 12, today: 20_000, activity: 0.5, speed: 1, peckScreen: true,
+                         hour: 12, today: 20_000, unixMs: unixMs, activity: 0.5, speed: 1, peckScreen: true,
                          lanEnabled: false, lanDuet: true, perchedRect: nil)
         }
         func growthCommands(_ cmds: [KFCore.Command]) -> [KFCore.Growth] {
             cmds.compactMap { if case .growth(let g) = $0 { return g } else { return nil } }
+        }
+        do {
+            expect("翻车 FFI 编号", KFCore.MenuAction.miss.rawValue == 8 && KFCore.Anim.miss.rawValue == 21
+                   && KFCore.Anim.miss.name == "miss")
+            let fish = KFCore.Brain(seed: 7)
+            var ground = world()
+            ground.origin = KFCore.Point(x: 1250, y: 696)
+            fish.send(.launch(saved: nil), now: 0, world: ground)
+            fish.tick(now: 1600, world: ground)
+            _ = fish.takeCommands()
+            fish.send(.menu(.miss), now: 1800, world: ground)
+            expect("菜单翻车经 C ABI 进入动画", fish.anim == .miss &&
+                   fish.takeCommands().contains { if case .anim(.miss) = $0 { return true }; return false })
+            fish.tick(now: 8399, world: ground)
+            expect("6.6 秒前仍在播放", fish.anim == .miss)
+            fish.tick(now: 8400, world: ground)
+            expect("6.6 秒后回到待机，不加亲密度", fish.anim == .idle && fish.growth.intimacy == 0)
+        }
+        do {
+            let replay = KFCore.Brain(seed: 11)
+            replay.send(.launch(saved: nil), now: 0, world: world())
+            replay.tick(now: 1600, world: world())
+            _ = replay.takeCommands()
+            let actions: [(KFCore.BrainEvent, KFCore.Anim)] = [
+                (.menu(.feed), .eat), (.dev(.shake), .shake), (.dev(.puff), .puff)
+            ]
+            for (n, pair) in actions.enumerated() {
+                let (event, action) = pair
+                for i in 0...1 {
+                    replay.send(event, now: Int64(1800 + n*500 + i*200), world: world())
+                    let starts = replay.takeCommands().filter {
+                        if case .anim(let a) = $0 { return a == action }
+                        return false
+                    }
+                    expect("\(action.name) 第\(i+1)次触发经 C ABI 收到一次播放指令", starts.count == 1)
+                }
+            }
         }
         let brain = KFCore.Brain(seed: 7)
         brain.send(.launch(saved: nil), now: 1000, world: world())
@@ -287,25 +554,30 @@ enum TestMain {
         expect("启动后脑要节拍(破壳计时)", brain.wantsTick)
         brain.tick(now: 2600, world: world())
         expect("破壳 1.4s 后回到 idle", brain.anim == .idle && !brain.isBusy)
+        // 把进程时钟与日历时钟错开，避免测试掩盖持久化时钟混用。
+        let restarted = KFCore.Brain(seed: 7)
+        restarted.send(.launch(saved: nil), now: 0, world: world(1_728_000_000_000))
+        restarted.send(.menu(.feed), now: 1600, world: world(1_728_000_001_600))
+        expect("跨进程冷却写入 Unix 时间", restarted.growth.lastFeedMs == 1_728_000_001_600)
         // 抚摸(点击)冷却 60 秒(防狂点秒满)
-        brain.send(.click, now: 2700, world: world())
+        brain.send(.click, now: 2700, world: world(2700))
         // 这次点击发两条成长通知(占冷却时刻一条、加分一条);壳每条都原样落盘,看最后一条即可
         expect("抚摸:首点 +1,并通知壳持久化", brain.growth.intimacy == 1 && brain.growth.lastPetMs == 2700
                && growthCommands(brain.takeCommands()).last
                    == KFCore.Growth(intimacy: 1, lastPetMs: 2700, day: 20_000, dayGain: 1))
         brain.tick(now: 3600, world: world())   // happy 0.8s 结束
-        brain.send(.click, now: 2700 + 59_000, world: world())
+        brain.send(.click, now: 2700 + 59_000, world: world(2700 + 59_000))
         expect("抚摸冷却:t+59s 只害羞不计分", brain.growth.intimacy == 1 && brain.growth.lastPetMs == 2700)
-        brain.send(.click, now: 2700 + 61_000, world: world())
+        brain.send(.click, now: 2700 + 61_000, world: world(2700 + 61_000))
         expect("抚摸冷却:t+61s 放行", brain.growth.intimacy == 2 && brain.growth.lastPetMs == 2700 + 61_000)
         // 喂鱼冷却 30 分钟(经济重调,原 10 分钟)
-        brain.send(.menu(.feed), now: 70_000, world: world())
+        brain.send(.menu(.feed), now: 70_000, world: world(70_000))
         expect("喂鱼:首喂 +5", brain.growth.intimacy == 7 && brain.growth.lastFeedMs == 70_000)
-        brain.send(.menu(.feed), now: 70_000 + 29 * 60_000, world: world())
+        brain.send(.menu(.feed), now: 70_000 + 29 * 60_000, world: world(70_000 + 29 * 60_000))
         expect("喂鱼冷却:t+29min 只播吃不给分", brain.growth.intimacy == 7 && brain.growth.lastFeedMs == 70_000)
-        brain.send(.menu(.feed), now: 70_000 + 1_800_000, world: world())
+        brain.send(.menu(.feed), now: 70_000 + 1_800_000, world: world(70_000 + 1_800_000))
         expect("喂鱼冷却:t+30min 放行", brain.growth.intimacy == 12 && brain.growth.lastFeedMs == 70_000 + 1_800_000)
-        brain.send(.menu(.feed), now: 70_000, world: world())
+        brain.send(.menu(.feed), now: 70_000, world: world(70_000))
         expect("冷却时钟回拨不锁死(评审 A9):回拨后照常可喂", brain.growth.intimacy == 17 && brain.growth.lastFeedMs == 70_000)
         // 每日获取上限 30(经济重调:防几小时养满)
         brain.overrideGrowth(KFCore.Growth(intimacy: 10, day: 20_000))
@@ -331,8 +603,19 @@ enum TestMain {
 
         // —— App 侧门面:没有执行器时读的是持久化值;读写是纯函数(独立 suite,不碰宿主机鸟)——
         let suiteName = "kf-tests.growth.\(UUID().uuidString)"
-        let ud = UserDefaults(suiteName: suiteName) ?? .standard
+        guard let ud = UserDefaults(suiteName: suiteName) else { fatalError("无法建立成长测试偏好域") }
         defer { ud.removePersistentDomain(forName: suiteName) }
+        GrowthAlbum.mark("fish", at: Date(timeIntervalSince1970:1_709_000_000), in:ud)
+        let albumDay=GrowthAlbum.date("fish",in:ud)
+        GrowthAlbum.mark("fish", at: Date(timeIntervalSince1970:1_809_000_000), in:ud)
+        GrowthAlbum.mark("unknown", at: Date(), in:ud)
+        expect("成长相册只记第一次，不接收自定义名字",albumDay != nil && albumDay==GrowthAlbum.date("fish",in:ud) && GrowthAlbum.date("unknown",in:ud)==nil)
+        expect("会议客户端活动才隐身", MeetingActivity.matches("com.tencent.meeting",active:true) &&
+            !MeetingActivity.matches("us.zoom.xos",active:false) && !MeetingActivity.matches("unrelated",active:true))
+        let near=SpriteLibrary.clipVolume("splash",distance:0,speed:1)
+        let distant=SpriteLibrary.clipVolume("splash",distance:1400,speed:1)
+        expect("入水声随距离衰减，拍翅限幅",near<=0.61 && distant<near && distant>0.42 &&
+            SpriteLibrary.clipVolume("fly",distance:0,speed:1.5)<=0.27)
         let gDay: Int64 = 20_000
         expect("持久化:没存过 → 全 0", Growth.load(from: ud, today: gDay)
                == KFCore.Growth(intimacy: 0, hatchCount: 0, day: gDay, dayGain: 0))
@@ -385,6 +668,20 @@ enum TestMain {
         // MARK: - 局域网语义(v1.7.26 测试补全批;Win shared.mjs 同口径)
         print("[局域网语义]")
         do {
+            var buffer = Data()
+            let hello = LanBirds.Lan.encode(["t":"HELLO","name":"翠鸟-1234"])!
+            var reassembled = [String]()
+            for byte in hello {
+                reassembled += LanBirds.Lan.lines(Data([byte]), partial:&buffer) ?? []
+            }
+            expect("中文代号可按字节拆包再拼接", reassembled.count == 1 &&
+                   reassembled.first.flatMap(LanBirds.Lan.decode)?.name == "翠鸟-1234" && buffer.isEmpty)
+            let row = String(repeating:"翡", count:300) + "\n"
+            expect("两条独立消息总长过限也应读取", LanBirds.Lan.lines(Data((row+row).utf8), partial:&buffer)?.count == 2)
+            expect("单行限额按字节计算", LanBirds.Lan.lines(Data(String(repeating:"翡", count:350).utf8), partial:&buffer) == nil)
+            expect("指定的邻居掉线时不发送给别人", LanBirds.Lan.target("甲", online:["乙"]) == nil)
+            expect("未指定目标时使用首位", LanBirds.Lan.target(nil, online:["甲","乙"]) == "甲")
+            expect("冷却期间时钟回拨不锁死", LanBirds.visitCdMinutes(elapsed:-60) == 0)
             // 串门冷却剩余分钟(真 bug 回归:曾 max(1,…) 过期后永远显示「冷却 1 分」)
             expect("冷却:刚串=30 分", LanBirds.visitCdMinutes(elapsed: 0) == 30)
             expect("冷却:剩不足 1 分按 1 计", LanBirds.visitCdMinutes(elapsed: 29 * 60 + 1) == 1)
@@ -396,7 +693,8 @@ enum TestMain {
             expect("应答:9.9s 内不答", LanBirds.answerCdOk(last: 100, now: 109.9) == false)
             expect("应答:整 10s 放行", LanBirds.answerCdOk(last: 100, now: 110))
             // 访客皮肤白名单(与 Win LAN_THEMES 同口径)
-            expect("皮肤:六主题全放行", ["flat", "clay", "pixel", "neon", "ink", "watercolor"].allSatisfy(LanBirds.guestThemeValid))
+            expect("只允许本机素材", SpriteLibrary.themes.allSatisfy(LanBirds.guestThemeValid))
+            expect("不接受已移除的主题",!LanBirds.guestThemeValid("ink"))
             expect("皮肤:空串拒绝", LanBirds.guestThemeValid("") == false)
             expect("皮肤:垃圾值拒绝(路径注入)", LanBirds.guestThemeValid("../../etc") == false)
             expect("皮肤:大小写敏感不认", LanBirds.guestThemeValid("FLAT") == false)
@@ -418,10 +716,12 @@ enum TestMain {
         expect("空串拒绝", WeatherService.sanitizedHost("") == nil)
         expect("带空格拒绝", WeatherService.sanitizedHost("bad host") == nil)
         expect("异字符拒绝", WeatherService.sanitizedHost("a<b>c/") == nil)
-        expect("合法字符集放行", WeatherService.sanitizedHost("a-b.c9") == "a-b.c9")
+        expect("和风专属域名放行", WeatherService.sanitizedHost("a-b.c9.qweatherapi.com") == "a-b.c9.qweatherapi.com")
+        expect("无关站点不接收天气密钥", WeatherService.sanitizedHost("a-b.c9") == nil)
+        expect("服务域名必须完整匹配", WeatherService.sanitizedHost("api.qweather.com.example") == nil)
 
         // MARK: - 结果
         print("== \(passed) passed, \(failures) failed ==")
-        if failures > 0 { exit(1) }
+        if failures > 0 { PetRun.clearIsolatedDefaults(); exit(1) }
     }
 }

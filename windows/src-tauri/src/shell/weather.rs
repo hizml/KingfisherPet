@@ -8,6 +8,16 @@
 use kf_core::weather::{main_from_open_meteo, main_from_qweather, qw_is_new_api, temp_flags, WeatherKind};
 
 use super::prefs;
+use std::io::Read;
+
+fn numeric(value: &serde_json::Value) -> Option<f64> {
+    value.as_f64().or_else(|| value.as_str()?.parse().ok()).filter(|x| x.is_finite())
+}
+
+fn integer(value: &serde_json::Value) -> Option<i64> {
+    let n = numeric(value)?;
+    (n.fract() == 0.0 && n >= i32::MIN as f64 && n <= i32::MAX as f64).then_some(n as i64)
+}
 
 /// 归一化后的当前天气
 #[derive(Clone, Debug, PartialEq)]
@@ -72,6 +82,10 @@ impl Weather {
 
     /// 刷新一次。返回有没有可交给脑的快照(None = 关着或不可用)。
     pub fn refresh(&mut self, cfg: &prefs::WeatherCfg, log: &mut dyn FnMut(&str), fetch: &mut Fetcher) -> Option<Snapshot> {
+        if !cfg.on {
+            self.stop();
+            return None;
+        }
         let r = if cfg.provider == "qweather" { self.refresh_qweather(cfg, log, fetch) } else { self.refresh_open_meteo(cfg, log, fetch) };
         match r {
             Ok(()) => {
@@ -102,9 +116,9 @@ impl Weather {
             lat, lon
         );
         let cur = fetch(&url, &[]).ok_or("请求失败")?.get("current").cloned().ok_or("响应缺 current")?;
-        let code = cur.get("weather_code").and_then(|v| v.as_i64()).ok_or("响应缺 weather_code")?;
-        let temp = cur.get("temperature_2m").and_then(|v| v.as_f64());
-        let wind = cur.get("wind_speed_10m").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let code = cur.get("weather_code").and_then(integer).ok_or("响应缺 weather_code")?;
+        let temp = cur.get("temperature_2m").and_then(numeric);
+        let wind = cur.get("wind_speed_10m").and_then(numeric).unwrap_or(0.0);
         let main = main_from_open_meteo(code, wind).ok_or_else(|| format!("未知码 {code}"))?;
         let (hot, cold) = temp_flags(temp);
         self.now = Some(Now {
@@ -119,45 +133,51 @@ impl Weather {
     }
 
     fn refresh_qweather(&mut self, cfg: &prefs::WeatherCfg, log: &mut dyn FnMut(&str), fetch: &mut Fetcher) -> Result<(), String> {
+        let mut clean = cfg.clone();
+        clean.key.retain(|c| !c.is_whitespace());
+        let cfg = &mut clean;
         if cfg.key.is_empty() {
             return Err("和风未填 Key".into());
         }
+        // Keep the API key on the same provider domains permitted by the
+        // settings WebView, including when an old configuration was edited by hand.
+        cfg.host = weather_host(&cfg.host.to_ascii_lowercase()).ok_or("和风 Host 不合法")?;
         let (lat, lon) = self.locate(cfg, log, fetch)?;
         let loc = format!("{lon:.2},{lat:.2}");   // 和风 location = 经,纬
         let host = cfg.host.as_str();
         let key = cfg.key.as_str();
         let wobj = qw_get(host, "/v7/weather/now", &loc, key, fetch).ok_or("请求失败")?;
-        if wobj.get("code").and_then(|c| c.as_str()) != Some("200") {
+        if wobj.get("code").and_then(integer) != Some(200) {
             return Err("和风天气不可用(code/key)".into());
         }
         let n = wobj.get("now").cloned().unwrap_or_default();
         // 新版 API 把 now.code 换成 icon(同码表)
-        let code = n
-            .get("code")
-            .or_else(|| n.get("icon"))
-            .and_then(|v| v.as_str().and_then(|s| s.parse::<i64>().ok()).or_else(|| v.as_i64()))
+        let code = n.get("icon").and_then(integer).or_else(|| n.get("code").and_then(integer))
             .ok_or("响应缺 code/icon")?;
-        let temp = n.get("temp").and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64())).filter(|t| t.is_finite());
-        let wind_scale = n
-            .get("windScale")
-            .and_then(|v| v.as_str().and_then(|s| s.parse::<i64>().ok()).or_else(|| v.as_i64()))
-            .unwrap_or(0);
+        let temp = n.get("temp").and_then(numeric);
+        let wind_scale = n.get("windScale").and_then(integer).unwrap_or(0);
         let main = main_from_qweather(code, wind_scale).ok_or_else(|| format!("未知码 {code}"))?;
-        let (hot, cold) = temp_flags(temp);
+        let (hot, cold) = match code {
+            900 => (true, false),
+            901 => (false, true),
+            _ => temp_flags(temp),
+        };
         // 预警同一周期同查(和风口子专属福利);预警失败不拖垮天气本身
         let mut alerts = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         if let Some(aobj) = qw_get(host, "/v7/warning/now", &loc, key, fetch) {
-            if aobj.get("code").and_then(|c| c.as_str()) == Some("200") {
+            if aobj.get("code").and_then(integer) == Some(200) {
                 if let Some(list) = aobj.get("warning").and_then(|w| w.as_array()) {
                     for w in list {
                         let id = w.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                        if id.is_empty() {
+                        if id.is_empty() || w.get("status").and_then(|v| v.as_str()) == Some("cancel") || !seen.insert(id) {
                             continue;
                         }
                         alerts.push(Alert {
                             id: id.to_string(),
                             type_name: w.get("typeName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                            level: w.get("level").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            level: w.get("level").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+                                .or_else(|| w.get("severityColor").and_then(|v| v.as_str())).unwrap_or("").to_string(),
                         });
                     }
                 }
@@ -191,7 +211,7 @@ impl Weather {
             let lat = first.get("lat").and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()));
             let lon = first.get("lon").and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()));
             match (lat, lon) {
-                (Some(lat), Some(lon)) if lat.is_finite() && lon.is_finite() && obj.get("code").and_then(|c| c.as_str()) == Some("200") => {}
+                (Some(lat), Some(lon)) if lat.is_finite() && lon.is_finite() && obj.get("code").and_then(integer) == Some(200) => {}
                 _ => return Err("和风城市查找失败(名字/Key)".into()),
             }
             let name = first.get("name").and_then(|v| v.as_str()).unwrap_or("?").to_string();
@@ -210,6 +230,7 @@ impl Weather {
             let adm = first.get("adm1").or_else(|| first.get("admin1")).and_then(|v| v.as_str()).unwrap_or("").to_string();
             (lat, lon, name, adm)
         };
+        if lat.abs() > 90.0 || lon.abs() > 180.0 { return Err("城市坐标无效".into()); }
         self.city_geo = Some((cfg.provider.clone(), city.to_string(), lat, lon));
         // 重名地名首条可能不符预期(如「朝阳」),解析结果写日志可查
         let place = if !adm.is_empty() && adm != name { format!("{name}({adm})") } else { name };
@@ -241,8 +262,12 @@ impl Weather {
     }
 }
 
+use kf_core::weather::qweather_host as weather_host;
+
 /// 和风请求:新版专属 Host(*.qweatherapi.com)走 `X-QW-Api-Key` 请求头 + /geo/v2;老版走 `?key=` + /v2
 fn qw_get(host: &str, path: &str, loc: &str, key: &str, fetch: &mut Fetcher) -> Option<serde_json::Value> {
+    let clean = weather_host(host)?;
+    let host = clean.as_str();
     let base = format!("https://{host}{path}?location={}", url_encode(loc));
     if qw_is_new_api(host) {
         fetch(&base, &[("X-QW-Api-Key", key)])
@@ -254,6 +279,10 @@ fn qw_get(host: &str, path: &str, loc: &str, key: &str, fetch: &mut Fetcher) -> 
 const RANK_NAME: [&str; 6] = ["", "白色", "蓝色", "黄色", "橙色", "红色"];
 
 fn alert_rank(level: &str) -> u8 {
+    match level.to_ascii_lowercase().as_str() {
+        "red" => return 5, "orange" => return 4, "yellow" => return 3,
+        "blue" => return 2, "white" => return 1, _ => {}
+    }
     if level.contains('红') {
         5
     } else if level.contains('橙') {
@@ -315,6 +344,24 @@ pub fn url_encode(s: &str) -> String {
 
 // ───────── 真正联网的抓取器 ─────────
 
+const MAX_WEATHER_BYTES: usize = 1024 * 1024;
+
+fn bounded_body(body: impl Read) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    body.take(MAX_WEATHER_BYTES as u64 + 1).read_to_end(&mut data).ok()?;
+    (data.len() <= MAX_WEATHER_BYTES).then_some(data)
+}
+
+// QWeather sends gzip even if the client has no automatic decompressor.
+// Inspect the bytes rather than trusting proxy-rewritten Content-Encoding.
+fn weather_json(body: impl Read) -> Option<serde_json::Value> {
+    let mut data = bounded_body(body)?;
+    if data.starts_with(&[0x1f, 0x8b]) {
+        data = bounded_body(flate2::read::GzDecoder::new(&data[..]))?;
+    }
+    serde_json::from_slice(&data).ok()
+}
+
 /// 联网抓取:15 秒超时;非 2xx / 网络失败 / 解析失败都记一行日志并返回 None。
 /// 走系统代理设置(reqwest 的 `system-proxy`:读注册表里的静态代理;自动配置脚本 PAC 不在覆盖范围内——
 /// 查更新因此留了"页面网络栈兜底"那条路,见 `lib.rs` 的 `update_check`)。
@@ -323,7 +370,9 @@ pub fn http_get_json<'a>(
     log: &'a dyn Fn(&str),
 ) -> impl FnMut(&str, &[(&str, &str)]) -> Option<serde_json::Value> + 'a {
     move |url: &str, headers: &[(&str, &str)]| {
-        let host = url.split('/').nth(2).unwrap_or(url);
+        // 和风旧版的 Key 在查询串里。只取主机名，解析失败也不能回退到原始 URL。
+        let endpoint = reqwest::Url::parse(url).ok();
+        let host = endpoint.as_ref().and_then(|u| u.host_str()).unwrap_or("unknown");
         let mut req = client.get(url);
         for (k, v) in headers {
             req = req.header(*k, *v);
@@ -333,10 +382,22 @@ pub fn http_get_json<'a>(
                 log(&format!("weather: HTTP {} {host}", r.status().as_u16()));
                 None
             }
-            Ok(r) => r.json::<serde_json::Value>().ok(),
+            Ok(r) => weather_json(r).or_else(|| {
+                log(&format!("weather: 响应无效或过大 {host}"));
+                None
+            }),
             Err(e) => {
-                // 只留错误类别,别把整串(可能带代理地址)写进日志
-                log(&format!("weather: 请求失败 {host} {}", e.status().map(|s| s.to_string()).unwrap_or_else(|| e.to_string())));
+                // reqwest 的错误文本可能附带完整 URL，诊断日志只记录固定类别。
+                let reason = if e.is_timeout() {
+                    "超时"
+                } else if e.is_connect() {
+                    "连接失败"
+                } else if e.is_builder() {
+                    "请求配置错误"
+                } else {
+                    "网络错误"
+                };
+                log(&format!("weather: 请求失败 {host} {reason}"));
                 None
             }
         }
@@ -349,6 +410,7 @@ pub fn http_client() -> Option<reqwest::blocking::Client> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::blocking::Client::builder()
         // 连接阶段单列一个短超时:连不上(代理没认出来、节点死了)要尽快失败,别把 15 秒整个耗在握手上
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(6))
         .timeout(std::time::Duration::from_secs(15))
         .user_agent(concat!("KingfisherPet/", env!("CARGO_PKG_VERSION")))
@@ -422,6 +484,16 @@ mod tests {
         let cfg2 = prefs::WeatherCfg { city: "北京".into(), ..cfg };
         w.refresh(&cfg2, &mut |_| {}, &mut ff.fetch()).unwrap();
         assert!(ff.urls[3].contains("geocoding-api"), "{:?}", ff.urls);
+    }
+
+    #[test]
+    fn provider_key_stays_on_expected_hosts() {
+        assert_eq!(weather_host("https://devapi.qweather.com").as_deref(),Some("devapi.qweather.com"));
+        for host in ["", "invalid.example", "devapi.qweather.com.example", "unused..qweatherapi.com"] {
+            let cfg = prefs::WeatherCfg { on:true, key:"example".into(), provider:"qweather".into(), host:host.into(), ..Default::default() };
+            let mut weather=Weather::default();
+            assert!(weather.refresh(&cfg, &mut |_|{}, &mut |_,_| panic!("must not contact invalid provider")).is_none());
+        }
     }
 
     #[test]
@@ -537,5 +609,52 @@ mod tests {
         assert_eq!(url_encode("北京"), "%E5%8C%97%E4%BA%AC");
         assert_eq!(url_encode("116.41,39.90"), "116.41%2C39.90");
         assert_eq!(url_encode("a b&c=d"), "a%20b%26c%3Dd");
+    }
+
+    #[test]
+    fn weather_payload_supports_plain_and_gzip_but_is_bounded() {
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let raw = br#"{"code":"200"}"#;
+        gz.write_all(raw).unwrap();
+        let body = gz.finish().unwrap();
+        assert_eq!(weather_json(&raw[..]), Some(json!({"code":"200"})));
+        assert_eq!(weather_json(&body[..]), weather_json(&raw[..]));
+        assert!(weather_json(&body[..body.len()-2]).is_none());
+        assert!(weather_json(std::io::repeat(b' ')).is_none());
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&vec![b' '; MAX_WEATHER_BYTES + 1]).unwrap();
+        gz.write_all(raw).unwrap();
+        assert!(weather_json(&gz.finish().unwrap()[..]).is_none());
+    }
+
+    #[test]
+    fn disabled_never_calls_fetch_and_invalid_coordinates_are_not_cached() {
+        let mut weather = Weather::default();
+        assert!(weather.refresh(&Default::default(), &mut |_| {}, &mut |_,_| panic!("off")).is_none());
+        let cfg = prefs::WeatherCfg { on:true, city:" ".into(), ..Default::default() };
+        let mut ff = FakeFetch::new(vec![("geocoding-api.",json!({"results":[{"latitude":91,"longitude":30}]}))]);
+        assert!(weather.refresh(&cfg, &mut |_| {}, &mut ff.fetch()).is_none());
+        assert!(weather.city_geo.is_none());
+        assert!(ff.urls[0].contains("%E5%8C%97%E4%BA%AC"));
+    }
+
+    #[test]
+    fn modern_host_normalized_before_geo_and_explicit_extremes_preserved() {
+        for code in [900,901] {
+            let mut weather = Weather::default();
+            let cfg = prefs::WeatherCfg {on:true, key:" abc ".into(), city:"北京".into(), provider:"qweather".into(),host:" HTTPS://Example.RE.QWeatherAPI.com ".into()};
+            let mut ff = FakeFetch::new(vec![
+                ("city/lookup",json!({"code":200,"location":[{"lat":39.90,"lon":116.41}]})),
+                ("weather/now",json!({"code":200,"now":{"code":"","icon":code}})),
+                ("warning/now",json!({"code":200,"warning":[{"id":"1","severityColor":"Red"},{"id":"1"},{"id":"2","status":"cancel"}]})),
+            ]);
+            let mut headers = Vec::new();
+            let snap = weather.refresh(&cfg, &mut |_| {}, &mut recording(ff.fetch(), &mut headers)).unwrap();
+            assert_eq!((snap.now.hot,snap.now.cold),(code==900,code==901));
+            assert_eq!(snap.alerts.len(),1);
+            assert_eq!(alert_rank(&snap.alerts[0].level),5);
+            assert!(headers.iter().all(|(u,h)|u.starts_with("https://example.re.qweatherapi.com/") && h[0].1=="abc"));
+        }
     }
 }

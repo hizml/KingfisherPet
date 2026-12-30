@@ -2,11 +2,40 @@
 //!
 //! 非 Windows 平台只有一个空的 [`start`](本机跑 `cargo test`、编 lib 用)。
 //!
-//! 这一层薄到只能靠交叉编译检查,所以里面**没有任何判断**:取事实、调 Win32、转发,完事。
+//! 主线程先取主窗句柄；冷启动尚未就绪时，在后台退避重取。
 //! 两条值得记住的纪律:
 //! - 移窗用 `SetWindowPos(SWP_NOZORDER | SWP_NOACTIVATE)`:不动层级、不抢焦点。以前每次移动都经 tauri 的
 //!   `setPosition`,窗口每动一次就把自己提到置顶带最顶,要靠周期性的 Z 序收敛补救;
 //! - 壳线程独占 `Shell`。别的线程一律经 `ShellHandle` 发消息。
+
+/// A slow WebView can briefly lack a native HWND. Keep the original event
+/// queue while waiting. Never sleep on the UI thread or start a second loop.
+#[cfg(any(windows, test))]
+fn await_window(
+    initial: Option<isize>, mut lookup: impl FnMut() -> Option<isize>,
+    mut wait: impl FnMut(u64),
+) -> isize {
+    if let Some(hwnd) = initial.filter(|&v| v != 0) { return hwnd; }
+    let mut delay = 100;
+    loop {
+        if let Some(hwnd) = lookup().filter(|&v| v != 0) { return hwnd; }
+        wait(delay);
+        delay = (delay * 2).min(2000);
+    }
+}
+
+#[test]
+fn cold_window_retry_preserves_first_success_and_caps_backoff() {
+    assert_eq!(await_window(Some(45), || panic!(), |_| panic!()), 45);
+    let mut tries = 0;
+    let mut waits = Vec::new();
+    let hwnd = await_window(None, || {
+        tries += 1;
+        match tries { 1 => Some(0), 8 => Some(42), _ => None }
+    }, |ms| waits.push(ms));
+    assert_eq!(hwnd, 42);
+    assert_eq!(waits, [100,200,400,800,1600,2000,2000]);
+}
 
 #[cfg(windows)]
 mod imp {
@@ -29,11 +58,12 @@ mod imp {
         app: AppHandle,
         hwnd: isize,
         clock: SmoothClock,
+        trusted_growth: bool,
     }
 
     impl Win {
-        fn new(app: AppHandle, hwnd: isize) -> Win {
-            Win { app, hwnd, clock: SmoothClock::new() }
+        fn new(app: AppHandle, hwnd: isize, trusted_growth:bool) -> Win {
+            Win { app, hwnd, clock: SmoothClock::new(), trusted_growth }
         }
 
         fn main(&self) -> Option<tauri::WebviewWindow> {
@@ -54,6 +84,16 @@ mod imp {
             crate::windows::bird_facts(self.hwnd)
         }
 
+        fn drag_area(&mut self, cursor: (f64, f64)) -> Option<(PRect, f64)> {
+            crate::windows::drag_area(cursor)
+        }
+
+        fn move_across_dpi(&mut self, x: i32, y: i32, side: i32) {
+            unsafe {
+                let _ = SetWindowPos(HWND(self.hwnd as _), None, x, y, side, side, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+
         fn now_ms(&mut self) -> i64 {
             let real = unsafe { GetTickCount64() } as i64;
             self.clock.now(real)
@@ -67,6 +107,10 @@ mod imp {
             unsafe {
                 let _ = SetWindowPos(HWND(self.hwnd as _), None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
+        }
+
+        fn actual_click_through(&self) -> Option<bool> {
+            Some(crate::windows::click_through_on(self.hwnd))
         }
 
         fn set_click_through(&mut self, through: bool) {
@@ -85,7 +129,7 @@ mod imp {
                 if show {
                     // 原生的 SHOWWINDOW + NOACTIVATE:不抢用户前台焦点。它会把鸟窗提到置顶带最顶,
                     // 紧跟着收敛一次层级(树枝 / 阴影要在鸟之上,裂纹在鸟之下),不留两秒的错位
-                    crate::windows::show_no_activate(&w);
+                    crate::windows::show_bird(&w);
                     crate::assert_z(&self.app);
                 } else {
                     let _ = w.hide();
@@ -138,11 +182,27 @@ mod imp {
         }
 
         fn save_growth(&mut self, g: &prefs::Growth) {
-            crate::prefs::update(|s, _| s.growth = g.clone());
+            if self.trusted_growth {
+                crate::prefs::save_growth(g);
+            } else if let Ok((saved,_))=crate::prefs::settings_snapshot() {
+                // Disk access recovered after a read-only start. Restore before
+                // accepting any new score; never overwrite history with 0+1.
+                if let Some(h)=crate::shell() {
+                    self.trusted_growth=true;
+                    h.send(crate::shell::Msg::GrowthRestore(saved.growth));
+                }
+            }
+        }
+
+        fn memory(&mut self, key: &'static str) {
+
+            let (now, offset) = self.wall_clock();
+            let day = crate::shell::local_time(now, offset).0;
+            crate::prefs::mark(key,day);
         }
 
         fn save_pos(&mut self, x: i64, y: i64) {
-            crate::prefs::update(|s, _| s.pos = Some((x, y)));
+            crate::prefs::save_pos(x,y);
         }
 
         fn log(&mut self, line: &str) {
@@ -164,19 +224,26 @@ mod imp {
         let handle = ShellHandle::new();
         let h = handle.clone();
         let a = app.clone();
+        let lookup = |app: &AppHandle| app.get_webview_window("main")
+            .and_then(|window| window.hwnd().ok()).map(|h| h.0 as isize);
+        let initial = lookup(&a);
         let spawned = std::thread::Builder::new().name("shell".into()).spawn(move || {
-            let Some(w) = a.get_webview_window("main") else {
-                crate::kflog::kflog("shell: 找不到主窗,壳不起");
-                return;
-            };
-            let hwnd = match w.hwnd() {
-                Ok(h) => h.0 as isize,
-                Err(e) => {
-                    crate::kflog::kflog(&format!("shell: 取不到主窗句柄({e}),壳不起"));
-                    return;
-                }
-            };
-            let state = crate::prefs::load();
+            if initial.is_none() { crate::kflog::kflog("shell: 主窗尚未就绪，后台等待"); }
+            let hwnd = super::await_window(initial, || lookup(&a), |ms| {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            });
+            if initial.is_none() { crate::kflog::kflog("shell: 主窗已恢复，继续启动"); }
+            let mut loaded=crate::prefs::settings_snapshot();
+            for delay in [40,100,240,500] {
+                if loaded.is_ok() {break;}
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                loaded=crate::prefs::settings_snapshot();
+            }
+            let trusted=loaded.is_ok();
+            let state=loaded.map(|v|v.0).unwrap_or_else(|_|{
+                crate::kflog::kflog("prefs: starting with growth writes paused");
+                crate::prefs::menu_snapshot().0
+            });
             let masks = crate::shell::masks::get(&state.ui.theme);
             let brain = Brain::new(seed());
             let settings = Settings {
@@ -189,9 +256,10 @@ mod imp {
                 lan_duet: state.ui.lan_duet,
                 zh: crate::ui_lang_zh(),
             };
-            let mut shell = Shell::new(Win::new(a.clone(), hwnd), brain, masks, settings, state.growth.clone());
+            let mut shell = Shell::new(Win::new(a.clone(), hwnd, trusted), brain, masks, settings, state.growth.clone());
             shell.set_trace(std::env::var_os("KF_TRACE").is_some());
             shell.set_hour_override(state.hour_override);
+            shell.wait_for_display(|_, ms| std::thread::sleep(std::time::Duration::from_millis(ms)));
             shell.launch(state.pos);
             let mut waiter = CondvarWaiter::new(&h);
             run_loop(&mut shell, &h, &mut waiter, real_now_ms, &mut |_| {});

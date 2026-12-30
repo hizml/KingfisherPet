@@ -1,0 +1,80 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>翡 · Fei</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{font:14px/1.4 "Segoe UI Variable","Microsoft YaHei UI",sans-serif;color:#123f49;background:#fff9ed;user-select:none;--teal:#087871;--light:#fffcf6}
+*{box-sizing:border-box}
+body{margin:0;overflow:auto;scrollbar-width:thin;scrollbar-color:#adc9c2 transparent}
+button{font:inherit;color:inherit;border:0;outline-offset:-3px;padding:0;background:none;cursor:pointer;border-radius:12px;transition:background-color .12s}
+button:hover{background-color:#e3f2e9}
+button:active{background-color:#c9e8dd}
+button:disabled{opacity:.52;cursor:default}
+button:focus-visible{outline:2px solid var(--teal)}
+[hidden]{display:none!important}
+#head{height:123px;display:block;width:100%;border-radius:0;text-align:left;padding:13px 19px 10px;position:relative;overflow:hidden;background:linear-gradient(90deg,#fff9edfa 0%,#fff9edd4 42%,transparent 86%),url('/Sprites/fluff/river.png') 78% 50%/cover}
+#head img{position:absolute;width:144px;height:144px;right:2px;top:-18px;filter:drop-shadow(1px 4px 4px #07475724);transition:transform .25s}
+#head:hover img{transform:translateY(-3px) rotate(-4deg)}
+#head b{font-size:26px;vertical-align:middle;letter-spacing:2px}
+#head span{font-size:13px;font-weight:600;vertical-align:middle}
+#bond{display:block;font-size:13px;margin:5px 0 6px;font-weight:600}
+#head i,#head em{display:block;width:49%;height:6px;background:#fff;border-radius:4px}
+#head em{background:#e87c36}
+#top{font-size:11px;color:#235954;white-space:nowrap;max-width:57%;overflow:hidden;text-overflow:ellipsis;margin-top:6px}
+section{padding:12px 15px 11px}
+#actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+#actions button{font-weight:600;height:93px;padding:0 0 7px;background:#fffdf7;border:1px solid #e5e6d9;box-shadow:0 2px 3px #163e3906;overflow:hidden;white-space:nowrap}
+#actions button:hover{background:#e7f5ee;border-color:#9fcfc2}
+#actions img{display:block;width:72px;height:72px;margin:-3px auto 0;transition:transform .2s}
+#actions button:hover img{transform:translateY(-2px) scale(1.06)}
+html[lang=en] #actions{font-size:12px}
+.audio{display:flex;justify-content:space-between;align-items:center;height:61px;gap:9px}
+.audio button{display:flex;align-items:center;gap:8px;font-weight:600;height:35px;padding:0 11px}
+#sound{padding-left:4px;flex:1}
+#audition{background:#ddf1e9;color:#076865;padding:0 16px}
+#audition:hover{background:#c2e7da}
+.switch{display:inline-block;margin-left:auto;width:34px;border-radius:14px;padding:3px;background:#8eaba9}
+.switch:before{content:'';display:block;background:white;height:14px;width:14px;border-radius:50%;box-shadow:0 1px 2px #15424620}
+[aria-checked=true] .switch{background:var(--teal)}
+[aria-checked=true] .switch:before{margin-left:14px}
+footer{display:grid;grid-template-columns:repeat(4,1fr);border-top:1px solid #e2e7dd;padding-top:11px}
+footer button,.row{display:flex;gap:6px;align-items:center;justify-content:center;height:37px;font-weight:600;font-size:13px}
+svg{width:18px;height:18px;fill:none;stroke:var(--teal);stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round}
+footer button:last-child svg{stroke:#be6331}
+#hint{font-size:12px;color:#536f6b;text-align:center;margin-top:7px;min-height:17px}
+nav{display:flex;align-items:center;gap:18px;font-weight:650;margin-bottom:9px}
+nav button{color:var(--teal);display:flex;gap:3px;align-items:center;height:32px;padding:0 6px}
+.row{width:100%;justify-content:start;padding:0 12px;font-size:14px;margin-bottom:3px;height:39px;gap:12px;background:#fffcf5;border:1px solid #ebeadf;text-align:left}
+.row span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.row .aside{margin-left:auto}
+#rows:has(>.row:nth-child(8))>.row{height:35px}
+h2{font-size:19px;margin:12px 0}
+#gallery{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+#gallery button{min-height:81px;padding:1px 3px 5px;background:#fffdf6;border:1px solid #e0e5dc;font-size:13px;font-weight:600;line-height:1.18}
+#gallery button:hover{border-color:#559f8a;background:#eef8ef}
+#gallery img{display:block;width:60px;height:60px;margin:auto}
+#gallery+p{font-size:12px;text-align:center;margin:8px 0 0}
+#album{background:var(--light);border-radius:14px;padding:10px 13px}
+#album strong{display:block;color:var(--teal);margin:0 0 5px}
+#album div{display:flex;align-items:center;gap:10px;font-size:13px;font-weight:600}
+#album div+div{border-top:1px solid #83998740}
+#album img{width:42px;height:42px}
+#album span{font-size:12px;font-variant-numeric:tabular-nums;color:var(--teal);margin-left:auto}
+#album .waiting img{filter:grayscale(1);opacity:.55}
+#stages{display:flex;align-items:center;justify-content:space-between;text-align:center;margin:14px 0}
+#stages div{flex:1;font-size:12px;padding:4px 1px;border-radius:10px}
+#stages img{display:block;width:52px;max-width:100%;margin:auto}
+#stages .now{background:#d7efe6;color:#05655d;font-weight:bold}
+#sub p{color:#476861;margin:13px 3px}
+#error{padding:9px 12px;color:#9c3b10;background:#ffe7ce;position:fixed;bottom:0;left:0;right:0;font-size:12px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style><link rel="stylesheet" href="/src/appearance.css">
+</head>
+<body>
+<button id="head" type="button"><b>翡</b> <span id="stage"></span><strong id="bond"></strong><i><em></em></i><div id="top"></div><img src="Sprites/fluff/idle_2.png" alt=""></button>
+<section id="home">
+<div id="actions"></div>
+<div class="audio"><button id="sound" role="switch"></button><button id="audition"></button></div>
+<footer></footer><div id="hint" aria-live="polite"></div>
+</section>
+<section id="sub" hidden><nav><button id="back"></button><span id="title"></span></nav><div id="rows"></div></section>
+<div id="error" role="alert" hidden></div>
+<script type="module" src="/src/panel.ts"></script></body></html>

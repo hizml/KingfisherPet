@@ -1,35 +1,66 @@
 import AppKit
 import ApplicationServices
 
-/// 勿扰监控:其他应用全屏(视频/游戏)→ 鸟隐身+静音,绝不盖在视频上。
-/// 从 AppDelegate 拆分的独立类型(评审待办:AppDelegate 拆分)。
-/// AX 全屏检测在后台串行队列执行(评审待办:AX 挪后台)——AXUIElementCopyAttributeValue
-/// 对无响应的前台 App 可能阻塞,此前同步在主线程 3s 一拍地查,前台卡则鸟也卡;
-/// 挪后台后最多延迟一拍应用结果,串行队列保序、streak 语义不变。
-final class DndMonitor {
+package func screenInAXCoordinates(_ frame: CGRect, primaryTop: CGFloat) -> CGRect {
+    CGRect(x: frame.minX, y: primaryTop - frame.maxY, width: frame.width, height: frame.height)
+}
 
-    /// 行为层入口(拆分后不持有 AppDelegate,由闭包供给)
-    var behaviorProvider: () -> Behavior? = { nil }
-
-    private var timer: Timer?
-    private var fsOnStreak = 0, fsOffStreak = 0
-    private var dndSkipLast = ""
-    private var dndDiagTick = 0
-    private var axFailStreak = 0
-    private var axPromptShown = false
-    /// AX 未授权(状态可见纪律):托盘菜单常驻提醒行,授权生效即撤。菜单重建时由 App 重新注入。
-    private(set) var axBroken = false
-    /// 菜单交互宽限截止时刻(主人刚用过托盘菜单 → 60s 内不进勿扰;AppDelegate 刷新)
-    var dndGraceUntil: CFTimeInterval = 0
-    weak var axMenuItem: NSMenuItem?
-    private func setAxBroken(_ v: Bool) {
-        guard axBroken != v else { return }
-        axBroken = v
-        axMenuItem?.isHidden = !v
-        kfLog("ax: 未授权状态 → \(v)")
+/// NSApplication reports the active app's presentation options, not the screen it occupies.
+/// On multiple monitors require a matching window on the bird's screen. When Dock and
+/// menu bar both auto-hide, a maximized window alone is ambiguous.
+package enum FullscreenEvidence {
+    package static func covers(_ screen: CGRect, window: CGRect) -> Bool {
+        !screen.isEmpty && !window.isEmpty &&
+        abs(window.minX - screen.minX) <= 1 && abs(window.maxX - screen.maxX) <= 1 &&
+        abs(window.minY - screen.minY) <= 1 && abs(window.maxY - screen.maxY) <= 1
     }
-    /// AX 查询串行队列(保序:结果按拍次顺序回主线程应用)
+
+    package static func matches(screen: CGRect, visible: CGRect, screens: Int,
+                                systemFullscreen: Bool, hidesMenu: Bool, windows: [CGRect]) -> Bool {
+        guard screens > 0, !screen.isEmpty else { return false }
+        // Full-screen Spaces may expose only a narrow strip of their window to Core Graphics.
+        if screens == 1 && systemFullscreen { return true }
+        guard systemFullscreen || hidesMenu || (!visible.isEmpty && !covers(screen, window: visible))
+            else { return false }
+        return windows.contains { covers(screen, window: $0) }
+    }
+
+    /// Only owner and frame metadata, no pixels, window titles or application names.
+    static func frames(pid: Int32) -> [CGRect] {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String:Any]] ?? []
+        return windows.compactMap { info in
+            guard info[kCGWindowOwnerPID as String] as? Int32 == pid,
+                  info[kCGWindowLayer as String] as? Int == 0,
+                  (info[kCGWindowAlpha as String] as? CGFloat ?? 1) > 0,
+                  let bounds = info[kCGWindowBounds as String] as? [String:CGFloat] else { return nil }
+            return CGRect(dictionaryRepresentation: bounds as CFDictionary)
+        }
+    }
+}
+
+/// Two matching samples filter animations while switching Spaces. A stalled AX
+/// client must never block menu input or queue old decisions across displays.
+final class DndMonitor {
+    var behaviorProvider: () -> Behavior? = { nil }
+    private var timer: Timer?
+    private var spaceObserver: NSObjectProtocol?
+    private var checking = false
+    private var fsOnStreak = 0, fsOffStreak = 0
+    private var graceUntil: CFTimeInterval = 0
+    private(set) var axBroken = false
+    weak var axMenuItem: NSMenuItem?
     private let axQueue = DispatchQueue(label: "kf.dnd.ax", qos: .utility)
+
+    func menuInteracted() {
+        // A minute-long blanket exemption used to let Fei obscure a video right after a click.
+        graceUntil = CACurrentMediaTime() + 1
+    }
+
+    deinit {
+        timer?.invalidate()
+        if let observer = spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+    }
 
     /// 深链系统设置辅助功能页(菜单提醒行与引导弹窗共用)
     static func openAccessibilityPane() {
@@ -40,106 +71,89 @@ final class DndMonitor {
     }
 
     func start() {
-        guard timer == nil else { return }
-        let t = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in self?.check() }
+        guard timer == nil, PetRun.canUseServices else { return }
+        let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.check() }
         RunLoop.main.add(t, forMode: .common)
         timer = t
-    }
-
-    private func dndSkip(_ why: String) {
-        if why != dndSkipLast { if !why.isEmpty { kfLog("dndCheck 跳过: \(why)") }; dndSkipLast = why }
+        spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.check() }
+        kfLog("dnd: monitor started accessibility=\(AXIsProcessTrusted())")
+        check()
     }
 
     private func check() {
-        guard let behavior = behaviorProvider() else { return }
-        // 鸟不在屏/睡着时仍要累计 streak(否则勿扰中隐藏鸟 → fsOffStreak 永不累计
-        // → dndActive 永真 → hatchIn 拒绝复活 = 死锁,只能重启);只跳过 enter/exitDnd 副作用
-        let active = behavior.isOnScreen && !behavior.isSleeping
-        if !active { dndSkip(behavior.isOnScreen ? "sleeping" : "offscreen") } else { dndSkip("") }
-        let screen = behavior.birdScreen
-        // AppKit 对象在主线程解析成纯值再进后台(评审 M12:NSScreen/NSWorkspace 属主线程类,
-        // 后台取 frame/frontmostApplication 不可靠乃至崩)
-        let scrFrame = screen?.frame ?? .zero
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        let frontPid = frontApp?.processIdentifier
-        let frontName = frontApp?.localizedName
-        dndDiagTick += 1
-        let tick = dndDiagTick
+        guard !checking, let behavior = behaviorProvider(), let screen = behavior.birdScreen else { return }
+        // Never request Accessibility or show a dialog during playback. A menu item
+        // offers an explicit opt-in if the user wants better multi-display detection.
+        let trusted = AXIsProcessTrusted()
+        if axBroken != !trusted {
+            axBroken = !trusted
+            axMenuItem?.isHidden = trusted
+        }
+        guard let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              frontPid != ProcessInfo.processInfo.processIdentifier else {
+            fsOnStreak = 0
+            return
+        }
+        let displays = NSScreen.screens
+        let count = displays.count
+        let top = displays.first?.frame.maxY ?? 0
+        let frame = screen.frame
+        let rect = screenInAXCoordinates(frame, primaryTop: top)
+        let visible = screenInAXCoordinates(screen.visibleFrame, primaryTop: top)
+        let options = NSApp.currentSystemPresentationOptions
+        let fullscreen = options.contains(.fullScreen)
+        let hidesMenu = options.contains(.hideMenuBar)
+        checking = true
         axQueue.async { [weak self] in
-            let r = Self.queryFullscreen(scrFrame: scrFrame, frontPid: frontPid, frontName: frontName)
+            let direct = fullscreen && count == 1
+            let viaAX = !direct && trusted && Self.queryFullscreen(scrFrame: rect, frontPid: frontPid)
+            let conference = !direct && !viaAX && MeetingActivity.running()
+            let detected = direct || viaAX || conference || FullscreenEvidence.matches(screen: rect, visible: visible,
+                screens: count, systemFullscreen: fullscreen, hidesMenu: hidesMenu,
+                windows: FullscreenEvidence.frames(pid: frontPid))
             DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                // AX 失败记账(授权未生效):连续 5 拍 → 弹窗引导开辅助功能(用户要求:权限必须明示)
-                self.axFailStreak = r.axErr != nil ? self.axFailStreak + 1 : 0
-                if let err = r.axErr {
-                    if self.axFailStreak % 5 == 1 { kfLog("ax: 取窗口失败 err=\(err) 连续\(self.axFailStreak)拍,前台=\(r.front ?? "nil")") }
-                    if self.axFailStreak >= 5 {
-                        self.setAxBroken(true)
-                        self.promptAccessibilityOnce()
-                    }
-                } else if self.axBroken {
-                    self.setAxBroken(false)   // 授权生效瞬间撤提醒(状态可见,双向)
+                guard let self else { return }
+                self.checking = false
+                guard let behavior = self.behaviorProvider(),
+                      behavior.birdScreen?.frame == frame,
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPid else {
+                    self.fsOnStreak = 0
+                    self.fsOffStreak = 0
+                    return
                 }
-                // 观测脚手架门控:排障期才开(生产每 30s 一次 AX 逐窗查询+日志是纯负载)
-                if !r.fs && tick % 10 == 0 && ProcessInfo.processInfo.environment["KF_DND_DIAG"] == "1" {
-                    self.axQueue.async {
-                        let line = Self.fsDiagSnapshot(frontPid: frontPid, frontName: frontName)
-                        DispatchQueue.main.async { kfLog(line) }
-                    }
-                }
-                if r.fs { self.fsOnStreak += 1; self.fsOffStreak = 0 } else { self.fsOffStreak += 1; self.fsOnStreak = 0 }
-                if behavior.dndActive != true && self.fsOnStreak >= 2 && active {
-                    // 菜单交互宽限:用户刚开过托盘菜单/点过菜单项(60s)→ 正在跟鸟互动,
-                    // 不隐身(老板实测:点「检查更新」等网络的空档鸟被勿扰收走,弹窗一出又回来,
-                    // 感知="鸟层级没了"。宽限只拦"进",不拦"出"——已在勿扰中该恢复照恢复)
-                    if CACurrentMediaTime() < self.dndGraceUntil {
-                        kfLog("dnd: 全屏(\(r.front ?? "?"))但交互宽限中,暂不隐身")
-                    } else {
-                        kfLog("dnd: 全屏应用(\(r.front ?? "?")),鸟隐身+静音")
-                        behavior.enterDnd()
-                    }
-                } else if behavior.dndActive == true && self.fsOffStreak >= 2 {
-                    kfLog("dnd: 全屏退出,恢复")
-                    // 评审 A3:鸟隐藏时【真的】只清标志(此前是空话)——否则 dndActive 永真,hatchIn 永久被挡
-                    if active { behavior.exitDnd() } else { behavior.clearDndFlag() }
+                self.fsOnStreak = detected ? self.fsOnStreak + 1 : 0
+                self.fsOffStreak = detected ? 0 : self.fsOffStreak + 1
+                if !behavior.dndActive && self.fsOnStreak >= 2 &&
+                    CACurrentMediaTime() >= self.graceUntil {
+                    let source = conference ? "meeting" : direct ? "presentation" : viaAX ? "AX" : "bounds"
+                    kfLog("dnd: 进入勿扰，鸟隐身+静音 source=\(source)")
+                    behavior.enterDnd()
+                } else if behavior.dndActive && self.fsOffStreak >= 2 {
+                    kfLog("dnd: 结束勿扰，恢复")
+                    if behavior.isOnScreen && !behavior.isSleeping { behavior.exitDnd() }
+                    else { behavior.clearDndFlag() }
                 }
             }
         }
     }
 
-    // MARK: - 全屏检测(纯查询,无状态;失败信息上报给调用方记账)
-
-    /// 全屏应用检测 v4(最终方案):AX 辅助功能的 "AXFullScreen" 窗口属性。
-    /// 几何法 v1-v3 全部失败(自机实验实锤:全屏窗在 CGWindowList 只剩 33px 条状残影,
-    /// 任何基于窗口矩形的判定都不可能)。AX 是系统权威信号,Rectaangle/AltTab/System
-    /// Events 同款;该属性不在公开 SDK 常量(仅运行时字符串"AXFullScreen")。
-    /// 遍历前台 App 的【全部】窗口,任一全屏即判定(macOS 全屏=整个 App 独占 Space)。
-    /// v5 混合判定:原生全屏(AXFullScreen)或自绘全屏(无边框窗口盖满整屏)。
-    /// v6 前台来源改 NSWorkspace 取 pid + AXUIElementCreateApplication 直连:
-    /// systemWide 的 focusedApplication 对 Chromium 系(Edge/Electron)实测恒返回
-    /// -25212 NoValue(原生 App 正常)——用户全屏看片恰是浏览器,检测从未生效。
-    private static func queryFullscreen(scrFrame: CGRect, frontPid: Int32?, frontName: String?) -> (fs: Bool, axErr: Int32?, front: String?) {
-        guard let frontPid, frontPid != ProcessInfo.processInfo.processIdentifier else { return (false, nil, nil) }
+    private static func queryFullscreen(scrFrame: CGRect, frontPid: Int32) -> Bool {
         let appEl = AXUIElementCreateApplication(frontPid)
+        AXUIElementSetMessagingTimeout(appEl, 0.3)
         var winsRef: CFTypeRef?
-        let werr = AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef)
-        guard werr == .success, let wins = winsRef as? [AXUIElement] else {
-            // 授权未生效时此查询失败(本机 macOS 26 表现 -25204/-25212,非教科书 -25211)
-            return (false, werr.rawValue, frontName)
-        }
+        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
+              let wins = winsRef as? [AXUIElement] else { return false }
         for win in wins {
-            var fsRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(win, "AXFullScreen" as CFString, &fsRef) == .success,
-               let fs = fsRef, (fs as? Bool) == true {
-                return (true, nil, frontName)   // ① 原生全屏
-            }
-            if let f = axFrame(win), scrFrame.width > 0,
-               abs(f.origin.x - scrFrame.origin.x) <= 4, abs(f.origin.y - scrFrame.origin.y) <= 4,
-               f.width >= scrFrame.width - 4, f.height >= scrFrame.height - 4 {
-                return (true, nil, frontName)   // ② 自绘全屏:窗口盖满整屏
-            }
+            guard let rect = axFrame(win), scrFrame.contains(CGPoint(x:rect.midX,y:rect.midY)) else { continue }
+            var fs: CFTypeRef?
+            if AXUIElementCopyAttributeValue(win, "AXFullScreen" as CFString, &fs) == .success,
+               (fs as? Bool) == true { return true }
+            // Borderless video is covered by the same conservative geometry check as
+            // public fallback. Do not assume a window of maximized size is a player.
         }
-        return (false, nil, frontName)
+        return false
     }
 
     /// AX 窗口矩形(kAXPosition + kAXSize,AXValue 解包)
@@ -154,49 +168,61 @@ final class DndMonitor {
         return CGRect(origin: p, size: sz)
     }
 
-    /// 全屏检测诊断快照(低频):前台 App 名 + 每窗 AXFullScreen 的错误码/值。
-    /// 纯函数返回日志行(在后台队列组装,主线程落日志;AppKit 值由主线程快照传入)。
-    private static func fsDiagSnapshot(frontPid: Int32?, frontName: String?) -> String {
-        guard let frontPid, frontPid != ProcessInfo.processInfo.processIdentifier else {
-            return "fsDiag: 前台=自己/无(忽略)" }
-        let appEl = AXUIElementCreateApplication(frontPid)
-        let name = frontName ?? "pid:\(frontPid)"
-        var winsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
-            let wins = winsRef as? [AXUIElement] else {
-            return "fsDiag: 前台=\(name) 取窗口列表失败"
-        }
-        var parts: [String] = []
-        for (i, win) in wins.enumerated() {
-            var v: CFTypeRef?
-            let err = AXUIElementCopyAttributeValue(win, "AXFullScreen" as CFString, &v)
-            let val = err == .success ? "\(v as? Bool ?? false)" : "err\(err.rawValue)"
-            let fr = axFrame(win).map { String(format: "[%.0f,%.0f %.0fx%.0f]", $0.origin.x, $0.origin.y, $0.width, $0.height) } ?? "noFrame"
-            parts.append("w\(i):fs=\(val) \(fr)")
-        }
-        return "fsDiag: 前台=\(name) 窗口\(wins.count)个 [\(parts.joined(separator: " "))]"
+}
+
+enum AccessNotice {
+    static var title: String { RiverStyle.text("允许检测全屏应用", "Detect full-screen apps") }
+
+    @discardableResult
+    static func show(path: String, onClose: @escaping (Int) -> Void) -> KFDialog {
+        let message = RiverStyle.text(
+            "开启辅助功能权限后，全屏播放时翡会自动隐身。也可以稍后再开。\n\n在「系统设置 → 隐私与安全性 → 辅助功能」中添加并启用这份应用。若旧版仍在列表里，请先移除旧条目。\n\n",
+            "Allow Accessibility so Fei can hide when you go full screen. You can also do this later.\n\nOpen System Settings → Privacy & Security → Accessibility. Remove an older entry if present, then add and enable this app.\n\n")
+        return KFDialog.show(title: title, message: message + path,
+                             buttons: [RiverStyle.text("打开系统设置", "Open System Settings"),
+                                       Language.t("update.later")], width: 480, onClose: onClose)
+    }
+}
+
+import CoreAudio
+
+// Read only application and activity metadata. Never open a capture device or
+// collect audio, call titles or participants. No permission prompt is needed.
+package enum MeetingActivity {
+    package static func matches(_ bundle: String, active: Bool) -> Bool {
+        guard active else { return false }
+        return ["us.zoom.xos", "com.microsoft.teams", "com.microsoft.teams2",
+                "com.tencent.meeting", "com.tencent.wemeet", "com.tencent.voovmeeting",
+                "com.apple.facetime", "com.cisco.webexmeetingsapp", "com.cisco.webex2",
+                "com.bytedance.macos.feishu", "com.bytedance.macos.lark",
+                "com.alibaba.dingtalkmac"].contains(bundle.lowercased())
     }
 
-    /// AX 持续失败(授权未生效)→ 弹窗引导用户开辅助功能(用户要求:需要权限必须明示)。
-    /// 频率纪律:授权成功后 AX 查询不再失败,根本走不到这;本引导对"未授权"也只弹一次——
-    /// 标志按安装路径落 UserDefaults(原地重启不再烦,换路径重装才再引导一次)。
-    private func promptAccessibilityOnce() {
-        guard !axPromptShown else { return }
-        axPromptShown = true
-        let appPath = Bundle.main.bundleURL.path   // 发布版用户机器上路径各不相同,动态生成
-        let d = UserDefaults.standard
-        if d.string(forKey: "kingfisher.axPromptPath") == appPath {
-            kfLog("ax: 引导已看过(路径未变),不再弹")
-            return
+    static func running() -> Bool {
+        guard #available(macOS 14.2, *) else { return false }
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        func address(_ key: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+            AudioObjectPropertyAddress(mSelector:key, mScope:kAudioObjectPropertyScopeGlobal,
+                                       mElement:kAudioObjectPropertyElementMain)
         }
-        d.set(appPath, forKey: "kingfisher.axPromptPath")
-        kfLog("ax: 弹窗引导开启辅助功能")
-        // 评审 A6:自绘弹窗(替换 NSAlert runModal;勿在巡检回调里模态阻塞)
-        KFDialog.show(title: "「翡」需要辅助功能权限",
-                      message: "勿扰模式(全屏看片/放音时鸟自动隐身静音)依赖辅助功能。\n\n请到 系统设置 → 隐私与安全性 → 辅助功能,删除旧的「翡」后重新添加并勾选(选择:\(appPath))",
-                      buttons: ["打开系统设置", "稍后"], width: 480) { idx in
-            guard idx == 0 else { return }
-            Self.openAccessibilityPane()
+        func scalar(_ id:AudioObjectID,_ key:AudioObjectPropertySelector)->UInt32 {
+            var a=address(key), value:UInt32=0, length:UInt32=4
+            guard AudioObjectGetPropertyData(id,&a,0,nil,&length,&value)==noErr, length==4 else {return 0}
+            return value
         }
+        var size:UInt32=0, a=address(kAudioHardwarePropertyProcessObjectList)
+        guard AudioObjectGetPropertyDataSize(system,&a,0,nil,&size)==noErr,
+              size>=4, size<=65536, size%4==0 else { return false }
+        var ids=[AudioObjectID](repeating:0,count:Int(size)/4)
+        let ok=ids.withUnsafeMutableBytes { buf in
+            AudioObjectGetPropertyData(system,&a,0,nil,&size,buf.baseAddress!)
+        }
+        guard ok==noErr else {return false}
+        for id in ids.prefix(Int(size)/4) where scalar(id,kAudioProcessPropertyIsRunningInput) == 1 {
+            let pid=Int32(bitPattern:scalar(id,kAudioProcessPropertyPID))
+            guard pid>0, let name=NSRunningApplication(processIdentifier:pid)?.bundleIdentifier else {continue}
+            if matches(name,active:true) {return true}
+        }
+        return false
     }
 }

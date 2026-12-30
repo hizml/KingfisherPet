@@ -15,10 +15,14 @@ final class PetView: NSView {
     /// 窗口被移动时同步调用(让阴影等跟随,零延迟)
     var onMoved: (() -> Void)?
 
-    /// 当前状态(改了会重置动画)
+    /// Single-pass Anim commands also restart when the previous pose has the same name.
     var state: String = "idle" {
         didSet {
-            if oldValue != state { animTime = 0; lastTick = 0 }
+            guard SpriteLibrary.restartsAnimation(from: oldValue, to: state) else { return }
+            animTime = 0
+            lastTick = CACurrentMediaTime()
+            lastName = ""
+            if SpriteLibrary.singlePassStates.contains(state) { applyFrame() }
         }
     }
 
@@ -29,9 +33,10 @@ final class PetView: NSView {
 
     private let spriteLayer = CALayer()
     private var timer: Timer?
-    private var animTime: CFTimeInterval = 0
+    private(set) var animTime: CFTimeInterval = 0
     private var lastTick: CFTimeInterval = 0
-    private var lastName: String = ""
+    private(set) var lastName: String = ""
+    var didDisplayFrame: (() -> Void)?   // 仅 KF_TEST 演出采样
 
     // 拖拽状态
     private var mouseDownPoint = CGPoint.zero
@@ -53,6 +58,10 @@ final class PetView: NSView {
     private func setup() {
         wantsLayer = true
         layer = CALayer()
+        // Swap sprite cels immediately. Core Animation must not blend the previous pose
+        // into a dive or a fast head turn, or the visible shape disagrees with hit testing.
+        spriteLayer.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(),
+                               "contentsScale": NSNull(), "transform": NSNull()]
         spriteLayer.contentsGravity = .resize
         spriteLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
         layer?.addSublayer(spriteLayer)
@@ -61,11 +70,6 @@ final class PetView: NSView {
         setAccessibilityRole(.image)
         setAccessibilityLabel(Language.t("ax.petName"))
         setAccessibilityHelp(Language.t("ax.petHelp"))
-        // 主题切换:清掉缓存帧名,下一 tick 重画新主题的同名帧
-        SpriteLibrary.shared.observeThemeChanged { [weak self] in
-            self?.lastName = ""
-            self?.applyFrame()
-        }
     }
 
     override func viewDidMoveToWindow() {
@@ -122,21 +126,19 @@ final class PetView: NSView {
 
     private func applyFrame() {
         let lib = SpriteLibrary.shared
-        let name: String
-        if let seq = lib.sequence(state), !seq.isEmpty {
-            let f = max(1, lib.fps(state))
-            let idx = Int(animTime * f) % seq.count
-            name = seq[idx]
-        } else {
-            name = "idle_0"
-        }
-        guard let frame = lib.frame(name) else { return }
-        if lastName != name {
-            lastName = name
-            spriteLayer.contents = frame.cgImage
-        }
+        let seq = lib.sequence(state) ?? [lib.idleName]
+        let idx = SpriteLibrary.frameIndex(state: state, time: animTime, fps: lib.fps(state), count: seq.count)
+        let name = seq[idx]
+        guard lastName != name else { return }
+        let next = min(idx + 1, seq.count - 1)
+        if next > idx { lib.prefetch(seq[next], state: state) }
+        let selected = lib.frame(name, state: state)
+        guard let frame = selected ?? lib.frame(lib.idleName) else { return }
+        lastName = selected != nil ? name : lib.idleName
+        spriteLayer.contents = frame.cgImage
         spriteLayer.contentsScale = window?.backingScaleFactor ?? 2
         currentFrame = frame
+        didDisplayFrame?()
     }
 
     /// 立即刷到当前状态的第一帧(用于重新显示前,避免闪现上一状态残影)
@@ -160,14 +162,10 @@ final class PetView: NSView {
     private func alphaAt(_ p: NSPoint) -> UInt8 {
         guard let f = currentFrame, f.w > 0, f.h > 0 else { return 0 }
         guard bounds.width > 0, bounds.height > 0 else { return 0 }
-        let nx = p.x / bounds.width
-        let ny = p.y / bounds.height   // isFlipped -> y 从顶向下,与 alpha 顶行一致
-        guard nx >= 0, nx <= 1, ny >= 0, ny <= 1 else { return 0 }
-        let px = Int(nx * CGFloat(f.w))
-        let py = Int(ny * CGFloat(f.h))
-        let cx = min(max(px, 0), f.w - 1)
-        let cy = min(max(py, 0), f.h - 1)
-        return f.alpha[cy * f.w + cx]
+        guard let offset = SpriteLibrary.pixelIndex(x: (p.x - bounds.minX) / bounds.width,
+                                                   y: (p.y - bounds.minY) / bounds.height,
+                                                   width: f.w, height: f.h, facingRight: facingRight) else { return 0 }
+        return f.alpha[offset]
     }
 
     // MARK: - 鼠标
@@ -183,14 +181,18 @@ final class PetView: NSView {
         let dy = now.y - mouseDownPoint.y
         if !didDrag, hypot(dx, dy) > 4 {
             didDrag = true
-            dragScreen = window?.screen ?? NSScreen.main   // 记住拖拽起点所在屏
+            dragScreen = window?.screen ?? NSScreen.main
             delegate?.petViewDidBeginDrag()
         }
         guard didDrag else { return }
         var o = mouseDownWindowOrigin
         o.x += dx
         o.y += dy
-        // 限制:脚不低于 Dock 顶、不出当前屏(跟随拖拽起点屏,支持多屏)
+        // The cursor chooses the target before clamping. Constraining to the
+        // window's current display would prevent it ever crossing a seam.
+        let screens = NSScreen.screens
+        dragScreen = screens.first(where: { $0.frame.contains(now) })
+            ?? screens.first(where: { $0 === dragScreen }) ?? window?.screen ?? NSScreen.main
         if let a = dragScreen?.visibleFrame, let win = window {
             o.x = min(max(o.x, a.minX), a.maxX - win.frame.width)
             o.y = min(max(o.y, a.minY - Behavior.feetOffsetConst), a.maxY - win.frame.height)   // 脚踩 Dock 顶

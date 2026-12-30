@@ -60,11 +60,6 @@ impl Brain {
         self.emit(Command::TrackWindow { id: None });
     }
 
-    /// 只清栖窗状态、继续跟踪(走动时还要靠 `World::perched_rect` 判断窗口在不在)
-    pub(crate) fn clear_perch_keep_tracking(&mut self) {
-        self.perch = None;
-    }
-
     pub(crate) fn perch_tick(&mut self) {
         if self.moving.is_some() {
             return;
@@ -77,7 +72,7 @@ impl Brain {
             return;
         }
         if let Some(p) = self.perch.as_mut() {
-            p.next_check = self.t + PERCH_CHECK_MS;
+            p.next_check = self.t.saturating_add(PERCH_CHECK_MS);
         }
         self.check_perch();
     }
@@ -85,6 +80,16 @@ impl Brain {
     pub(crate) fn check_perch(&mut self) {
         let bird = self.pos;
         let tracked = self.world.perched_rect;
+
+        // The visiting bird is flying towards a fixed spot. If the supporting
+        // window goes away, stay there on a branch instead of chasing the window.
+        if self.t < self.guest_until {
+            if self.perch.as_ref().is_some_and(|p| tracked != Some(p.last_rect)) {
+                self.leave_perch();
+                self.branch_if_needed(bird);
+            }
+            return;
+        }
 
         // 窗口没了:连续 3 次才飞(单次可能是枚举抖动)
         let Some(rect) = tracked else {

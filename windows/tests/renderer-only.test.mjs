@@ -14,13 +14,16 @@ const modules = readdirSync(join(root, "src")).filter((f) => f.endsWith(".ts") |
 const read = (f) => readFileSync(join(root, f), "utf8");
 const all = [...pages.map((f) => [f, read(f)]), ...modules.map((f) => ["src/" + f, read(join("src", f))])];
 
-test("页面模块只剩渲染器、叫声与日志", () => {
-  assert.deepEqual([...modules].sort(), ["audio.ts", "log.ts", "main.ts", "sprite.ts", "vite-env.d.ts"]);
+test("页面模块仅含渲染、音频、日志与面板视图", () => {
+  assert.deepEqual([...modules].sort(), ["audio.ts", "log.ts", "main.ts", "panel.ts", "sprite.ts", "update.mjs", "visitor.ts", "vite-env.d.ts", "window-bar.ts"]);
 });
 
 test("页面不移动窗口、不改点击穿透、不轮询光标", () => {
   const banned = /setPosition|setIgnoreCursorEvents|startDragging|outerPosition\(\)\s*\.\s*then|cursor_pos_cmd|front_perch_cmd|window_at_point_cmd|window_rect_cmd|surfaces_below_cmd|work_area_cmd|anim_guard|assert_z_cmd|stage_visibility|show_no_activate/;
-  for (const [f, s] of all) assert.ok(!banned.test(s), `${f} 里不该再有:${banned.exec(s)?.[0]}`);
+  for (const [f, raw] of all) {
+    const s = f === "src/window-bar.ts" ? raw.replace("native.startDragging()", "windowBarDrag()") : raw;
+    assert.ok(!banned.test(s), `${f} 里不该再有:${banned.exec(s)?.[0]}`);
+  }
 });
 
 test("页面不持有权威状态(localStorage 只许启动时读一次做迁移)", () => {

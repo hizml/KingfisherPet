@@ -14,8 +14,9 @@ final class Effect {
         let rect = NSRect(x: point.x - size.width / 2,
                           y: point.y - size.height / 2,
                           width: size.width, height: size.height)
+        // point 已是全局坐标，不能再叠加副屏原点。
         let w = NSWindow(contentRect: rect, styleMask: .borderless,
-                         backing: .buffered, defer: false, screen: screen)
+                         backing: .buffered, defer: false)
         w.isOpaque = false
         w.backgroundColor = .clear
         w.hasShadow = false
@@ -81,65 +82,79 @@ enum Effects {
         SpriteLibrary.shared.themedImage(name)
     }
 
-    /// 当前太阳特效实例(同时只允许 1 个,防止堆积卡死)
-    private static var sunEffectInstance: Effect?
+    // 同一只鸟只需要一片天气。Effect.active 负责生命周期，换动作时不能留下
+    // 上一场的雨幕盖着抖水或让多次点按的粒子相互叠加。
+    private static weak var weather: Effect?
+    private static var weatherPose: KFCore.Anim?
+
+    private static func present(_ effect: Effect, during pose: KFCore.Anim) {
+        weather?.dismiss()
+        weather = effect
+        weatherPose = pose
+    }
+
+    static func poseChanged(to pose: KFCore.Anim) {
+        if pose != weatherPose { weather?.dismiss() }
+    }
 
     /// 清场:撤掉所有短命特效(太阳/水花/zzz/音符等)。唤醒后调用。
-    static func clearAll() { Effect.dismissAll(); sunEffectInstance = nil }
+    static func clearAll() { Effect.dismissAll(); dismissZzz() }
 
-    /// 水花:在 point(屏幕坐标)处溅起白色水滴 + 涟漪
-    static func splash(at point: CGPoint, on screen: NSScreen?) {
-        let size = CGSize(width: 160, height: 160)
-        let e = Effect(centeredAt: point, size: size, on: screen) { v in
-            guard let layer = v.layer else { return }
-            let c = CGPoint(x: size.width / 2, y: size.height / 2)
-
-            // 涟漪(空心圆环放大淡出)—— 主题贴图
+    /// 入水与返落都锚定同一片水。使用已有水面小窗，保留可见的前景水花。
+    static func splash(in layer: CALayer, at c: CGPoint) {
+        guard let ringImage = effectImage("splash_ring"), let dropImage = effectImage("splash_drop") else { return }
+        func ripple(_ point: CGPoint, width: CGFloat, delay: Double, duration: Double) {
             let ring = CALayer()
-            ring.bounds = CGRect(x: 0, y: 0, width: 30, height: 30)
-            ring.position = c
-            ring.contents = effectImage("splash_ring")
-            ring.contentsGravity = .resize
-            let rs = CABasicAnimation(keyPath: "transform.scale")
-            rs.fromValue = 0.3; rs.toValue = 3.2; rs.duration = sp(0.55)
-            let ro = CABasicAnimation(keyPath: "opacity")
-            ro.fromValue = 0.9; ro.toValue = 0; ro.duration = sp(0.55)
+            ring.bounds = CGRect(x: 0, y: 0, width: width, height: width * 0.34)
+            ring.position = point
+            ring.contents = ringImage
             ring.opacity = 0
-            ring.add(rs, forKey: "s"); ring.add(ro, forKey: "o")
             layer.addSublayer(ring)
-
-            // 水滴:向上四散再落下
-            let n = 9
-            for i in 0..<n {
-                let frac = CGFloat(i) / CGFloat(n - 1)
-                let ang = (.pi * 0.15) + frac * (.pi * 0.7)   // 向上扇形
-                let dist: CGFloat = 46
-                let dx = cos(ang) * dist
-                let drop = CALayer()
-                let ds: CGFloat = 8
-                drop.bounds = CGRect(x: 0, y: 0, width: ds, height: ds)
-                drop.position = c
-                drop.contents = effectImage("splash_drop")
-                drop.contentsGravity = .resize
-
-                let peak = CGPoint(x: c.x + dx, y: c.y - dist * 0.95)
-                let end  = CGPoint(x: c.x + dx * 1.25, y: c.y + 22)
-                let pos = CAKeyframeAnimation(keyPath: "position")
-                pos.values = [c, peak, end]
-                pos.keyTimes = [0, 0.45, 1]
-                pos.duration = sp(0.6)
-                pos.timingFunctions = [
-                    CAMediaTimingFunction(name: .easeOut),
-                    CAMediaTimingFunction(name: .easeIn)
-                ]
-                let op = CABasicAnimation(keyPath: "opacity")
-                op.fromValue = 1; op.toValue = 0; op.duration = sp(0.6)
-                drop.opacity = 0
-                drop.add(pos, forKey: "p"); drop.add(op, forKey: "o")
-                layer.addSublayer(drop)
-            }
+            let size = CABasicAnimation(keyPath: "transform.scale")
+            size.fromValue = 0.15
+            size.toValue = 1
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0.95
+            fade.toValue = 0
+            size.duration = sp(duration)
+            fade.duration = size.duration
+            let group = CAAnimationGroup()
+            group.animations = [size, fade]
+            group.beginTime = ring.convertTime(CACurrentMediaTime(), from: nil) + sp(delay)
+            group.duration = size.duration
+            ring.add(group, forKey: "ripple")
         }
-        e.close(after: sp(0.7))
+        ripple(c, width: 144, delay: 0, duration: 0.78)
+        ripple(c, width: 121, delay: 0.16, duration: 0.88)
+        for i in 0..<11 {
+            let angle = CGFloat.pi * (0.09 + CGFloat(i) * 0.082)
+            let dx = 65 * cos(angle)
+            let height = sin(angle) * CGFloat(51 + i%4 * 7) * 0.62
+            let fall = 0.38 + Double(height)*0.004
+            let side: CGFloat = 6 + CGFloat(i%4) * 1.6
+            let drop = CALayer()
+            drop.bounds = CGRect(x: 0, y: 0, width: side, height: side*1.14)
+            drop.position = c
+            drop.contents = dropImage
+            drop.opacity = 0
+            layer.addSublayer(drop)
+            let path = CAKeyframeAnimation(keyPath: "position")
+            path.values = (0...16).map { j -> CGPoint in
+                let t = CGFloat(j)/16
+                return CGPoint(x: c.x + dx*t, y: c.y + 4*height*t*(1-t))
+            }
+            let spin = CABasicAnimation(keyPath: "transform.rotation")
+            spin.fromValue = -dx*0.022
+            spin.toValue = dx*0.022
+            let fade = CAKeyframeAnimation(keyPath: "opacity")
+            fade.values = [1, 1, 0]
+            fade.keyTimes = [0, 0.92, 1]
+            for animation in [path, spin, fade] {
+                animation.duration = sp(fall)
+                drop.add(animation, forKey: animation.keyPath)
+            }
+            ripple(CGPoint(x: c.x + dx, y: c.y), width: 18, delay: fall, duration: 0.25)
+        }
     }
 
     /// 抖水水珠:鸟身周围一圈小水滴向外甩出淡出(shake 序列配套,复用 splash_drop 贴图)
@@ -181,20 +196,19 @@ enum Effects {
         let e = Effect(centeredAt: CGPoint(x: point.x, y: point.y + size.height / 2 - 60),
                        size: size, on: screen, level: .floating) { v in
             guard let layer = v.layer else { return }
-            let tint = ThemeColors.shared.cgColor("crack_light",
-                                                  fallback: NSColor(calibratedWhite: 0.65, alpha: 0.55))
-            for _ in 0..<26 {
+            let drop = effectImage("rain")
+            for _ in 0..<27 {
                 let r = CALayer()
-                r.bounds = CGRect(x: 0, y: 0, width: 2, height: 16)
-                r.cornerRadius = 1
-                r.backgroundColor = tint
+                r.bounds = CGRect(x:0, y:0, width:6, height:.random(in:14...21))
+                r.contents = drop
+                r.setAffineTransform(CGAffineTransform(rotationAngle: -0.16))
                 r.position = CGPoint(x: CGFloat.random(in: 6..<size.width - 6),
                                      y: CGFloat.random(in: 40..<size.height))
                 let fall = CABasicAnimation(keyPath: "position.y")
                 fall.fromValue = r.position.y
                 fall.toValue = -20
                 fall.duration = sp(Double.random(in: 0.5...0.8))
-                fall.repeatCount = 12
+                fall.repeatCount = .infinity  // 高倍速下也持续下雨，直至环境窗口收起
                 r.add(fall, forKey: "fall")
                 let op = CABasicAnimation(keyPath: "opacity")
                 op.fromValue = 0.0; op.toValue = 0.7
@@ -203,7 +217,8 @@ enum Effects {
                 layer.addSublayer(r)
             }
         }
-        e.close(after: 6.0)
+        present(e, during: .hide)
+        e.close(after: sp(6.0))
         // active 登记 init 已做(评审 M9:双重 append 计数虚高一倍)
     }
 
@@ -212,8 +227,10 @@ enum Effects {
         let font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         let tw = (text as NSString).size(withAttributes: [.font: font]).width + 24
         let e = Effect(centeredAt: CGPoint(x: point.x, y: point.y + 26), size: CGSize(width: tw, height: 36), on: screen) { v in
-            v.layer?.cornerRadius = 10
-            v.layer?.backgroundColor = NSColor(calibratedWhite: 0.15, alpha: 0.88).cgColor
+            v.layer?.cornerRadius = 17
+            v.layer?.borderWidth = 1
+            v.layer?.borderColor = NSColor(calibratedRed: 0.69, green: 0.89, blue: 0.8, alpha: 0.9).cgColor
+            v.layer?.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.27, blue: 0.29, alpha: 0.96).cgColor
             let label = NSTextField(labelWithString: text)
             label.font = font
             label.textColor = .white
@@ -255,7 +272,7 @@ enum Effects {
                 layer.addSublayer(t)
             }
         }
-        e.close(after: sp(1.6))
+        e.close(after: sp(1.78))
     }
 
     /// 睡眠 zzz(池化窗口):打盹每 0.9s 一个 z,原来每 tick 新建 NSWindow——
@@ -263,12 +280,16 @@ enum Effects {
     /// 改为一个常驻复用窗口:每次只重建动画层,空闲 3s 自动 orderOut(窗口保留复用)。
     private static let zzzSize = CGSize(width: 90, height: 130)
     private static var zzzWin: NSWindow?
+    static var sceneZzzWindow: NSWindow? { PetRun.isIsolated ? zzzWin : nil }
     private static var zzzLastAt: CFTimeInterval = 0
     private static var zzzIdleTimer: Timer?
 
     /// 立即收掉打盹气泡(醒来的语义):不再等动画飘完+3s 空闲。
     /// 此前睡醒回 idle(睁眼)后最后一颗 z 还要飘 ~2s,被看成"睁眼睡觉"(老板实锤)。
     static func dismissZzz() {
+        zzzIdleTimer?.invalidate()
+        zzzIdleTimer = nil
+        zzzWin?.contentView?.layer?.sublayers = nil
         zzzWin?.orderOut(nil)
     }
 
@@ -281,7 +302,7 @@ enum Effects {
         } else {
             w = NSWindow(contentRect: NSRect(x: point.x - size.width / 2, y: point.y,
                                              width: size.width, height: size.height),
-                         styleMask: .borderless, backing: .buffered, defer: false, screen: screen)
+                         styleMask: .borderless, backing: .buffered, defer: false)
             w.isOpaque = false
             w.backgroundColor = .clear
             w.hasShadow = false
@@ -339,9 +360,6 @@ enum Effects {
 
     /// 日光浴的太阳:在 point 处一个旋转光芒 + 脉冲的太阳盘,持续 duration 秒
     static func sun(at point: CGPoint, on screen: NSScreen?, duration: TimeInterval) {
-        // 硬上限:同时只允许 1 个太阳(防止睡眠唤醒等场景堆积几十个卡死)
-        Effect.active.removeAll { $0 === sunEffectInstance }
-        sunEffectInstance?.dismiss()
         let size = CGSize(width: 120, height: 120)
         let e = Effect(centeredAt: point, size: size, on: screen, level: .statusBar) { v in
             guard let layer = v.layer else { return }
@@ -385,7 +403,7 @@ enum Effects {
 
             layer.addSublayer(container)
         }
-        sunEffectInstance = e
+        present(e, during: .sun)
         e.close(after: sp(duration))
     }
 
@@ -397,12 +415,11 @@ static func mood(_ symbol: String, above point: CGPoint, on screen: NSScreen?) {
         let p = CGPoint(x: point.x + CGFloat(i - 1) * 22, y: point.y)
         let e = Effect(centeredAt: p, size: size, on: screen, level: .floating) { v in
             guard let layer = v.layer else { return }
-            let t = CATextLayer()
-            t.string = symbol
-            t.fontSize = 26
-            t.alignmentMode = .center
-            t.contentsScale = v.window?.backingScaleFactor ?? 2
-            t.frame = v.bounds
+            let t = CALayer()
+            t.contents = effectImage(symbol.hasPrefix("❄") ? "snowflake" : "anger")
+            t.bounds = CGRect(x:0, y:0, width:32, height:32)
+            t.position = CGPoint(x:55, y:34)
+            t.opacity = 0
             let now = CACurrentMediaTime()
             let rise = CABasicAnimation(keyPath: "position.y")
             rise.fromValue = 34; rise.toValue = 74
@@ -419,7 +436,7 @@ static func mood(_ symbol: String, above point: CGPoint, on screen: NSScreen?) {
             t.add(op, forKey: "o")
             layer.addSublayer(t)
         }
-        e.close(after: 2.6 + Double(i) * 0.5)
+        e.close(after: sp(1.8 + Double(i) * 0.5))
         // active 登记 init 已做(评审 M9:双重 append 计数虚高一倍)
     }
 }
@@ -430,20 +447,19 @@ static func snow(above point: CGPoint, on screen: NSScreen?) {
     let e = Effect(centeredAt: CGPoint(x: point.x, y: point.y + size.height / 2 - 60),
                    size: size, on: screen, level: .floating) { v in
         guard let layer = v.layer else { return }
-        let tint = ThemeColors.shared.cgColor("crack_light",
-                                              fallback: NSColor(calibratedWhite: 0.92, alpha: 0.85))
+        let snowflake = effectImage("snowflake")
         for _ in 0..<24 {
             let r = CALayer()
-            r.bounds = CGRect(x: 0, y: 0, width: 5, height: 5)
-            r.cornerRadius = 2.5
-            r.backgroundColor = tint
+            let side = CGFloat.random(in:8...16)
+            r.bounds = CGRect(x:0, y:0, width:side, height:side)
+            r.contents = snowflake
             let x0 = CGFloat.random(in: 8..<size.width - 8)
             r.position = CGPoint(x: x0, y: CGFloat.random(in: 40..<size.height))
             let fall = CABasicAnimation(keyPath: "position.y")
             fall.fromValue = r.position.y
             fall.toValue = -16
             fall.duration = sp(Double.random(in: 2.2...3.4))   // 雪比雨慢得多
-            fall.repeatCount = 3
+            fall.repeatCount = .infinity
             r.add(fall, forKey: "fall")
             let sway = CABasicAnimation(keyPath: "position.x")
             sway.fromValue = x0 - 14
@@ -455,7 +471,8 @@ static func snow(above point: CGPoint, on screen: NSScreen?) {
             layer.addSublayer(r)
         }
     }
-    e.close(after: 7.0)
+    present(e, during: .shiver)
+    e.close(after: sp(7.0))
     // active 登记 init 已做(评审 M9:双重 append 计数虚高一倍)
 }
 }

@@ -7,7 +7,7 @@ import Foundation
 /// 纪律(硬约束,docs/history/PLAN-v1.5.0-batch1.md):
 /// - 默认关;开启后才发首个网络请求(明示网络行为,设置界面文案写明)
 /// - 失败/断网/key 无效(和风非 200)一律静默降级 = 无系数:不弹窗、不重试轰炸,
-///   等下个 30min 周期自然重试;状态只在设置界面/托盘菜单标注(状态可见)
+///   失败后 5 分钟重试;状态只在设置界面/托盘菜单标注(状态可见)
 /// - 纯映射(码表 / 档位 / 权重 / Host 清洗)在 kf-core(Rust),两端共用同一份;本文件只管抓请求与状态行
 public final class WeatherService {
 
@@ -35,6 +35,12 @@ public final class WeatherService {
     public var alertActive: Bool { !alerts.isEmpty }
 
     private var timer: Timer?
+    private var request: URLSessionDataTask?
+    private var generation = UUID()
+    package typealias Fetch = (URLRequest, @escaping ([String: Any]?) -> Void) -> URLSessionDataTask?
+    private let fetch: Fetch
+    package init(fetch: Fetch? = nil) { self.fetch = fetch ?? Self.fetchJSON }
+    package var secondsUntilRefresh: TimeInterval? { timer?.fireDate.timeIntervalSinceNow }
     private let refreshInterval: TimeInterval = 30 * 60   // 30 分钟(成功周期)
     private let retryInterval: TimeInterval = 5 * 60      // 失败 5 分钟重试(v1.7.13 承诺过、此前只有一行死变量)
     /// 城市解析缓存(键=源+城市):城市不变不重查 geo——此前每 30 分钟对同一城市名
@@ -47,22 +53,27 @@ public final class WeatherService {
     /// 周期调度:成功 30 分钟,失败 5 分钟(VPN 断了/Key 修好尽快自愈,不干等下个 30 分钟周期)
     private func scheduleNext(_ interval: TimeInterval) {
         timer?.invalidate()
-        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
             self?.refresh()
         }
         RunLoop.main.add(t, forMode: .common)   // 菜单持续打开期间不暂停(与其余服务同口径)
         timer = t
     }
 
-    func start() {
+    package func start() {
         stop()
         status = .ok
-        refresh()   // 开启即发首个请求
-        scheduleNext(refreshInterval)
+        updateMenuItem()
+        NotificationCenter.default.post(name: Self.didUpdate, object: nil)
+        refresh()   // 成功或失败后才安排下一次，避免覆盖同步返回的错误重试。
         kfLog("weather: 启动(源=\(Settings.shared.weatherProvider) 城市=\(Settings.shared.weatherCity.isEmpty ? "北京" : Settings.shared.weatherCity))")
     }
 
-    func stop() {
+    package func stop() {
+        generation = UUID()
+        request?.cancel()
+        request = nil
+        lastFail = ""
         timer?.invalidate(); timer = nil
         let had = (now != nil || !alerts.isEmpty || status != .off)
         now = nil
@@ -83,6 +94,10 @@ public final class WeatherService {
     // MARK: - 刷新链(全部静默:任何失败只降级不弹窗)
 
     private func refresh() {
+        guard status != .off else { return }
+        timer?.invalidate()
+        timer = nil
+        generation = UUID()
         let s = Settings.shared
         if s.weatherProvider == "qweather" {
             refreshQWeather()
@@ -106,12 +121,26 @@ public final class WeatherService {
 
     private func succeed(now: WeatherNow, alerts: [WeatherAlert]) {
         self.now = now
+        lastFail = ""
         self.alerts = alerts
         status = .ok
         scheduleNext(refreshInterval)
         updateMenuItem()
         kfLog("weather: ok \(now.raw) 预警=\(alerts.count)")
         NotificationCenter.default.post(name: Self.didUpdate, object: nil)
+    }
+
+    // Reject booleans, fractional condition codes and non-finite coordinates.
+    private static func number(_ value: Any?) -> Double? {
+        if let v = value as? NSNumber, CFGetTypeID(v) != CFBooleanGetTypeID(), v.doubleValue.isFinite {
+            return v.doubleValue
+        }
+        guard let s = value as? String, let n = Double(s), n.isFinite else { return nil }
+        return n
+    }
+
+    private static func integer(_ value: Any?) -> Int? {
+        number(value).flatMap { Int(exactly: $0) }
     }
 
     // MARK: - Open-Meteo(默认源,免 key)
@@ -126,13 +155,13 @@ public final class WeatherService {
                 URLQueryItem(name: "windspeed_unit", value: "ms"),   // 评审 A5:默认 kmh,阈值 10.8 是 m/s——不加此参微风就进 wind 档
                 URLQueryItem(name: "timezone", value: "auto"),
             ]
-            Self.getJSON(comp.url!) { obj in
+            self.getJSON(comp.url!) { obj in
                 guard let cur = obj?["current"] as? [String: Any],
-                      let code = (cur["weather_code"] as? NSNumber)?.intValue else {
+                      let code = Self.integer(cur["weather_code"]) else {
                     self.fail("open-meteo 响应缺 current/weather_code"); return
                 }
-                let temp = (cur["temperature_2m"] as? NSNumber)?.doubleValue
-                let wind = (cur["wind_speed_10m"] as? NSNumber)?.doubleValue ?? 0
+                let temp = Self.number(cur["temperature_2m"])
+                let wind = Self.number(cur["wind_speed_10m"]) ?? 0
                 let main = Self.mainFromOpenMeteo(code: code, windSpeed: wind)
                 guard let main else { self.fail("open-meteo 未知码 \(code)"); return }
                 let (hot, cold) = Self.tempFlags(tempC: temp)
@@ -154,7 +183,7 @@ public final class WeatherService {
     private func refreshQWeather() {
         let key = Settings.shared.weatherKey.filter { !$0.isWhitespace }   // 与 locate 同口径(此前仅 trim 首尾,中间粘空格两路径判定不一)
         guard !key.isEmpty else { fail("和风未填 Key"); return }
-        let host = qweatherHost()
+        guard let host = Self.sanitizedHost(qweatherHost()) else { fail("和风 Host 无效"); return }
         locate { [weak self] lat, lon in
             guard let self else { return }
             let loc = String(format: "%.2f,%.2f", lon, lat)   // 和风 location = 经,纬
@@ -162,18 +191,20 @@ public final class WeatherService {
             guard let nowReq = Self.qwURL(host: host, path: "/v7/weather/now", loc: loc, key: key) else {
                 self.fail("和风 Host 无效(\(host))"); return
             }
-            Self.getJSON(nowReq) { wobj in
-                guard let wobj, (wobj["code"] as? String) == "200",
+            self.getJSON(nowReq) { wobj in
+                guard let wobj, Self.integer(wobj["code"]) == 200,
                       let n = wobj["now"] as? [String: Any],
                       // 新版 API 把 now.code 换成了 icon(同码表);老版两者都有
-                      let codeStr = (n["code"] as? String) ?? (n["icon"] as? String), let code = Int(codeStr) else {
+                      let code = Self.integer(n["icon"]) ?? Self.integer(n["code"]) else {
                     self.fail("和风天气不可用(code/key)"); return
                 }
-                let temp = (n["temp"] as? String).flatMap(Double.init)
-                let windScale = (n["windScale"] as? String).flatMap { Int($0) } ?? 0
+                let temp = Self.number(n["temp"])
+                let windScale = Self.integer(n["windScale"]) ?? 0
                 let main = Self.mainFromQWeather(code: code, windScale: windScale)
                 guard let main else { self.fail("和风未知码 \(code)"); return }
-                let (hot, cold) = Self.tempFlags(tempC: temp)
+                let flags = Self.tempFlags(tempC: temp)
+                let hot = code == 900 || (code != 901 && flags.hot)
+                let cold = code == 901 || (code != 900 && flags.cold)
                 guard let warnReq = Self.qwURL(host: host, path: "/v7/warning/now", loc: loc, key: key) else {
                     self.succeed(now: WeatherNow(main: main, hot: hot, cold: cold,
                                                  tempC: temp,
@@ -181,16 +212,18 @@ public final class WeatherService {
                                  alerts: [])   // 预警 URL 构不出:预警置空,天气照常
                     return
                 }
-                Self.getJSON(warnReq) { aobj in
+                self.getJSON(warnReq) { aobj in
                     // 预警查询失败不拖垮天气本身:预警置空、天气照常
                     var alerts: [WeatherAlert] = []
-                    if let aobj, (aobj["code"] as? String) == "200",
+                    if let aobj, Self.integer(aobj["code"]) == 200,
                        let list = aobj["warning"] as? [[String: Any]] {
+                        var seen = Set<String>()
                         alerts = list.compactMap { w in
-                            guard let id = w["id"] as? String else { return nil }
+                            guard let id = w["id"] as? String, !id.isEmpty, w["status"] as? String != "cancel",
+                                  seen.insert(id).inserted else { return nil }
                             return WeatherAlert(id: id,
                                                 type: (w["typeName"] as? String) ?? "",
-                                                level: (w["level"] as? String) ?? "")
+                                                level: (w["level"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (w["severityColor"] as? String) ?? "")
                         }
                     }
                     self.succeed(now: WeatherNow(main: main, hot: hot, cold: cold,
@@ -204,7 +237,7 @@ public final class WeatherService {
 
     /// host 清洗(评审 A4):剥误粘的协议前缀/空白;清洗后仍非法返回 nil → 调用方静默降级
     public static func sanitizedHost(_ raw: String) -> String? {
-        KFCore.sanitizedHost(raw)
+        KFCore.sanitizedHost(raw.lowercased())
     }
 
     /// 和风新版 API(2025+,专属 *.qweatherapi.com):X-QW-Api-Key Header 鉴权(老板实测实锤)
@@ -213,7 +246,8 @@ public final class WeatherService {
         guard let host = sanitizedHost(rawHost),
               var comp = URLComponents(string: "https://\(host)\(path)") else { return nil }   // 评审 A4:用户输入不配强解包
         comp.queryItems = [URLQueryItem(name: "location", value: loc)]
-        var req = URLRequest(url: comp.url!)
+        guard let url = comp.url else { return nil }
+        var req = URLRequest(url: url)
         req.timeoutInterval = 12
         if qwIsNewAPI(host) {
             req.setValue(key, forHTTPHeaderField: "X-QW-Api-Key")   // 新版:Header 鉴权
@@ -228,7 +262,8 @@ public final class WeatherService {
     // ipapi 限流单点 + 代理用户出口在节点所在地,定位出来必是错的)
 
     private func locate(done: @escaping (Double, Double) -> Void) {
-        let city = Settings.shared.weatherCity.trimmingCharacters(in: .whitespaces)
+        let input = Settings.shared.weatherCity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let city = input.isEmpty ? "北京" : input
         if let geo = cityGeo, geo.city == city, geo.provider == Settings.shared.weatherProvider {
             done(geo.lat, geo.lon)
             return
@@ -250,11 +285,12 @@ public final class WeatherService {
                 geoReq = comp?.url.map { var r = URLRequest(url: $0); r.timeoutInterval = 12; return r }
             }
             guard let geoReq else { self.fail("和风 Host 无效"); return }
-            Self.getJSON(geoReq) { obj in
+            self.getJSON(geoReq) { obj in
                 guard let obj,
                       let first = (obj["location"] as? [[String: Any]])?.first,
-                      let lat = Double(first["lat"] as? String ?? ""),
-                      let lon = Double(first["lon"] as? String ?? "") else {
+                      Self.integer(obj["code"]) == 200,
+                      let lat = Self.number(first["lat"]), abs(lat) <= 90,
+                      let lon = Self.number(first["lon"]), abs(lon) <= 180 else {
                     self.fail("和风城市查找失败(名字/Key)"); return
                 }
                 self.rememberCity(provider: "qweather", city: city, lat: lat, lon: lon, first: first)
@@ -266,11 +302,11 @@ public final class WeatherService {
                                URLQueryItem(name: "count", value: "1"),
                                URLQueryItem(name: "language", value: "zh"),
                                URLQueryItem(name: "format", value: "json")]
-            Self.getJSON(comp.url!) { obj in
+            self.getJSON(comp.url!) { obj in
                 guard let obj,
                       let first = (obj["results"] as? [[String: Any]])?.first,
-                      let lat = (first["latitude"] as? NSNumber)?.doubleValue,
-                      let lon = (first["longitude"] as? NSNumber)?.doubleValue else {
+                      let lat = Self.number(first["latitude"]), abs(lat) <= 90,
+                      let lon = Self.number(first["longitude"]), abs(lon) <= 180 else {
                     self.fail("Open-Meteo 城市查找失败(名字?)"); return
                 }
                 self.rememberCity(provider: "open-meteo", city: city, lat: lat, lon: lon, first: first)
@@ -288,21 +324,47 @@ public final class WeatherService {
     }
 
     /// 统一 GET → JSON(回调恒主线程;失败 obj=nil)
-    private static func getJSON(_ url: URL, done: @escaping ([String: Any]?) -> Void) {
+    private func getJSON(_ url: URL, done: @escaping ([String: Any]?) -> Void) {
         var req = URLRequest(url: url); req.timeoutInterval = 12
         getJSON(req, done: done)
     }
 
-    private static func getJSON(_ request: URLRequest, done: @escaping ([String: Any]?) -> Void) {
-        URLSession.shared.dataTask(with: request) { data, resp, err in
-            var obj: [String: Any]?
-            if let data, (resp as? HTTPURLResponse)?.statusCode == 200 || resp == nil,
-               let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                obj = parsed
+    private func getJSON(_ req: URLRequest, done: @escaping ([String: Any]?) -> Void) {
+        // Cancellation can race with a callback already queued on main. Check the
+        // generation before every stage, including geocoding and alerts.
+        let id = generation
+        request = fetch(req) { [weak self] obj in
+            guard let self, self.generation == id, self.status != .off else { return }
+            self.request = nil
+            done(obj)
+        }
+    }
+
+    // Weather responses need neither shared cookies nor a persistent URL cache.
+    // Do not forward credentials to a redirect target, even for a legacy host.
+    private final class DirectOnly: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+    private static let session = URLSession(configuration: .ephemeral, delegate: DirectOnly(), delegateQueue: nil)
+
+    private static func fetchJSON(_ request: URLRequest, done: @escaping ([String: Any]?) -> Void) -> URLSessionDataTask? {
+        let task = session.dataTask(with: request) { data, resp, err in
+            let result: [String: Any]?
+            if let data, err == nil, (resp as? HTTPURLResponse)?.statusCode == 200 {
+                result = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            } else { result = nil }
+            if result == nil && (err as? URLError)?.code != .cancelled {
+                // Only log the host. Older weather services put the key in the query string.
+                kfLog("weather: 请求失败 \(request.url?.host ?? "?")")
             }
-            if obj == nil { kfLog("weather: 请求失败 \(request.url?.host ?? "?") \(err.map(String.init(describing:)) ?? "非200")") }
-            DispatchQueue.main.async { done(obj) }
-        }.resume()
+            DispatchQueue.main.async { done(result) }
+        }
+        task.resume()
+        return task
     }
 
     // MARK: - 归一化(纯函数。实现与码表都在 kf-core,下面的注释保留对映射规则的说明)
@@ -364,7 +426,7 @@ public final class WeatherService {
                 if let t = n.tempC { title += String(format: " · %.0f°", t) }
                 item.title = title
             } else {
-                item.title = Language.t("weather.unavailable")
+                item.title = Language.current == "zh" ? "正在查询天气…" : "Checking weather…"
             }
         }
     }
@@ -411,7 +473,12 @@ public struct WeatherAlert {
     public let level: String      // 白/蓝/黄/橙/红
     /// 级别排序(红>橙>黄>蓝>白;未知 0)
     var rank: Int {
-        switch level {
+        switch level.lowercased() {
+        case "red": return 5
+        case "orange": return 4
+        case "yellow": return 3
+        case "blue": return 2
+        case "white": return 1
         case let l where l.contains("红"): return 5
         case let l where l.contains("橙"): return 4
         case let l where l.contains("黄"): return 3

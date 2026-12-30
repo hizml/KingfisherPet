@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Foundation
+import ImageIO
 
 /// sprites.json 结构
 struct SpriteManifest: Codable {
@@ -8,247 +9,247 @@ struct SpriteManifest: Codable {
     let sequences: [String: [String]]
 }
 
-/// 单帧:图像 + 命中检测用的 alpha 缓冲
+/// 只保留显示用位图及对应的命中缓冲。菜单小图和访客也用这同一份位图。
 struct PetFrame {
-    let image: NSImage
     let cgImage: CGImage
-    let alpha: [UInt8]      // 行优先,顶行在前,长度 = w*h
-    let w: Int
-    let h: Int
+    let alpha: [UInt8]     // 顶行在前
+    var w: Int { cgImage.width }
+    var h: Int { cgImage.height }
+    var byteCount: Int { cgImage.bytesPerRow * h + alpha.count }
 }
 
-/// 全局 sprite 资源库(启动时一次性加载;切换主题时 reload)
-/// 资源按主题分目录打包:Contents/Resources/Sprites/<theme>/{*.png, sprites.json}。
+/// 清单按主题读取，贴图按需解码。访客和本机共用同一个有上限的缓存。
 final public class SpriteLibrary {
     static let shared = SpriteLibrary()
+    package static let defaultTheme = "fluff"
+    package static let themes = [defaultTheme]
 
-    /// 所有可用主题 id(与 gen_sprites.py 的 THEME_NAMES 对应)。
-    static let themes: [(id: String, name: String)] = [
-        ("flat", "扁平卡通"),
-        ("clay", "粘土软陶"),
-        ("pixel", "像素风"),
-        ("neon", "霓虹"),
-        ("ink", "水墨国风"),
-        ("watercolor", "水彩手绘"),
-    ]
+    private struct FrameKey: Hashable {
+        let theme: String
+        let name: String
+    }
 
-    private(set) var frames: [String: PetFrame] = [:]
+    // 按最近使用顺序回收，常用的短循环可整段复用。长演出始终只留最近的一小段。
+    static let frameBudget = 16 * 1024 * 1024
+    static let frameLimit = 32  // 容纳完整 28 帧待机，避免每轮重复解码
+    private var frames: [FrameKey: PetFrame] = [:]
+    private var order: [FrameKey] = []
+    private(set) var cachedBytes = 0
+    var cachedCount: Int { frames.count }
+    private var missing: Set<FrameKey> = []
+    private var prefetching = false
+    private var manifests: [String: SpriteManifest] = [:]
     private(set) var manifest = SpriteManifest(fps: [:], sequences: [:])
-    private var peepPlayers: [AVAudioPlayer] = []
-    private(set) var currentTheme = "flat"
+    let currentTheme = SpriteLibrary.defaultTheme
+    var mishap:AVAudioPlayer?
+    var effectPlayer:AVAudioPlayer?
+    var lastEffect = ""
+    var soundToken:UUID?
+    var pendingSound:(()->Void)?
+    private var probeID:UUID?
 
-    var soundOn = true
+    var soundOn = true {
+        didSet { if !soundOn { pauseAllPeeps() } }
+    }
     /// 睡眠(锁屏/系统睡眠)期间临时禁声;不影响用户设置 soundOn。由 Behavior 在入睡/醒来时切换。
-    var mutedForSleep = false
-
-    /// 主题变化时回调(PetView/控制器重取帧、重置贴图)。可多个监听者。
-    private var themeObservers: [() -> Void] = []
-    func observeThemeChanged(_ block: @escaping () -> Void) {
-        themeObservers.append(block)
+    var mutedForSleep = false {
+        didSet { if mutedForSleep { pauseAllPeeps() } }
     }
 
     private init() {
-        loadTheme(currentTheme)
-        preparePeeps()
+        _ = loadTheme(Self.defaultTheme)
     }
 
-    // MARK: - 主题目录定位
-    /// 在 bundle 里定位主题子目录。优先子目录形式 Sprites/<theme>/;
-    /// 兼容旧的铺平形式(找不到子目录时,resourceName 直接在 Sprites/ 下找)。
     private func resourceURL(_ name: String, ext: String, theme: String) -> URL? {
-        // 子目录形式
-        if let url = Bundle.main.url(forResource: name, withExtension: ext,
-                                     subdirectory: "Sprites/\(theme)") {
-            return url
-        }
-        // 兜底:铺平形式(旧包/直接跑二进制时,资源可能在 Sprites/ 根或 bundle 根)
-        if let url = Bundle.main.url(forResource: name, withExtension: ext,
-                                     subdirectory: "Sprites") {
-            return url
-        }
-        return Bundle.main.url(forResource: name, withExtension: ext)
+        guard theme == Self.defaultTheme else { return nil }
+        return Bundle.main.url(forResource:name,withExtension:ext,subdirectory:"Sprites/fluff")
     }
 
     // MARK: - 加载主题
-    func loadTheme(_ theme: String) {
-        // 先加载成功再提交标志(评审 M11:此前先改 currentTheme,manifest 失败仅 print
-        // ——GUI 里不可见,且旧 manifest 配新主题=半加载残缺帧表、themedImage 全落空;
-        // 失败主题不提交 → reload 守卫不再挡住重试)
-        var decoded: SpriteManifest?
-        if let url = resourceURL("sprites", ext: "json", theme: theme),
-           let data = try? Data(contentsOf: url) {
-            decoded = try? JSONDecoder().decode(SpriteManifest.self, from: data)
+    private func readManifest(_ theme: String) -> SpriteManifest? {
+        if let m = manifests[theme] { return m }
+        guard Self.themes.contains(theme),
+              let url = resourceURL("sprites", ext: "json", theme: theme),
+              let data = try? Data(contentsOf: url),
+              let m = try? JSONDecoder().decode(SpriteManifest.self, from: data),
+              m.sequences["idle"]?.isEmpty == false,
+              m.sequences.values.allSatisfy({ !$0.isEmpty }),
+              m.fps.values.allSatisfy({ $0.isFinite && $0 > 0 && $0 <= 120 }) else {
+            kfLog("sprites: 主题 \(theme) 的清单缺失或损坏")
+            return nil
         }
-        guard let m = decoded else {
-            kfLog("sprites: 主题 \(theme) 的 sprites.json 缺失/损坏,保持 \(currentTheme)(状态可见,不静默)")
-            return
-        }
+        manifests[theme] = m
+        return m
+    }
+
+    private func loadTheme(_ theme: String) -> Bool {
+        guard let m = readManifest(theme),let first = m.sequences["idle"]?.first,
+              frame(FrameKey(theme:theme,name:first)) != nil else { return false }
         manifest = m
-        loadFrames(theme: theme)
-        currentTheme = theme
+        return true
     }
-
-    /// 切换主题:重载资源并通知监听者(不重新加载音效)
-    func reload(theme: String) {
-        guard theme != currentTheme else { return }
-        loadTheme(theme)
-        for o in themeObservers { o() }
-    }
-
-    private func loadFrames(theme: String) {
-        var names = Set<String>()
-        for seq in manifest.sequences.values { names.formUnion(seq) }
-        names.insert("idle_0") // 兜底
-
-        var newFrames: [String: PetFrame] = [:]
-        for name in names {
-            guard let url = resourceURL(name, ext: "png", theme: theme),
-                  let img = NSImage(contentsOf: url),
-                  let cg = cgImage(of: img) else {
-                kfLog("sprites: 缺少帧 \(name).png(主题 \(theme))")
-                continue
-            }
-            let (alpha, w, h, cleaned) = alphaBuffer(for: cg)
-            // 用清理后的位图渲染(窗口形状精确到可见像素),显示效果不变(alpha<16 本就不可见)
-            newFrames[name] = PetFrame(image: img, cgImage: cleaned ?? cg, alpha: alpha, w: w, h: h)
-        }
-        // 若整主题加载失败(newFrames 空),保留旧帧避免崩
-        if !newFrames.isEmpty {
-            frames = newFrames
-        }
-    }
-
-    func frame(_ name: String) -> PetFrame? { frames[name] }
     func sequence(_ state: String) -> [String]? { manifest.sequences[state] }
     func fps(_ state: String) -> Double { manifest.fps[state] ?? 8 }
+    var idleName: String { "idle_0" }  // 正常站姿。settle 是刚落地时的压腿帧。
 
-    /// 从当前主题目录加载单张贴图(阴影/树枝/特效/屎共用;评审待办:AssetLoader 统一——
-    /// 此前 Shadow/Branch/Effects/Poop 各写一份同构的 url+NSImage+cgImage 链)。
+    // A command starts one complete performance. Wait on its last pose for the
+    // next command, even when the frame count or the shell's refresh rate changes.
+    static let singlePassStates: Set<String> = [
+        "eat", "forage", "shake", "puff", "egg", "miss", "dive", "fly_fish", "peck"
+    ]
+    package static func restartsAnimation(from previous: String, to next: String) -> Bool {
+        previous != next || singlePassStates.contains(next)
+    }
+
+
+    package static func frameIndex(state: String, time: Double, fps: Double, count: Int) -> Int {
+        let index = time * fps
+        guard count > 0, index.isFinite, index >= 0, index < Double(Int.max) else { return 0 }
+        let phase = Int(index)
+        if singlePassStates.contains(state) { return min(phase, count - 1) }
+        // 起跳、落脚、合眼只做一次。以后只循环拍翅和呼吸，与两端命中表一致。
+        let intro: Int
+        switch (state, count) {
+        case ("fly", 14): intro = 4
+        case ("idle", 31), ("sleep", 13): intro = 3
+        default: intro = 0
+        }
+        return phase < intro ? phase : intro + (phase - intro) % (count - intro)
+    }
+
+    // Coordinates are top-down and half-open, just like the pixel buffer and the view.
+    package static func pixelIndex(x: Double, y: Double, width: Int, height: Int, facingRight: Bool) -> Int? {
+        guard x >= 0, x < 1, y >= 0, y < 1, width > 0, width <= 2048, height > 0, height <= 2048 else { return nil }
+        let column = Int(x * Double(width))
+        return Int(y * Double(height)) * width + (facingRight ? width - 1 - column : column)
+    }
+
+    /// 菜单栏与关于窗口使用待机首帧。
+    func portrait(theme: String, size: CGFloat) -> NSImage? {
+        guard readManifest(theme)?.sequences["idle"]?.contains(idleName) == true,
+              let f = frame(FrameKey(theme: theme, name: idleName)) else { return nil }
+        return NSImage(cgImage: f.cgImage, size: NSSize(width: size, height: size))
+    }
+
+    func frame(_ name: String, state: String = "") -> PetFrame? {
+        frame(FrameKey(theme: currentTheme, name: name))
+    }
+
+    private func frame(_ key: FrameKey) -> PetFrame? {
+        if let old = frames[key] {
+            // A visitor animating next to a resident must not displace every hot idle frame.
+            if order.last != key, let i=order.firstIndex(of:key) {
+                order.remove(at:i)
+                order.append(key)
+            }
+            return old
+        }
+        guard !missing.contains(key) else { return nil }
+        guard let url = resourceURL(key.name, ext: "png", theme: key.theme),
+              let f = Self.decode(url) else {
+            missing.insert(key)
+            kfLog("sprites: 缺少或无法解码 \(key.theme)/\(key.name).png")
+            return nil
+        }
+        store(f, for: key)
+        return f
+    }
+
+    private func store(_ f: PetFrame, for key: FrameKey) {
+        guard frames[key] == nil, f.byteCount <= Self.frameBudget else { return }
+        while cachedBytes + f.byteCount > Self.frameBudget || order.count >= Self.frameLimit {
+            if let old = frames.removeValue(forKey: order.removeFirst()) { cachedBytes -= old.byteCount }
+        }
+        frames[key] = f
+        order.append(key)
+        cachedBytes += f.byteCount
+    }
+
+    /// 每次换帧只提前解码下一张，不排队积压，也不让后台线程读写主线程的缓存。
+    func prefetch(_ name: String, state: String) {
+        guard !prefetching else { return }
+        let key = FrameKey(theme: currentTheme, name: name)
+        guard frames[key] == nil, !missing.contains(key),
+              let url = resourceURL(name, ext: "png", theme: key.theme) else { return }
+        prefetching = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let decoded = Self.decode(url)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.prefetching = false
+                if let decoded, self.currentTheme == key.theme {
+                    self.store(decoded, for: key)
+                }
+            }
+        }
+    }
+
+    /// 场景测试才逐帧验收，避免把按需加载的缓存数量当作资源数量。
+    func validateThemeFrames() -> (loaded: Int, total: Int) {
+        let names = Set(manifest.sequences.values.joined())
+        let loaded = names.reduce(0) { $0 + (frame($1) == nil ? 0 : 1) }
+        return (loaded, names.count)
+    }
+
     func themedImage(_ name: String) -> CGImage? {
-        guard let url = Bundle.main.url(forResource: name, withExtension: "png",
-                                        subdirectory: "Sprites/\(currentTheme)"),
-              let img = NSImage(contentsOf: url),
-              let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
-        return cg
+        guard let url = resourceURL(name, ext: "png", theme: currentTheme),
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
     }
 
-    // MARK: - 邻居皮肤(局域网串门:访客穿自己的皮肤来——老板令)
-    /// 只按需加载对方主题的 visitor_fly/idle/sing 三序列帧并缓存;不进主 frames/currentTheme 表
-    /// (主题未知/清单缺失/无访客帧 → 返回 nil,调用方回退本机皮肤,不静默半加载)
-    private var guestLibs: [String: (frames: [String: PetFrame], sequences: [String: [String]])] = [:]
-    func guestFrame(_ name: String, theme: String) -> PetFrame? { guestLib(theme)?.frames[name] }
-    func guestSequence(_ state: String, theme: String) -> [String]? { guestLib(theme)?.sequences[state] }
-    private func guestLib(_ theme: String) -> (frames: [String: PetFrame], sequences: [String: [String]])? {
-        guard LanBirds.guestThemeValid(theme) else { return nil }
-        if let cached = guestLibs[theme] { return cached }
-        guard let url = resourceURL("sprites", ext: "json", theme: theme),
-              let data = try? Data(contentsOf: url),
-              let m = try? JSONDecoder().decode(SpriteManifest.self, from: data) else {
-            kfLog("sprites: 邻居主题 \(theme) 清单加载失败,访客回退本机皮肤")
-            return nil
-        }
-        var seqs: [String: [String]] = [:]
-        var names = Set<String>()
-        for s in ["visitor_fly", "visitor_idle", "visitor_sing"] {
-            if let seq = m.sequences[s] { seqs[s] = seq; names.formUnion(seq) }
-        }
-        var fr: [String: PetFrame] = [:]
-        for name in names {
-            guard let url = resourceURL(name, ext: "png", theme: theme),
-                  let img = NSImage(contentsOf: url),
-                  let cg = cgImage(of: img) else { continue }
-            let (a, w, h, cleaned) = alphaBuffer(for: cg)
-            fr[name] = PetFrame(image: img, cgImage: cleaned ?? cg, alpha: a, w: w, h: h)
-        }
-        guard !fr.isEmpty else {
-            kfLog("sprites: 邻居主题 \(theme) 无访客帧,回退本机皮肤")
-            return nil
-        }
-        let lib = (fr, seqs)
-        guestLibs[theme] = lib
-        return lib
+    // Remote peers from an older version never select a local file or directory.
+    func visitorTheme(_ id: String?) -> String? { currentTheme }
+    func visitorImage(_ state: String,time: Double,theme: String? = nil) -> CGImage? {
+        guard let seq = sequence(state), !seq.isEmpty else { return nil }
+        let idx = Self.frameIndex(state:state,time:time,fps:fps(state),count:seq.count)
+        return frame(seq[idx])?.cgImage
     }
 
-    private func cgImage(of nsImage: NSImage) -> CGImage? {
-        nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil)
-    }
-
-    /// 把 cgImage 渲染到 RGBA 缓冲 + 清理低 alpha 光晕,返回 (alpha, w, h, 清理后位图)。
-    /// 注意:不要加 flip——ctx.makeImage() 会原样包行,翻转 CTM 画进去的图出来是
-    /// 上下颠倒的(实测行宽相关度:翻转 1.0)。默认朝向下内存 row0 = 图像顶行,
-    /// 与 PetView(isFlipped)的 alphaAt 顶行优先索引一致。
-    private func alphaBuffer(for cg: CGImage) -> ([UInt8], Int, Int, CGImage?) {
+    /// 直接在 Core Graphics 管理的位图上清掉半透明光晕。不要翻转 CTM，
+    /// 内存首行就是图片顶行，与 PetView.isFlipped 的命中坐标一致。
+    private static func decode(_ url: URL) -> PetFrame? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cg = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
         let w = cg.width, h = cg.height
-        guard w > 0, h > 0 else { return ([], 0, 0, nil) }
-        var bytes = [UInt8](repeating: 0, count: w * h * 4)
-        let cs = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(data: &bytes, width: w, height: h,
-                                  bitsPerComponent: 8, bytesPerRow: w * 4,
-                                  space: cs,
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
-            return ([], 0, 0, nil)
-        }
-        ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+        guard w > 0, h > 0, w <= 2048, h <= 2048,
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                                  bytesPerRow: 4 * w, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let bytes = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        ctx.setBlendMode(.copy)
         ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
-
-        // 清理低 alpha 光晕:抗锯齿边缘 alpha 1..15 的像素让窗口服务器把该点
-        // 算作鸟窗(点击发给鸟)而 hitTest(阈值16)返回 nil 无人接 → 点击被吞
-        // (hover 穿透但点不动的 bug)。清零后:窗口形状 == 可见像素 == 命中判定。
-        var a = [UInt8](repeating: 0, count: w * h)
+        var alpha = [UInt8](repeating: 0, count: w * h)
         for i in 0..<(w * h) {
-            let alpha = bytes[i * 4 + 3]
-            if alpha < 16 {
-                bytes[i * 4] = 0; bytes[i * 4 + 1] = 0; bytes[i * 4 + 2] = 0; bytes[i * 4 + 3] = 0
+            let a = bytes[i * 4 + 3]
+            if a <= 16 {
+                // 极淡边缘也得真正透明，否则窗口服务器仍可能吞掉背后应用的点击。
+                if a != 0 { bytes[i * 4] = 0; bytes[i * 4 + 1] = 0; bytes[i * 4 + 2] = 0; bytes[i * 4 + 3] = 0 }
             } else {
-                a[i] = alpha
+                alpha[i] = a
             }
         }
-        let cleaned = ctx.makeImage()   // 清理后的位图
-        return (a, w, h, cleaned)
+        guard let cleaned = ctx.makeImage() else { return nil }
+        return PetFrame(cgImage: cleaned, alpha: alpha)
     }
 
-    // MARK: - 音效(多种叫声,随机选)
-    private func preparePeeps() {
-        peepPlayers = []
-        var i = 0
-        while true {
-            let name = "peep_\(i)"
-            guard let url = Bundle.main.url(forResource: name, withExtension: "wav") else { break }
-            if let p = try? AVAudioPlayer(contentsOf: url) {
-                p.prepareToPlay()
-                peepPlayers.append(p)
-            }
-            i += 1
-        }
-        // 兼容旧资源:没有 peep_* 就试 peep.wav
-        if peepPlayers.isEmpty, let url = Bundle.main.url(forResource: "peep", withExtension: "wav"),
-           let p = try? AVAudioPlayer(contentsOf: url) {
-            p.prepareToPlay()
-            peepPlayers = [p]
-        }
-    }
-
-    /// 入睡时停掉正在播/排队中的叫声(锁屏前一瞬开播的没人管)
-    func pauseAllPeeps() {
-        for p in peepPlayers { p.pause() }
-    }
-
-    func playPeep() {
-        guard soundOn, !mutedForSleep, !peepPlayers.isEmpty else { return }
+    func whenMediaIsQuiet(_ play: @escaping () -> Void) {
         // 放音勿扰·叫前查:鸟想叫这一刻 spawn osascript 问一次 Now Playing,
         // 在播就吞掉这声。不轮询——spawn 有成本,叫的频率分钟级,150ms 探针延迟无感,
         // 零空转(此前 9s 轮询方案被否:太激进)。
         // 为什么子进程代查:GUI app 进程内所有 MediaRemote 路径拿不到全局状态
         // (macOS 15.4+ 本机实测),无 bundle 身份的 osascript 才能拿到。
         // 失败/超时/探针未回 → 照叫(fail-open,勿扰优先级低于功能可用)。
-        guard !peepProbeBusy else { peepPlay(); return }
-        peepProbeBusy = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-            if self?.peepProbeBusy == true {   // 探针挂死自愈:清锁 + 补这声(fail-open,那声不能丢)
-                self?.peepProbeBusy = false
-                kfLog("media: 探针超时,照叫(fail-open)")
-                self?.peepPlay()
-            }
+        guard PetRun.canUseServices else { play(); return }
+        pendingSound = play
+        guard probeID == nil else { return }
+        let id = UUID()
+        probeID = id
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
+            guard let self, self.probeID == id else { return }
+            self.probeID = nil
+            kfLog("media: 探针超时,照叫(fail-open)")
+            self.pendingSound?()
+            self.pendingSound = nil
         }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -261,7 +262,9 @@ final public class SpriteLibrary {
                 let txt = (try? h.readToEnd()).flatMap { String(data: $0, encoding: .utf8) }?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 DispatchQueue.main.async {
-                    self?.peepProbeBusy = false
+                    guard self?.probeID == id else { return }
+                    self?.probeID = nil
+                    defer { self?.pendingSound = nil }
                     // 解析 "r=<rate> t=<tsEpoch> e=<elapsed> n=<title>";畸形输出按"没播"处理(fail-open)
                     var rate = 0.0
                     var age: TimeInterval? = nil
@@ -280,7 +283,9 @@ final public class SpriteLibrary {
                     }
                     // 活性第②路:与上一次叫声的快照比(进度走动/换歌 = 会话在推进)
                     let snap = SpriteLibrary.ProbeSnapshot(elapsed: elapsed, title: title)
-                    let changed = self != nil && SpriteLibrary.lastProbeSnapshot != snap
+                    let previous = SpriteLibrary.lastProbeSnapshot
+                    let changed = Self.mediaAdvanced(previous?.elapsed,elapsed,
+                                                     changedTitle:previous?.title != title)
                     SpriteLibrary.lastProbeSnapshot = snap
                     if SpriteLibrary.shouldSwallowChirp(rate: rate, sessionAgeSeconds: age,
                                                          snapshotChangedSinceLastProbe: changed) {
@@ -288,46 +293,24 @@ final public class SpriteLibrary {
                     } else {
                         if !SpriteLibrary.probeOK { SpriteLibrary.probeOK = true; kfLog("media: 叫前探针链路可用") }
                         kfLog("media: 照叫(rate=\(rate) 会话龄=\(age.map { Int($0) }.map { "\($0)s" } ?? "无"))")
-                        self?.peepPlay()
+                        self?.pendingSound?()
                     }
                 }
             }
         } catch {
-            peepProbeBusy = false
-            peepPlay()
+            probeID = nil
+            pendingSound?()
+            pendingSound = nil
         }
     }
 
-    private func peepPlay() {
-        guard soundOn, !mutedForSleep, !peepPlayers.isEmpty else { return }
-        let p = peepPlayers.randomElement()!
-        p.currentTime = 0
-        p.play()
-    }
-
-    /// 探针 v3:rate 双采样防抖(两次都 >0 才判在播,间隔 400ms)。
-    /// 信号选型(2026-09-08 两种状态实测定案):
-    /// - playbackRate:暂停=0/播放=1 两态都对,唯一毛病是瞬闪(播放器暂停后重刷
-    ///   NowPlayingInfo、其他 App 抢占 now-playing 时闪回 >0)——双采样即可滤掉(真播放
-    ///   持续为 1,闪变 400ms 内回落);
-    /// - nowPlayingApplicationIsPlaying 标志:JXA 里两个入口播放中都恒 no,不可用(实测);
-    /// - localNowPlayingItem 的 elapsed:冻结快照,跨进程读两次分毫不差,不可用(实测)。
-    /// 输出协议:"1"在播/"0"没播/"nil"无 now-playing;判定入口 shouldSwallowChirp(单测覆盖)。
-    /// 探针 v4(终版):osascript 读 rate + 会话时间戳。
-    /// 信号选型血泪史(2026-09-08 本机逐条实测,别再走弯路):
-    /// - info 字典的 rate(osascript 读):唯一活的一手信号——QuickTime 播放=1/暂停=0、
-    ///   咪咕健康期两态都对、视频会话 rate=0;死穴是"会话僵尸"(咪咕暂停后冻结 rate=1
-    ///   一小时+),用时间戳活性治(kMRMediaRemoteNowPlayingInfoTimestamp=Owner 上次
-    ///   上报时刻,僵尸不刷新);
-    /// - C-API MRMediaRemoteGetNowPlayingApplicationIsPlaying:非苹果签名二进制里恒 0
-    ///   (QuickTime 实播中读 0 实锤)——只有苹果签名的 osascript 有资格,但 JXA 调不了 C 函数;
-    /// - localNowPlayingItem 在自编二进制(含内嵌 Info.plist/IMP 直调/-Onone)全读 nil;
-    ///   elapsed 是冻结快照。结论:离开 osascript 无解。
-    /// 输出协议:"r=<rate> t=<tsEpoch秒>" / "nil"(无会话)。
+    /// AVAudioPlayer does not publish a Now Playing session. Looking at a
+    /// real media session, rather than the output device peak, avoids self-mute.
     static let mediaProbeJS = """
         const b = $.NSBundle.bundleWithPath("/System/Library/PrivateFrameworks/MediaRemote.framework");
         b.load;
-        const item = $.NSClassFromString("MRNowPlayingRequest").localNowPlayingItem;
+        const request = $.NSClassFromString("MRNowPlayingRequest");
+        const item = request.localNowPlayingItem;
         if (!item) { "nil" }
         else {
             const rate = parseFloat(item.nowPlayingInfo.valueForKey("kMRMediaRemoteNowPlayingInfoPlaybackRate").js + "");
@@ -356,5 +339,4 @@ final public class SpriteLibrary {
     /// 上一次叫声时的会话快照(活性第②路:跨探针对比;仅主线程读写)
     fileprivate struct ProbeSnapshot: Equatable { let elapsed: Double; let title: String }
     fileprivate static var lastProbeSnapshot: ProbeSnapshot?
-    private var peepProbeBusy = false
 }

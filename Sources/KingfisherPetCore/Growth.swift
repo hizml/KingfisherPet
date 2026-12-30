@@ -89,12 +89,12 @@ public final class Growth {
 
     /// 启动时读出持久化状态(交给脑)
     func stored() -> KFCore.Growth {
-        Growth.load(from: .standard)
+        Growth.load(from: PetRun.defaults)
     }
 
     /// 脑报告状态变了:写回 UserDefaults,亲密度 / 孵化次数有变则广播
     func persist(_ g: KFCore.Growth) {
-        if Growth.save(g, to: .standard) {
+        if Growth.save(g, to: PetRun.defaults) {
             NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
         }
     }

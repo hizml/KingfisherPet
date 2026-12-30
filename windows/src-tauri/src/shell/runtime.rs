@@ -17,10 +17,13 @@ pub struct Snapshot {
     /// 用户意图上鸟显示着(勿扰时窗口被撤走,这个仍是 true)
     pub visible: bool,
     pub sleeping: bool,
+    pub waking: bool,
     pub dnd: bool,
     pub dragging: bool,
     /// 当前贴图序列名
     pub anim: String,
+    pub miss_elapsed_ms: i64,
+    pub anim_elapsed_ms: i64,
     /// 朝向(渲染器重载后要对上)
     pub facing_right: bool,
     /// 正在移动(含掉出屏幕、飞出屏幕这些故意出屏的演出):看门狗别把它拽回来
@@ -140,9 +143,12 @@ fn snapshot_of<P: super::Platform>(shell: &Shell<P>, ticked_at_ms: i64, steps: u
     Snapshot {
         visible: b.is_on_screen(),
         sleeping: b.is_user_sleeping(),
+        waking: b.is_waking(),
         dnd: b.is_dnd(),
         dragging: b.is_dragging(),
         anim: b.anim().name().to_string(),
+        miss_elapsed_ms: b.miss_elapsed_ms(),
+        anim_elapsed_ms: shell.anim_elapsed_ms(shell.last_now) as i64,
         facing_right: b.facing_right(),
         moving: b.is_moving(),
         falling: b.anim() == super::Anim::Dead,
@@ -290,6 +296,20 @@ mod tests {
         let (_, handle, _, _) = drive(s, vec![], 10);
         let snap = handle.snapshot();
         assert!(snap.sleeping && snap.visible && snap.anim == "sleep", "{snap:?}");
+    }
+
+    #[test]
+    fn reloaded_renderer_can_rejoin_the_mishap_at_the_current_frame() {
+        let mut s = hatched();
+        assert_eq!(snapshot_of(&s, 0, 0).miss_elapsed_ms, 0);
+        s.handle(Msg::Event(Event::Menu(MenuAction::Miss)));
+        s.platform().now += 2500;
+        s.step();
+        let snap = snapshot_of(&s, 0, 1);
+        assert_eq!(snap.anim, "miss");
+        assert_eq!(snap.miss_elapsed_ms, 2500);
+        s.handle(Msg::Event(Event::Menu(MenuAction::Sing)));
+        assert_eq!(snapshot_of(&s, 0, 2).miss_elapsed_ms, 0);
     }
 
     #[test]

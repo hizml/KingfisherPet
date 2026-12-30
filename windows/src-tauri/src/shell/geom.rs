@@ -29,6 +29,13 @@ impl PRect {
     pub fn bottom(&self) -> f64 {
         self.y + self.h
     }
+    pub fn usable(&self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.w.is_finite() && self.h.is_finite()
+            && self.w > 0.0 && self.h > 0.0
+    }
+    pub fn contains(&self, (x, y): (f64, f64)) -> bool {
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    }
 }
 
 /// 平台事实快照:壳每拍从系统取一次,脑的 `World` 由它翻出来
@@ -125,7 +132,12 @@ pub fn shadow(f: &Facts) -> Shadow {
     // 地面 = 工作区底边往上 4 点(Mac: visibleFrame.minY + 4)
     let ground = scr.ground() - 4.0;
     let height = (ground - (o.y + SIZE / 2.0)).max(0.0);
-    let sx = (o.x + SIZE / 2.0).clamp(scr.visible.x + 40.0, scr.visible.x + scr.visible.w - 40.0);
+    // 热插拔期间工作区可能暂时为空或极窄。两侧各留 40 点放不下时取中点。
+    let sx = if scr.visible.w > 80.0 {
+        (o.x + SIZE / 2.0).clamp(scr.visible.x + 40.0, scr.visible.x + scr.visible.w - 40.0)
+    } else {
+        scr.visible.x + scr.visible.w.max(0.0) / 2.0
+    };
     let (px, py) = f.to_phys(Point::new(sx, ground));
     Shadow {
         x: px,

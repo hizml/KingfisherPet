@@ -14,6 +14,21 @@ fn log_path() -> std::path::PathBuf {
     dir.join("kf.log")
 }
 
+#[cfg(any(windows,test))]
+fn local_offset(bias: i32, seasonal: i32) -> i64 {
+    -(i64::from(bias) + i64::from(seasonal)) * 60
+}
+
+#[cfg(test)]
+#[test]
+fn windows_bias_is_the_opposite_of_the_offset_added_to_utc() {
+    use crate::shell::local_time;
+    const DAY: i64 = 20_811;
+    assert_eq!(local_time(DAY*86_400_000+16*3_600_000, local_offset(-480,0)), (DAY+1,0));
+    assert_eq!(local_time(DAY*86_400_000+4*3_600_000, local_offset(300,0)), (DAY-1,23));
+    assert_eq!(local_time(DAY*86_400_000+4*3_600_000, local_offset(300,-60)), (DAY,0));
+}
+
 /// UTC→本地偏移秒数(GetTimeZoneInformation;Bias 含 DST 语义:本地 = UTC - (Bias+季节Bias)*60)。
 /// 非 Windows(本机 dev)无偏移,退 UTC。
 #[cfg(windows)]
@@ -27,7 +42,7 @@ pub(crate) fn utc_offset_secs() -> i64 {
         let r = GetTimeZoneInformation(&mut tz);
         // Bias:UTC = 本地 + Bias;夏令时再叠加 DaylightBias,否则 StandardBias
         let seasonal = if r == TIME_ZONE_ID_DAYLIGHT { tz.DaylightBias } else { tz.StandardBias };
-        (tz.Bias + seasonal) as i64 * 60
+        local_offset(tz.Bias, seasonal)
     }
 }
 #[cfg(not(windows))]
@@ -64,7 +79,7 @@ pub fn kflog(line: &str) {
         if g.0 == 0 || ts.saturating_sub(g.0) > 3600 { *g = (ts, utc_offset_secs()); }
         g.1
     };
-    let local = (ts as i64 - off).max(0) as u64;
+    let local = (ts as i64 + off).max(0) as u64;
     let hh = (local % 86400) / 3600;
     let mm = (local % 3600) / 60;
     let ss = local % 60;

@@ -1,0 +1,116 @@
+/* Shared palette for the river windows. Pin our own painted surfaces to the
+   chosen scheme so WebView2 never pairs a system foreground with our art. */
+:root {color-scheme:light dark}
+@media (forced-colors: none) {
+  .river-dialog:not([data-keyboard]) #b button:focus-visible {outline:none}
+}
+@media (prefers-color-scheme: dark) and (forced-colors: none) {
+  :root {
+    color-scheme:dark;
+    --paper:#102831;
+    --ink:#fff9eb;
+    --jade:#78e6d1;
+    --pool:#244a50;
+    --reed:#c0d8d6;
+    --orange:#ffb477;
+    --line:#416069;
+    --teal:var(--jade);
+    --light:#1b3840;
+    color:var(--ink);background-color:var(--paper);
+    scrollbar-color:#6b948f var(--paper);
+  }
+  body {
+    --moss:#99efda;--surface:#1b3840;--edge:#476872;
+    --hover:#30565b;--deep:#082c34;--faint:#b2c8c9;
+    background-color:var(--paper);color:var(--ink);
+  }
+  button {color:var(--ink);background-color:var(--pool)}
+  button:hover {background-color:var(--hover)}
+  button:active {background-color:#37666a}
+  button:disabled {color:var(--faint);opacity:1;cursor:default}
+  button.primary,button.primary:hover {background-color:var(--jade);color:var(--deep);box-shadow:none}
+  button.primary:hover {background-color:#a2f1df}
+  button:focus-visible {outline-color:var(--orange)}
+  /* The wash stays opaque under text, with open sky beside the bird. */
+  #head, .landscape, .river-dialog .landscape {
+    background-image:linear-gradient(94deg,#102831 3%,#102831f5 28%,#102831df 55%,#10283160 79%,#10283152),
+      url('/Sprites/fluff/river.png');
+    background-size:cover;
+    color:var(--ink);
+  }
+  .river-dialog .landscape {
+    background-image:linear-gradient(94deg,#102831 5%,#102831ee 42%,#102831d8 64%,#10283152 86%),
+      url('/Sprites/fluff/river.png');
+  }
+  .caption, .identity, #head b, #head span, #bond {text-shadow:0 1px 3px #08192488}
+  .river-dialog .bank path {fill:var(--paper)}
+  body #windowBar {background:linear-gradient(98deg,#102831,#14343e);color:var(--ink)}
+  #windowBar .win-leaf path:first-child {fill:#24867a}
+  #windowBar .win-leaf path:nth-child(2) {fill:#5ac5ac}
+  #windowBar .win-controls button:hover:not(.win-close) {background:var(--hover)}
+  #windowBar .win-controls .win-close:hover {background:#ae4438}
+  /* Tray, sound, action gallery and growth record. */
+  #head i {background:#59787e}
+  #head em {background:var(--orange)}
+  #top,#hint,#sub p {color:var(--reed)}
+  #actions button, #gallery button, #rows .row {
+    background:var(--surface);color:var(--ink);border-color:var(--edge);box-shadow:none
+  }
+  #actions button:hover, #gallery button:hover, #rows .row:hover {
+    background:var(--hover);color:white;border-color:var(--jade)
+  }
+  #actions button:disabled, #gallery button:disabled, #rows .row:disabled {
+    background:#193139;color:var(--faint);border-color:var(--line)
+  }
+  button:disabled img {opacity:.62}
+  footer {border-color:var(--line)}
+  footer button,#sound,#back {background:transparent}
+  footer button:hover,#sound:hover,#back:hover {background:var(--hover)}
+  footer button:last-child svg {stroke:var(--orange)}
+  nav button {color:var(--jade)}
+  #stages .now,#audition {background:#245451;color:#c4feea}
+  #audition:hover {background:var(--hover);color:var(--ink)}
+  .switch, input[type=checkbox] {background:#70898f}
+  .switch::before, input[type=checkbox]::before {background:#f5fbf7}
+  [aria-checked=true] .switch, input[type=checkbox]:checked {background:var(--jade)}
+  [aria-checked=true] .switch::before, input[type=checkbox]:checked::before {background:var(--deep)}
+  /* Settings. */
+  .tabrow, .choices {background:#0c222b}
+  .tabrow button, .choices button {color:var(--reed)}
+  .tabrow button[aria-selected=true], .choices button[aria-pressed=true],
+  .peer button[data-action=allow] {background:var(--jade);color:var(--deep)}
+  .tabrow button[aria-selected=true] .ink-tip {stroke:#974515}
+  .tabrow button:hover:not([aria-selected=true]), .choices button:hover:not([aria-pressed=true]) {
+    background:var(--hover);color:var(--ink)
+  }
+  #audition,#wxKeyTest,.peer button {border-color:#638a8e}
+  input[type=range]::-webkit-slider-thumb {background:#12353c}
+  .wxrow input, .wxrow input:disabled {background:#0c222b;color:var(--ink);border-color:#68939a}
+  .wxrow input::placeholder {color:var(--faint);opacity:1}
+  .wxrow input:focus {border-color:var(--jade)}
+  #wxStat[data-state=error], #wxStat[data-state=unavailable], #saveError, #error {
+    background:#552f26;color:#ffd6a9
+  }
+  #retry {color:#ffe1bb;background:#623227;border-color:#f7ad78}
+  .message p {color:#d6efea}
+  /* About, first launch, progress, update and error dialogs. */
+  .river-dialog #category,.river-dialog .meter-line {color:var(--moss)}
+  .river-dialog #version,.river-dialog #trayExample {background:#204548;color:#d3ffed;box-shadow:inset 0 0 0 1px #477278}
+  .river-dialog .illustration {color:var(--jade)}
+  .river-dialog #m p:nth-child(2) .illustration,
+  .river-dialog:is([data-mode=error],[data-mode=failed]) .illustration {color:#ffc293;background:#5a3626}
+  .river-dialog #notice {color:#ffbe92}
+  .river-dialog .channel {background:var(--edge)}
+  .river-dialog .channel i {background:linear-gradient(90deg,#4fb8a6,#92efd3)}
+  .river-dialog #b {background:#122e37}
+  .river-dialog #b .text-link {color:var(--reed)}
+  .river-dialog #b .text-link:hover {color:var(--jade)}
+}
+@media (forced-colors:active) {
+  :root,body {background:Canvas;color:CanvasText}
+  #head,.landscape,.river-dialog .landscape {background:Canvas;color:CanvasText}
+  #head i,.switch,.sheet,.wxrow input,button {border:1px solid ButtonText}
+  button:focus-visible {outline:2px solid Highlight}
+  button:disabled {color:GrayText}
+  [aria-checked=true] .switch {background:Highlight}
+}

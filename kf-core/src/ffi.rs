@@ -36,7 +36,9 @@ macro_rules! guarded {
 }
 
 /// 读入参字符串(null → 空串;非法 UTF-8 用替换字符,不 panic)。
-fn s(p: *const c_char) -> String {
+/// # Safety
+/// 非空 `p` 需在调用期间指向可读、以 NUL 结尾的 C 字符串。
+unsafe fn s(p: *const c_char) -> String {
     if p.is_null() {
         return String::new();
     }
@@ -111,7 +113,9 @@ fn from_wx(w: weather::WeatherFactors) -> KfWxFactors {
     }
 }
 
-fn to_wx(w: *const KfWxFactors) -> Option<weather::WeatherFactors> {
+/// # Safety
+/// 非空 `w` 需指向可读的有效 `KfWxFactors`。
+unsafe fn to_wx(w: *const KfWxFactors) -> Option<weather::WeatherFactors> {
     if w.is_null() {
         return None;
     }
@@ -151,15 +155,19 @@ pub unsafe extern "C" fn kf_string_free(p: *mut c_char) {
 
 // ---- 版本 ----
 
+/// # Safety
+/// `tag` 和 `current` 均可为空，否则需在调用期间指向可读、以 NUL 结尾的 C 字符串。
 #[no_mangle]
-pub extern "C" fn kf_version_is_newer(tag: *const c_char, current: *const c_char) -> c_int {
-    guarded!(0, flag(version::is_newer(&s(tag), &s(current))))
+pub unsafe extern "C" fn kf_version_is_newer(tag: *const c_char, current: *const c_char) -> c_int {
+    guarded!(0, flag(version::is_newer(&unsafe { s(tag) }, &unsafe { s(current) })))
 }
 
 // ---- 昼夜节律 ----
 
+/// # Safety
+/// `out` 可为空，否则需对齐并可独占写入一个 `KfDayFactors`。
 #[no_mangle]
-pub extern "C" fn kf_rhythm_day_factors(hour: i32, out: *mut KfDayFactors) {
+pub unsafe extern "C" fn kf_rhythm_day_factors(hour: i32, out: *mut KfDayFactors) {
     if out.is_null() {
         return;
     }
@@ -173,8 +181,11 @@ pub extern "C" fn kf_rhythm_day_factors(hour: i32, out: *mut KfDayFactors) {
     }
 }
 
+/// # Safety
+/// 两个指针均可为空。非空 `weather` 须指向可读的有效 `KfWxFactors`，
+/// 非空 `out` 需对齐并可独占写入一个 `KfThinkBands`。
 #[no_mangle]
-pub extern "C" fn kf_rhythm_think_bands(
+pub unsafe extern "C" fn kf_rhythm_think_bands(
     activity: f64,
     hour: i32,
     weather: *const KfWxFactors,
@@ -183,7 +194,7 @@ pub extern "C" fn kf_rhythm_think_bands(
     if out.is_null() {
         return;
     }
-    let b = guarded!(None, Some(rhythm::think_bands(activity, hour, to_wx(weather))));
+    let b = guarded!(None, Some(rhythm::think_bands(activity, hour, unsafe { to_wx(weather) })));
     if let Some(b) = b {
         unsafe {
             (*out).idle_band = b.idle_band;
@@ -195,8 +206,10 @@ pub extern "C" fn kf_rhythm_think_bands(
     }
 }
 
+/// # Safety
+/// `out` 可为空，否则需对齐并可在同一分配中连续独占写入两个 `c_double`。
 #[no_mangle]
-pub extern "C" fn kf_rhythm_nap_seconds(hour: i32, out: *mut c_double) {
+pub unsafe extern "C" fn kf_rhythm_nap_seconds(hour: i32, out: *mut c_double) {
     if out.is_null() {
         return;
     }
@@ -233,8 +246,10 @@ pub extern "C" fn kf_weather_severity(kind: i32) -> i32 {
     guarded!(KF_NONE, WeatherKind::from_code(kind).map_or(KF_NONE, weather::severity))
 }
 
+/// # Safety
+/// `hot` 和 `cold` 均可为空。非空时各自需对齐并可独占写入一个 `i32`。
 #[no_mangle]
-pub extern "C" fn kf_weather_temp_flags(temp_c: f64, has_temp: i32, hot: *mut i32, cold: *mut i32) {
+pub unsafe extern "C" fn kf_weather_temp_flags(temp_c: f64, has_temp: i32, hot: *mut i32, cold: *mut i32) {
     if hot.is_null() || cold.is_null() {
         return;
     }
@@ -245,8 +260,10 @@ pub extern "C" fn kf_weather_temp_flags(temp_c: f64, has_temp: i32, hot: *mut i3
     }
 }
 
+/// # Safety
+/// `out` 可为空，否则需对齐并可独占写入一个 `KfWxFactors`。
 #[no_mangle]
-pub extern "C" fn kf_weather_factors(kind: i32, hot: i32, cold: i32, out: *mut KfWxFactors) {
+pub unsafe extern "C" fn kf_weather_factors(kind: i32, hot: i32, cold: i32, out: *mut KfWxFactors) {
     if out.is_null() {
         return;
     }
@@ -256,15 +273,20 @@ pub extern "C" fn kf_weather_factors(kind: i32, hot: i32, cold: i32, out: *mut K
     }
 }
 
+/// # Safety
+/// `host` 可为空，否则需在调用期间指向可读、以 NUL 结尾的 C 字符串。
 #[no_mangle]
-pub extern "C" fn kf_weather_qw_is_new_api(host: *const c_char) -> c_int {
-    guarded!(0, flag(weather::qw_is_new_api(&s(host))))
+pub unsafe extern "C" fn kf_weather_qw_is_new_api(host: *const c_char) -> c_int {
+    guarded!(0, flag(weather::qw_is_new_api(&unsafe { s(host) })))
 }
 
 /// 返回的字符串用 `kf_string_free` 释放;清洗后仍非法 → null。
+///
+/// # Safety
+/// `raw` 可为空，否则需在调用期间指向可读、以 NUL 结尾的 C 字符串。
 #[no_mangle]
-pub extern "C" fn kf_weather_sanitized_host(raw: *const c_char) -> *mut c_char {
-    guarded!(std::ptr::null_mut(), weather::sanitized_host(&s(raw)).map_or(std::ptr::null_mut(), out_str))
+pub unsafe extern "C" fn kf_weather_sanitized_host(raw: *const c_char) -> *mut c_char {
+    guarded!(std::ptr::null_mut(), weather::qweather_host(&unsafe { s(raw) }).map_or(std::ptr::null_mut(), out_str))
 }
 
 #[no_mangle]
@@ -281,7 +303,7 @@ pub extern "C" fn kf_growth_stage_of(intimacy: i64) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn kf_growth_affection_chance(stage: i32) -> c_double {
-    if stage < 0 || stage > 255 {
+    if !(0..=255).contains(&stage) {
         return 0.0;
     }
     growth::affection_chance(stage as u8)
@@ -331,8 +353,11 @@ pub extern "C" fn kf_growth_pet_cooldown_ms() -> i64 {
 // ---- 局域网 ----
 
 /// 编码一条消息。返回带结尾换行的 JSON 行(null = 类型不合法或超 1 KB),用 `kf_string_free` 释放。
+///
+/// # Safety
+/// 各参数均可为空，否则需在调用期间指向可读、以 NUL 结尾的 C 字符串。
 #[no_mangle]
-pub extern "C" fn kf_lan_encode(
+pub unsafe extern "C" fn kf_lan_encode(
     kind: *const c_char,
     name: *const c_char,
     mid: *const c_char,
@@ -341,24 +366,28 @@ pub extern "C" fn kf_lan_encode(
 ) -> *mut c_char {
     guarded!(std::ptr::null_mut(), {
         let msg = lan::LanMsg {
-            kind: s(kind),
-            name: s(name),
-            mid: s(mid),
-            token: s(token),
-            theme: s(theme),
+            kind: unsafe { s(kind) },
+            name: unsafe { s(name) },
+            mid: unsafe { s(mid) },
+            token: unsafe { s(token) },
+            theme: unsafe { s(theme) },
         };
         lan::encode(&msg).map_or(std::ptr::null_mut(), out_str)
     })
 }
 
 /// 解码一行(不含结尾换行)。成功返回 1 并填充 `out`(各字段需用 `kf_lan_msg_free` 释放);拒绝返回 0,不动 `out`。
+///
+/// # Safety
+/// `line` 可为空，否则需在调用期间指向可读、以 NUL 结尾的 C 字符串。
+/// `out` 可为空，否则需对齐并可独占写入一个 `KfLanMsg`。
 #[no_mangle]
-pub extern "C" fn kf_lan_decode(line: *const c_char, out: *mut KfLanMsg) -> c_int {
+pub unsafe extern "C" fn kf_lan_decode(line: *const c_char, out: *mut KfLanMsg) -> c_int {
     if out.is_null() {
         return 0;
     }
     guarded!(0, {
-        match lan::decode(&s(line)) {
+        match lan::decode(&unsafe { s(line) }) {
             Some(m) => {
                 let c = KfLanMsg {
                     kind: out_str(m.kind),
@@ -438,21 +467,29 @@ pub extern "C" fn kf_lan_answer_cd_ok(now_ms: i64, has_last: i32, last_ms: i64) 
     flag(lan::answer_cd_ok(now_ms, if has_last != 0 { Some(last_ms) } else { None }))
 }
 
+/// # Safety
+/// `theme` 可为空，否则需在调用期间指向可读、以 NUL 结尾的 C 字符串。
 #[no_mangle]
-pub extern "C" fn kf_lan_theme_valid(theme: *const c_char) -> c_int {
-    flag(lan::theme_valid(&s(theme)))
+pub unsafe extern "C" fn kf_lan_theme_valid(theme: *const c_char) -> c_int {
+    flag(lan::theme_valid(&unsafe { s(theme) }))
 }
 
 /// 返回的字符串用 `kf_string_free` 释放。
+///
+/// # Safety
+/// `candidate` 和 `local` 均可为空，否则需在调用期间指向可读、以 NUL 结尾的 C 字符串。
 #[no_mangle]
-pub extern "C" fn kf_lan_visitor_theme(candidate: *const c_char, local: *const c_char) -> *mut c_char {
-    out_str(lan::visitor_theme(&s(candidate), &s(local)))
+pub unsafe extern "C" fn kf_lan_visitor_theme(candidate: *const c_char, local: *const c_char) -> *mut c_char {
+    out_str(lan::visitor_theme(&unsafe { s(candidate) }, &unsafe { s(local) }))
 }
 
 /// 机器指纹哈希(16 位十六进制;`source` 是壳提供的稳定标识)。用 `kf_string_free` 释放。
+///
+/// # Safety
+/// `source` 可为空，否则需在调用期间指向可读、以 NUL 结尾的 C 字符串。
 #[no_mangle]
-pub extern "C" fn kf_lan_machine_hash(source: *const c_char) -> *mut c_char {
-    out_str(lan::machine_hash(&s(source)))
+pub unsafe extern "C" fn kf_lan_machine_hash(source: *const c_char) -> *mut c_char {
+    out_str(lan::machine_hash(&unsafe { s(source) }))
 }
 
 // ---- 脑(行为状态机)----
@@ -571,6 +608,7 @@ pub struct KfWorld {
     pub flags: i32,
     pub has_perched: i32,
     pub perched: KfRect,
+    pub unix_ms: i64,
 }
 
 #[repr(C)]
@@ -582,7 +620,7 @@ pub struct KfEvent {
     /// LAUNCH:有记住的位置;USER_AWAY:系统睡眠;DND:进入;VISITOR_SETTLED:是邻居串门;
     /// PERCH_FOUND:有窗口;OCCLUSION:有窗口;WEATHER:有快照
     pub flag0: i32,
-    /// DND:鸟显示着才恢复;DRAG_END:表面是窗口;OCCLUSION:前面有窗口(与 flag0 同义);WEATHER:热
+    /// VISITOR_SETTLED:舞台失败;DND:鸟显示着才恢复;DRAG_END:表面是窗口;OCCLUSION:前面有窗口(与 flag0 同义);WEATHER:热
     pub flag1: i32,
     /// DRAG_END:悬空;WEATHER:冷
     pub flag2: i32,
@@ -714,6 +752,7 @@ fn world_back(w: &KfWorld) -> brain::World {
         cursor: pt_back(w.cursor),
         hour: w.hour.clamp(0, 23) as u8,
         today: w.today,
+        unix_ms: w.unix_ms,
         settings: brain::Settings {
             activity: w.activity,
             speed: w.speed,
@@ -734,6 +773,16 @@ fn menu_back(c: i32) -> Option<MenuAction> {
         4 => MenuAction::Perch,
         5 => MenuAction::Peck,
         6 => MenuAction::ToggleVisibility,
+        8 => MenuAction::Miss,
+        9 => MenuAction::SceneSun,
+        10 => MenuAction::SceneRain,
+        11 => MenuAction::SceneShake,
+        12 => MenuAction::SceneSnow,
+        13 => MenuAction::SceneForage,
+        14 => MenuAction::ScenePuff,
+        15 => MenuAction::SceneSleep,
+        16 => MenuAction::SceneVisitor,
+        17 => MenuAction::ScenePoop,
         _ => return None,
     })
 }
@@ -888,7 +937,8 @@ fn cmd_c(c: &Cmd) -> KfCommand {
         Cmd::Visitor(v) => {
             k.kind = KF_CMD_VISITOR;
             match v {
-                VisitorK::Pass { name, theme } => {
+                VisitorK::Pass { token, name, theme } => {
+                    k.token = *token;
                     k.code = 0;
                     if let Some(n) = name {
                         put_text(&mut k.name, n);
@@ -896,6 +946,11 @@ fn cmd_c(c: &Cmd) -> KfCommand {
                     if let Some(t) = theme {
                         put_text(&mut k.theme, t);
                     }
+                }
+                VisitorK::Landed => k.code = 4,
+                VisitorK::Dismiss { token } => {
+                    k.code = 3;
+                    k.token = *token;
                 }
                 VisitorK::EggWobble { at } => {
                     k.code = 1;
@@ -916,7 +971,7 @@ fn cmd_c(c: &Cmd) -> KfCommand {
             let name = match t {
                 ToastK::Visit(n) | ToastK::FishGift(n) => n,
             };
-            put_text(&mut k.name, &name);
+            put_text(&mut k.name, name);
         }
         Cmd::Log(text) => {
             k.kind = KF_CMD_LOG;
@@ -927,8 +982,10 @@ fn cmd_c(c: &Cmd) -> KfCommand {
 }
 
 /// 把 C 结构转成脑的事件。kind 不认识 → None(调用方拿到 0)。
-fn event_back(e: &KfEvent) -> Option<Ev> {
-    let text = |p: *const c_char| -> String { s(p) };
+/// # Safety
+/// 事件中非空的文本指针需在调用期间指向可读、以 NUL 结尾的 C 字符串。
+unsafe fn event_back(e: &KfEvent) -> Option<Ev> {
+    let text = |p: *const c_char| -> String { unsafe { s(p) } };
     Some(match e.kind {
         KF_EV_LAUNCH => Ev::Launch { saved: if e.flag0 != 0 { Some(pt_back(e.p0)) } else { None } },
         KF_EV_CLICK => Ev::Click,
@@ -954,7 +1011,8 @@ fn event_back(e: &KfEvent) -> Option<Ev> {
             perch: if e.flag0 != 0 { Some(brain::PerchInfo { id: e.win, rect: rc_back(e.rect) }) } else { None },
         },
         KF_EV_OCCLUSION => Ev::Occlusion { token: e.token, front: if e.flag1 != 0 { Some(e.win1) } else { None } },
-        KF_EV_VISITOR_SETTLED => Ev::VisitorSettled { tagged: e.flag0 != 0 },
+        KF_EV_VISITOR_SETTLED if e.flag1 != 0 => Ev::VisitorFailed { token: e.token },
+        KF_EV_VISITOR_SETTLED => Ev::VisitorSettled { token: e.token, tagged: e.flag0 != 0 },
         KF_EV_WEATHER => Ev::Weather(if e.flag0 != 0 {
             Some(brain::WeatherNow {
                 main: WeatherKind::from_code(e.weather_main).unwrap_or(WeatherKind::Sunny),
@@ -998,7 +1056,8 @@ pub unsafe extern "C" fn kf_brain_free(brain: *mut KfBrain) {
 /// 喂一个事件。返回 1 = 已处理,0 = 事件种类或参数不认识(被忽略)。产生的命令用 `kf_brain_take` 取。
 ///
 /// # Safety
-/// `brain` 有效;`world` 非空且指向合法的 `KfWorld`;`ev.text0 / text1` 若非空须指向合法的 UTF-8 串。
+/// `brain` 有效且独占，`ev` 和 `world` 分别指向可读的有效 `KfEvent` 和 `KfWorld`。
+/// `ev.text0 / text1` 若非空，需在调用期间指向可读、以 NUL 结尾的 C 字符串。
 #[no_mangle]
 pub unsafe extern "C" fn kf_brain_event(brain: *mut KfBrain, ev: *const KfEvent, now_ms: i64, world: *const KfWorld) -> i32 {
     if brain.is_null() || ev.is_null() || world.is_null() {
@@ -1007,7 +1066,7 @@ pub unsafe extern "C" fn kf_brain_event(brain: *mut KfBrain, ev: *const KfEvent,
     let brain = unsafe { &mut *(brain as *mut Brain) };
     let ev = unsafe { &*ev };
     let world = unsafe { &*world };
-    guarded!(0, match event_back(ev) {
+    guarded!(0, match unsafe { event_back(ev) } {
         Some(e) => {
             brain.event(e, now_ms, &world_back(world));
             1
@@ -1180,19 +1239,6 @@ mod tests {
 
     use super::*;
 
-    /// Rust → C 的菜单动作码(只给测试用:与 menu_back 对账)
-    fn menu_code(a: MenuAction) -> i32 {
-        match a {
-            MenuAction::CallOver => 0,
-            MenuAction::Fish => 1,
-            MenuAction::Sing => 2,
-            MenuAction::Feed => 3,
-            MenuAction::Perch => 4,
-            MenuAction::Peck => 5,
-            MenuAction::ToggleVisibility => 6,
-        }
-    }
-
     /// Rust → C 的测试动作码(只给测试用:与 dev_back 对账)
     fn dev_code(a: DevAction) -> i32 {
         match a {
@@ -1217,10 +1263,17 @@ mod tests {
         let menus = [MenuAction::CallOver, MenuAction::Fish, MenuAction::Sing, MenuAction::Feed,
                      MenuAction::Perch, MenuAction::Peck, MenuAction::ToggleVisibility];
         for (i, m) in menus.iter().enumerate() {
-            assert_eq!(menu_code(*m), i as i32);
+            assert_eq!(*m as i32, i as i32);
             assert_eq!(menu_back(i as i32), Some(*m));
         }
         assert_eq!(menu_back(7), None);
+        assert_eq!(MenuAction::Miss as i32, 8);
+        assert_eq!(menu_back(8), Some(MenuAction::Miss));
+        for (i,scene) in [MenuAction::SceneSun, MenuAction::SceneRain, MenuAction::SceneShake, MenuAction::SceneSnow, MenuAction::SceneForage, MenuAction::ScenePuff, MenuAction::SceneSleep, MenuAction::SceneVisitor, MenuAction::ScenePoop].into_iter().enumerate() {
+            assert_eq!(scene as i32, 9+i as i32);
+            assert_eq!(menu_back(9+i as i32),Some(scene));
+        }
+        assert_eq!(menu_back(18), None);
         assert_eq!(menu_back(-1), None);
         let devs = [DevAction::Visitor, DevAction::Visit, DevAction::Hatch, DevAction::Forage, DevAction::Hide,
                     DevAction::Shake, DevAction::Shiver, DevAction::Puff, DevAction::Sleep, DevAction::Sun,
@@ -1238,6 +1291,7 @@ mod tests {
             cursor: KfPoint { x: 500.0, y: 500.0 },
             hour: 12,
             today: 20_000,
+            unix_ms: 1_728_000_000_000,
             activity: 0.5,
             speed: 1.0,
             flags: KF_SET_PECK_SCREEN,
@@ -1247,13 +1301,38 @@ mod tests {
     }
 
     #[test]
+    fn menu_miss_uses_the_appended_animation_and_no_reward() {
+        unsafe {
+            let b = kf_brain_new(7);
+            let mut w = world();
+            let mut buf = [KfCommand::default(); 8];
+            let launch = KfEvent { kind: KF_EV_LAUNCH, ..Default::default() };
+            assert_eq!(kf_brain_event(b, &launch, 0, &w), 1);
+            assert_eq!(kf_brain_take(b, buf.as_mut_ptr(), 8), 3);
+            w.origin = buf[0].at;
+            kf_brain_tick(b, 1400, &w);
+            assert_eq!(kf_brain_take(b, buf.as_mut_ptr(), 8), 1);
+            let ev = KfEvent { kind: KF_EV_MENU, arg0: 8, ..Default::default() };
+            assert_eq!(kf_brain_event(b, &ev, 1500, &w), 1);
+            assert_eq!(kf_brain_take(b, buf.as_mut_ptr(), 8), 1);
+            assert_eq!((buf[0].kind, buf[0].code), (KF_CMD_ANIM, 21));
+            kf_brain_tick(b, 8099, &w);
+            assert_eq!(kf_brain_anim(b), 21);
+            kf_brain_tick(b, 8100, &w);
+            assert_eq!(kf_brain_anim(b), 0);
+            assert_eq!(kf_brain_growth(b).intimacy, 0);
+            assert_eq!(kf_lan_theme_valid(c"fluff".as_ptr()), 1);
+            kf_brain_free(b);
+        }
+    }
+
+    #[test]
     fn exported_functions_drive_a_real_brain() {
         unsafe {
             let b = kf_brain_new(7);
             assert!(!b.is_null());
             let w = world();
-            let mut ev = KfEvent::default();
-            ev.kind = KF_EV_LAUNCH;
+            let mut ev = KfEvent { kind: KF_EV_LAUNCH, ..KfEvent::default() };
             assert_eq!(kf_brain_event(b, &ev, 0, &w), 1);
             assert_eq!(kf_brain_take(b, std::ptr::null_mut(), 0), 3, "启动应有 Teleport / Anim(egg) / Cue(hatch) 三条");
             let mut buf = [KfCommand::default(); 8];
@@ -1302,8 +1381,7 @@ mod tests {
         unsafe {
             let w = world();
             let b = kf_brain_new(3);
-            let mut ev = KfEvent::default();
-            ev.kind = KF_EV_LAUNCH;
+            let mut ev = KfEvent { kind: KF_EV_LAUNCH, ..KfEvent::default() };
             kf_brain_event(b, &ev, 0, &w);
             let mut sink = [KfCommand::default(); 8];
             while kf_brain_take(b, sink.as_mut_ptr(), 8) > 0 {}
@@ -1325,8 +1403,23 @@ mod tests {
     }
 
     #[test]
+    fn visitor_ticket_survives_swift_bridge_and_failure_is_distinct() {
+        let token = u32::MAX;
+        let pass = cmd_c(&Cmd::Visitor(VisitorK::Pass { token, name: Some("访客".into()), theme: None }));
+        assert_eq!((pass.kind, pass.code, pass.token), (KF_CMD_VISITOR, 0, token));
+        let dismiss = cmd_c(&Cmd::Visitor(VisitorK::Dismiss { token }));
+        assert_eq!((dismiss.kind, dismiss.code, dismiss.token), (KF_CMD_VISITOR, 3, token));
+        let landed = cmd_c(&Cmd::Visitor(VisitorK::Landed));
+        assert_eq!((landed.kind, landed.code), (KF_CMD_VISITOR, 4));
+        let mut reply = KfEvent { kind: KF_EV_VISITOR_SETTLED, token, flag0: 1, ..Default::default() };
+        assert_eq!(unsafe { event_back(&reply) }, Some(Ev::VisitorSettled { token, tagged: true }));
+        reply.flag1 = 1;
+        assert_eq!(unsafe { event_back(&reply) }, Some(Ev::VisitorFailed { token }));
+    }
+
+    #[test]
     fn text_fields_truncate_on_char_boundary() {
-        let c = cmd_c(&Cmd::Visitor(VisitorK::Pass { name: Some("翠鸟".repeat(40)), theme: Some("x".repeat(100)) }));
+        let c = cmd_c(&Cmd::Visitor(VisitorK::Pass { token: 29, name: Some("翠鸟".repeat(40)), theme: Some("x".repeat(100)) }));
         let name = std::str::from_utf8(&c.name[..c.name.len() - 1]).expect("NUL 填充后仍是合法 UTF-8");
         assert!(name.chars().count() < 40 && name.starts_with("翠鸟"));
         let theme = c.theme.iter().position(|b| *b == 0).expect("有结尾 NUL");

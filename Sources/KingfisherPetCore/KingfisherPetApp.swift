@@ -13,7 +13,7 @@ func kfLog(_ msg: String) {
     _kfLogLock.lock()
     defer { _kfLogLock.unlock() }
     let line = String(format: "%.2f %@\n", CACurrentMediaTime(), msg)
-    let url = URL(fileURLWithPath: "/tmp/kf_debug.log")
+    let url = PetRun.debugDirectory.appendingPathComponent("kf_debug.log")
     guard let d = line.data(using: .utf8) else { return }
     if _kfLogHandle == nil {
         // 首次:若旧日志超 5MB 从头写,否则追加
@@ -45,6 +45,12 @@ func kfLog(_ msg: String) {
     _kfLogSize += d.count
 }
 
+// First launch retains the original default. Never re-register a previous
+// installation from an old preference when macOS says it is off.
+package func firstLoginRegistration(initialized: Bool, saved: Bool?, status: SMAppService.Status) -> Bool {
+    !initialized && saved == nil && status == .notRegistered
+}
+
 /// 应用装配核心(core 库):@main 入口拆到壳 target(Sources/KingfisherPet/main.swift),
 /// 这样 kf-tests 可直接链接 core 做纯逻辑单测(executable 依赖 executable 会双 main 撞链接)。
 final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -55,6 +61,33 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var soundMenuItem: NSMenuItem!
     private var autoLoginMenuItem: NSMenuItem!
     private weak var growthMenuItem: NSMenuItem?
+    private var menuModel = NSMenu()
+    private let riverPopover = NSPopover()
+    private weak var menuFace: RiverMenu?
+    private weak var previewMenuItem: NSMenuItem?
+    private var interactionItems: [NSMenuItem] = []
+    private var sceneMenu: NSMenuItem?
+    private var scenes: [(action: KFCore.MenuAction, title: String, image: String)] {
+        let t = RiverStyle.text
+        return [
+            (.sceneSun, t("晒太阳","Sunbathe"), "sun_3"),
+            (.sceneRain, t("躲雨","Shelter from rain"), "hide_3"),
+            (.sceneShake, t("雨后抖水","Shake off water"), "shake_3"),
+            (.sceneSnow, t("雪中打颤","Snow flurry"), "shiver_3"),
+            (.sceneForage, t("捉毛毛虫","Find a caterpillar"), "forage_3"),
+            (.scenePuff, t("炸毛","Puff up"), "puff_3"),
+            (.sceneSleep, t("打个盹","Take a nap"), "sleep_3"),
+            (.sceneVisitor, t("小鸟来访","A visitor flies by"), "visitor_fly_3"),
+            (.scenePoop, t("便便","Droppings"), "poop_3")
+        ]
+    }
+
+    @objc private func playScene(_ item: NSMenuItem) {
+        guard let action = scenes.first(where: { Int($0.action.rawValue) == item.tag })?.action,
+              let behavior = petController?.behavior, behavior.isOnScreen else { return }
+        behavior.performScene(action)
+    }
+    private weak var aboutDialog: KFDialog?
     private var shadowCtl: ShadowController!
     var branchCtl: BranchController!
     var crackCtl: CrackController!
@@ -81,10 +114,10 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         // 隐藏主菜单(accessory 应用无菜单栏,Cmd+V/Cmd+C/Cmd+A 在文本框没有目标=
         // 设置窗 API Key/城市等全部粘不了,老板实锤)。装上后密钥等价键由系统派发
         installHiddenEditMenu()
-        // 加载资源(默认 flat);如保存的主题不是 flat,切过去
         let s = Settings.shared
-        if s.theme != SpriteLibrary.shared.currentTheme {
-            SpriteLibrary.shared.reload(theme: s.theme)
+        if PetRun.isIsolated {
+            let env = ProcessInfo.processInfo.environment
+            if let lang = env["KF_LANG"].flatMap(Language.Choice.init(rawValue:)) { Language.choice = lang }
         }
         SpriteLibrary.shared.soundOn = s.soundOn
 
@@ -98,25 +131,20 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             self, selector: #selector(growthChanged),
             name: Growth.didChangeNotification, object: nil)
 
-        // 开机自启(v1.7.4 老板令:默认开)。首启无 kingfisher.autoLogin.init 痕迹 →
-        // 注册自启+开菜单勾+落标记;此后完全由用户 kAutoLogin 开关决定(关过不再偷开)。
-        // 评审 M5:注册成功才落 kAutoLogin(与 toggleAutoLogin 失败语义对齐——否则注册
-        // 失败时菜单显示"自启 ✓"而实际未注册)
-        if UserDefaults.standard.object(forKey: "kingfisher.autoLogin.init") == nil {
-            UserDefaults.standard.set(true, forKey: "kingfisher.autoLogin.init")
-            if UserDefaults.standard.object(forKey: Self.kAutoLogin) == nil {
+        if !PetRun.isIsolated {
+            let defaults = PetRun.defaults
+            let marker = "kingfisher.autoLogin.init"
+            let first = firstLoginRegistration(initialized: defaults.object(forKey: marker) != nil,
+                saved: defaults.object(forKey: Self.kAutoLogin) as? Bool, status: SMAppService.mainApp.status)
+            if defaults.object(forKey: marker) == nil { defaults.set(true, forKey: marker) }
+            if first {
                 do {
                     try SMAppService.mainApp.register()
-                    UserDefaults.standard.set(true, forKey: Self.kAutoLogin)
-                    kfLog("自启:首启默认开启")
+                    defaults.set(true, forKey: Self.kAutoLogin)
                 } catch {
-                    kfLog("自启:首启注册失败(\(error.localizedDescription)),保持未开启")
+                    kfLog("login: initial registration failed \(error.localizedDescription)")
                 }
             }
-        }
-        if UserDefaults.standard.bool(forKey: Self.kAutoLogin) {
-            do { try SMAppService.mainApp.register() }   // 幂等:确保注册在位
-            catch { kfLog("自启:注册失败(\(error.localizedDescription))") }
         }
 
         // 菜单栏图标
@@ -143,25 +171,18 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             poopCtl.start()
             poopCtl.bird = win
             petController.behavior.poopCtl = poopCtl
-            // 主题切换:阴影/树枝贴图跟随换主题
-            SpriteLibrary.shared.observeThemeChanged { [weak self] in
-                self?.shadowCtl.reloadTheme()
-                self?.branchCtl.reloadTheme()
-            }
+
         }
 
-        // 勿扰模式(3s 巡检,AX 查询在后台队列):①其他应用全屏(视频/游戏)→ 鸟隐身+静音。
-        // 拆分至 DndMonitor(评审:AppDelegate 拆分 + AX 挪后台)。
-        // KF_TEST 场景测试禁用:环境里恰好有全屏应用会把鸟隐身,场景 nondeterministic
-        // (growth_acts 实测踩到:t+6 进 DND,puff 被守卫挡掉 = 误报 FAIL)
-        if ProcessInfo.processInfo.environment["KF_TEST"] == nil {
+        // 手工预览与正式版遵守同一全屏策略。自动化场景不读取系统状态。
+        if PetRun.canUseServices {
             dnd.behaviorProvider = { [weak self] in self?.petController?.behavior }
             dnd.start()
         }
 
         // 局域网小鸟(v1.7.0;默认关,设置开才启动):事件接行为机与托盘
         lan.onEvent = { [weak self] ev in self?.handleLanEvent(ev) }
-        if Settings.shared.lanBirds { lan.setEnabled(true) }
+        if !PetRun.isIsolated, Settings.shared.lanBirds { lan.setEnabled(true) }
 
         // 多屏:屏幕布局变化(插拔外接屏、分辨率变更)时,裂纹重定位 + 鸟钳制回当前屏
         NotificationCenter.default.addObserver(
@@ -214,13 +235,18 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
         // CPU 自监控:每 15 秒记录进程 CPU% + 线程数 + effect 数 + 当前状态,定位唤醒卡死
         // (间隔 15s:熔断需 3 连击=45s,更频的 fork ps 唤醒太费电;注释此前误写 5s)
+        guard !PetRun.isIsolated else { return }
         startWatchdogService()
+        updater.shouldDefer = { [weak self] in
+            guard let b=self?.petController?.behavior else { return true }
+            return b.isSleeping || b.dndActive || !b.isOnScreen
+        }
         updater.start()   // 启动 30s + 每 24h 静默查更新(有新版才标注一次)
         // 天气联动(v1.5.0 B):默认关 = 明示纪律,设置开着才启动(开启后即发首个请求)。
         // KF_TEST 场景测试不起天气:与勿扰巡检同理——环境里的天气 / 预警会把鸟拉去躲雨 5–9 秒,
         // 场景的时序断言就不确定了(2026-12-24 实测:挂着预警时 growth_hatch 在 12 秒内轮不到孵化)。
         // 天气动作本身由 weather_acts 场景直接调 behavior 验证,不依赖服务。
-        if Settings.shared.weatherEnabled, ProcessInfo.processInfo.environment["KF_TEST"] == nil { weather.start() }
+        if Settings.shared.weatherEnabled { weather.start() }
     }
 
     private func startWatchdogService() {
@@ -243,7 +269,7 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
                 guard let self = self else { return }
                 let st = self.petController?.behavior.currentStateForLog() ?? "?"
-                let okStates: Set<String> = ["idle","walk","fly","sing","watch","sun","sleep","eat","peck","poop","happy","hover","hide","shake","puff","shiver","forage"]
+                let okStates: Set<String> = ["idle","walk","fly","sing","watch","sun","sleep","eat","peck","poop","happy","hover","hide","shake","puff","shiver","forage","miss"]
                 var winCount = -1
                 if let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
                     let myPID = ProcessInfo.processInfo.processIdentifier
@@ -264,27 +290,101 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 guard let self = self else { return }
                 let beh = self.petController?.behavior
                 let st = beh?.currentStateForLog() ?? "?"
-                let okStates: Set<String> = ["idle","walk","fly","sing","watch","sun","sleep","eat","peck","poop","happy","hide","shake","puff","shiver","forage"]
+                let okStates: Set<String> = ["idle","walk","fly","sing","watch","sun","sleep","eat","peck","poop","happy","hide","shake","puff","shiver","forage","miss"]
                 let ok = (beh?.isVisible ?? false) && okStates.contains(st) && Effect.active.count <= 3   // 苏醒后 think 已开跑,任意合法状态
                 done(ok, "state=\(st) effects=\(Effect.active.count) visible=\(beh?.isVisible ?? false)")
                 // 注:唤醒后 refall=0(屎不重落)由 runner 在日志段内 grep 断言
             }
-        case "themecycle":
-            // 6 主题逐个 reload,帧数一致(抓缺资源/加载失败)
-            let themes = SpriteLibrary.themes.map { $0.id }
-            var results = ""
-            for (i, t) in themes.enumerated() {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5 + Double(i) * 0.9) {
-                    SpriteLibrary.shared.reload(theme: t)
-                    kfLog("TEST theme=\(t) frames=\(SpriteLibrary.shared.frames.count)")
-                    results += "\(t):\(SpriteLibrary.shared.frames.count) "
-                    if i == themes.count - 1 {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                            // 最后只校验当前帧数 ≥30(逐主题值已在日志,runner 细查)
-                            done(SpriteLibrary.shared.frames.count >= 30, "final=\(SpriteLibrary.shared.frames.count) [\(results)]")
-                        }
+        case "menubar":
+            runMenuBarTest(done)
+        case "more":
+            runMoreTest(done)
+        case "ui":
+            DispatchQueue.main.asyncAfter(deadline:.now()+1.65) {
+                let face = self.makeMenuFace()
+                let vc = NSViewController()
+                vc.view = face
+                let panel = NSPanel(contentRect:face.bounds,styleMask:[.borderless],backing:.buffered,defer:false)
+                panel.appearance = face.appearance
+                panel.contentViewController = vc
+                panel.isReleasedWhenClosed = false
+                face.layoutSubtreeIfNeeded()
+                var saved = false
+                if let r = face.bitmapImageRepForCachingDisplay(in:face.bounds) {
+                    face.cacheDisplay(in:face.bounds,to:r)
+                    if let d = r.representation(using:.png,properties:[:]),d.count>10000 {
+                        do {
+                            try d.write(to:PetRun.debugDirectory.appendingPathComponent("ui-menu.png"),options:.atomic)
+                            saved = true
+                        } catch { kfLog("test: menu snapshot failed") }
                     }
                 }
+                let dialogs = RiverPreview.capture(in:PetRun.debugDirectory)
+                let controls = face.subviews.compactMap { $0 as? RiverControlButton }
+                let menuFocus = !controls.isEmpty && controls.allSatisfy {
+                    $0.focusRingType == .none && $0.cell?.focusRingType == NSFocusRingType.none
+                }
+                KFDialog.checkKeyWindow(in: PetRun.debugDirectory) { focus in
+                    let clicked = face.activate(.mishap)
+                    DispatchQueue.main.asyncAfter(deadline:.now()+1.15) {
+                        let active = self.petController.petView.state == "miss"
+                        done(saved && dialogs && clicked && active && menuFocus && focus,
+                             "menu=\(saved) panels=\(dialogs) trigger=\(active) menuFocus=\(menuFocus) focus=\(focus)")
+                    }
+                }
+            }
+        case "audio":
+            runAudioTest(done)
+        case "themecycle", "assets":
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.6) {
+                let lib = SpriteLibrary.shared
+                let (loaded,total) = lib.validateThemeFrames()
+                let states = KFCore.Anim.allCases.map { $0.name } + ["visitor_idle","visitor_fly","visitor_sing"]
+                let root = Bundle.main.resourceURL?.appendingPathComponent("Sprites")
+                let dirs = root.flatMap { try? FileManager.default.contentsOfDirectory(atPath:$0.path) } ?? []
+                let ok = dirs.filter { !$0.hasPrefix(".") } == ["fluff"] && lib.currentTheme == "fluff"
+                    && loaded == total && total == lib.manifest.sequences.values.reduce(0, { $0 + $1.count })
+                    && Set(states) == Set(lib.manifest.sequences.keys) && Set(states) == Set(lib.manifest.fps.keys)
+                    && states.allSatisfy { lib.sequence($0)?.isEmpty == false }
+                    && lib.sequence("miss")?.count == 99 && lib.fps("miss") == 15
+                    && lib.cachedBytes <= SpriteLibrary.frameBudget && lib.cachedCount <= SpriteLibrary.frameLimit
+                kfLog("TEST theme=fluff frames=\(loaded) total=\(total) cached=\(lib.cachedCount) bytes=\(lib.cachedBytes) ok=\(ok)")
+                done(ok,"fluff:\(loaded)/\(total)")
+            }
+        case "miss":
+            let lib = SpriteLibrary.shared
+            let view = petController.petView
+            let theme = Settings.shared.theme
+            let items = menuModel
+            guard let index = items.items.firstIndex(where: { $0.action == #selector(doMiss) }),
+                  let seq = lib.sequence("miss"), seq.count == 99, lib.fps("miss") == 15 else {
+                done(false, "menu or sequence missing")
+                return
+            }
+            var samples = Set<String>()
+            var restored = false
+            var captures = 0
+            view.didDisplayFrame = { [weak self, weak view] in
+                guard let self, let view else { return }
+                if view.state == "miss", let frame = seq.firstIndex(of: view.lastName) {
+                    samples.insert(view.lastName)
+                    if captures < 6, frame >= [0, 18, 37, 52, 72, 92][captures] {
+                        self.writeDebugSnapshot("kf_miss_\(captures)")
+                        captures += 1
+                    }
+                } else if !samples.isEmpty, view.state == "idle", lib.sequence("idle")?.contains(view.lastName) == true {
+                    restored = true
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.7) {
+                self.writeDebugSnapshot("kf_before")
+                items.performActionForItem(at: index)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 9.8) {
+                view.didDisplayFrame = nil
+                let ok = captures == 6 && restored && lib.currentTheme == theme && lib.cachedCount <= SpriteLibrary.frameLimit
+                    && lib.cachedBytes <= SpriteLibrary.frameBudget && samples.count >= min(70, Set(seq).count)
+                done(ok, "theme=\(theme) distinct=\(samples.count) restored=\(restored) snapshots=\(captures) cached=\(lib.cachedCount) bytes=\(lib.cachedBytes)")
             }
         case "vis_toggle":
             // 隐藏(死掉掉出)→ 验证不可见+无幽灵特效 → 再显示(破壳)
@@ -306,9 +406,11 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 let shown = (beh?.isVisible ?? false) && (self.petController?.window?.isVisible ?? false)
                 let st = beh?.currentStateForLog() ?? "?"
                 // 破壳 1.4s 后 think 已开跑,sleep/walk 等都合法;只要活着+可见+不在 dead
-                let alive = ["idle","walk","fly","sing","watch","sun","sleep","eat","peck","poop","happy","hide","shake","puff","shiver","forage","egg"].contains(st)
+                let alive = ["idle","walk","fly","sing","watch","sun","sleep","eat","peck","poop","happy","hide","shake","puff","shiver","forage","miss","egg"].contains(st)
                 done(shown && alive, "visible=\(shown) state=\(st)")
             }
+        case "scene_fish", "scene_weather", "scene_guests":
+            SceneAudit.start(name, behavior: petController.behavior, view: petController.petView, done: done)
         case "weather_acts":
             // 天气新动作端到端(v1.5.0 B):抖水(shake 序列+水珠粒子)→ 躲雨(飞栖窗+hide 序列)。
             // 素材缺失/序列名错在这里现形(状态不对=帧没渲染);快照正立性由 runner 像素校验
@@ -355,13 +457,12 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 Growth.shared.intimacy = 100
                 kfLog("TEST hatch injected=100 shouldHatch=\(Growth.shared.shouldHatch)")
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 12.0) { [weak self] in
-                guard let self = self else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 12.0) {
                 let ok = !Growth.shared.shouldHatch
                     && Growth.shared.hatchCount == hatchBefore + 1
                     && Growth.shared.intimacy == 40
-                UserDefaults.standard.removeObject(forKey: "kingfisher.growth.intimacy")
-                UserDefaults.standard.removeObject(forKey: "kingfisher.growth.hatchCount")
+                PetRun.defaults.removeObject(forKey: "kingfisher.growth.intimacy")
+                PetRun.defaults.removeObject(forKey: "kingfisher.growth.hatchCount")
                 done(ok, "hatch×\(Growth.shared.hatchCount) intimacy=\(Growth.shared.intimacy)(事件应已播+回落40)")
             }
         default:
@@ -369,57 +470,422 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
+    /// KF_AUDIO opts into actual, brief output. Check progression in AVAudioPlayer,
+    /// rejoining mid-scene, changing rate and cancellation against the real menu actions.
+    private func runAudioTest(_ finish:@escaping (Bool,String)->Void) {
+        guard PetRun.isIsolated,PetRun.canPlayAudio else { finish(false,"KF_AUDIO=1 required"); return }
+        let lib=SpriteLibrary.shared
+        var errors=[String]()
+        var prior=0.0
+        func check(_ ok:Bool,_ label:String) {
+            kfLog("audio test \(label) playing=\(lib.liveCue) at=\(lib.cueElapsed) rate=\(lib.cueRate) ok=\(ok)")
+            if !ok { errors.append(label) }
+        }
+        func after(_ delay:TimeInterval,_ block:@escaping ()->Void) {
+            DispatchQueue.main.asyncAfter(deadline:.now()+delay,execute:block)
+        }
+        after(1.65) { self.doSing() }
+        after(1.79) { check(lib.liveCue=="sing" && lib.cueElapsed>0,"sing") }
+        after(1.84) { self.doSing() }
+        after(2.02) { check(lib.liveCue=="sing" && lib.cueElapsed>0,"repeat-sing") }
+        after(2.1) { self.doMiss() }
+        after(3.45) {
+            check(lib.liveCue=="miss" && lib.cueElapsed>0,"miss")
+            prior=lib.cueElapsed
+            Settings.shared.speed=1.25
+        }
+        after(3.8) {
+            check(lib.cueElapsed>prior+0.2 && abs(lib.cueRate-1.25)<0.01,"speed")
+            prior=lib.cueElapsed
+            self.toggleSound()
+        }
+        after(3.96) {
+            check(lib.liveCue.isEmpty,"mute")
+            self.toggleSound()
+        }
+        after(4.23) {
+            check(lib.liveCue=="miss" && lib.cueElapsed>prior,"resume")
+            Settings.shared.speed=1
+            self.petController.behavior.petViewWasClicked()
+        }
+        after(4.35) {
+            check(lib.liveCue=="happy" && lib.cueElapsed>0,"click")
+            lib.mutedForSleep=true
+            self.previewSound()
+            check(lib.liveCue.isEmpty,"sleep")
+            lib.mutedForSleep=false
+        }
+        after(4.65) { self.previewSound() }
+        after(4.73) {
+            check(lib.liveCue=="peep_0","preview")
+            lib.pauseAllPeeps()
+            finish(errors.isEmpty,"failures=\(errors)")
+        }
+    }
+
     /// 调试:把当前视图渲染成 PNG 并记录窗口信息(不经过屏幕录制权限)
-    private func writeDebugSnapshot() {
+    private func writeDebugSnapshot(_ name: String = "kf_snapshot") {
         let view = petController.petView
         let lib = SpriteLibrary.shared
         let info = """
-        帧数 = \(lib.frames.count)
+        主题 = \(lib.currentTheme)
+        动作 = \(view.state)
+        当前帧 = \(view.lastName)
+        缓存 = \(lib.cachedCount) 张 / \(lib.cachedBytes) 字节
         序列 = \(lib.manifest.sequences.keys.sorted().joined(separator: ","))
         窗口 frame = \(petController.window?.frame ?? .zero)
         屏幕 frame = \(NSScreen.main?.frame ?? .zero)
         可见 frame = \(NSScreen.main?.visibleFrame ?? .zero)
         视图 bounds = \(view.bounds)
         """
-        try? info.write(toFile: "/tmp/kf_snapshot_debug.log", atomically: true, encoding: .utf8)   // 别覆写主日志(TEST 行会被抹掉)
-
-        let w = Int(view.bounds.width), h = Int(view.bounds.height)
-        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil,
-                                         pixelsWide: max(w, 1), pixelsHigh: max(h, 1),
-                                         bitsPerSample: 8, samplesPerPixel: 4,
-                                         hasAlpha: true, isPlanar: false,
-                                         colorSpaceName: .deviceRGB,
-                                         bytesPerRow: 0, bitsPerPixel: 0) else { return }
+        let dir = PetRun.debugDirectory
+        try? info.write(to: dir.appendingPathComponent(name + "_debug.log"), atomically: true, encoding: .utf8)
+        view.layoutSubtreeIfNeeded()
+        // Use the view's AppKit coordinates, including the flipped geometry and backing scale.
+        // A raw CALayer.render(in:) into a y-up bitmap reverses this layer-backed NSView.
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
         view.cacheDisplay(in: view.bounds, to: rep)
         if let data = rep.representation(using: .png, properties: [:]) {
-            try? data.write(to: URL(fileURLWithPath: "/tmp/kf_snapshot.png"))
+            try? data.write(to: dir.appendingPathComponent(name + ".png"), options: .atomic)
         }
     }
 
     // MARK: - 菜单栏
-    private func configureStatusItem() {
-        let button = statusItem.button
-        let icon = SpriteLibrary.shared.frame("idle_0")?.image
-        if let icon = icon {
-            let sized = NSImage(size: NSSize(width: 18, height: 18))
-            sized.lockFocus()
-            icon.draw(in: NSRect(x: 0, y: 0, width: 18, height: 18),
-                      from: .zero, operation: .sourceOver, fraction: 1)
-            sized.unlockFocus()
-            sized.isTemplate = false
-            button?.image = sized
+    /// Exercise the real status-item popover, including the time in which a
+    /// transient popover would normally dismiss. No screen capture is required.
+    private func runMoreTest(_ done: @escaping (Bool, String) -> Void) {
+        guard PetRun.isIsolated, let sender = statusItem.button, let crack = crackCtl else {
+            done(false,"no status button or crack controller")
+            return
         }
-        button?.toolTip = Language.t("statusitem.tooltip")
-        button?.setAccessibilityLabel(Language.t("ax.tooltip"))
+        let originalBird = crack.bird
+        var errors = [String]()
+        func verify(_ ok: Bool, _ reason: String) { if !ok { errors.append(reason) } }
+        func finish() {
+            self.riverPopover.performClose(nil)
+            crack.clear()
+            crack.bird = originalBird
+            done(errors.isEmpty,errors.isEmpty ? "plain=ok crack=ok language=ok back=ok repair=ok" :
+                    errors.joined(separator:","))
+        }
+        func snapshot(_ view: NSView, _ name: String) -> Bool {
+            view.layoutSubtreeIfNeeded()
+            guard let rep = view.bitmapImageRepForCachingDisplay(in:view.bounds) else { return false }
+            view.cacheDisplay(in:view.bounds,to:rep)
+            guard let bytes = rep.representation(using:.png,properties:[:]), bytes.count > 10000 else { return false }
+            do {
+                try bytes.write(to:PetRun.debugDirectory.appendingPathComponent(name+".png"),options:.atomic)
+                return true
+            } catch { return false }
+        }
+        func hasImpact(_ point: NSPoint) -> Bool {
+            NSApp.windows.contains { win in
+                guard win.level == .statusBar, win.isVisible, win.ignoresMouseEvents, win.frame.contains(point) else { return false }
+                let p = win.convertPoint(fromScreen:point)
+                return win.contentView?.layer?.sublayers?.contains(where: {
+                    $0.mask is CAShapeLayer && hypot($0.position.x-p.x,$0.position.y-p.y) < 3
+                }) == true
+            }
+        }
+        func check(_ withCrack: Bool) {
+            let tag = withCrack ? "crack" : "plain"
+            guard let face = self.menuFace, let win = face.window, let more = face.moreButton,
+                  self.riverPopover.isShown, win.isVisible else {
+                verify(false,tag+"-not-open")
+                finish()
+                return
+            }
+            func stillOpen() -> Bool {
+                self.riverPopover.isShown && self.riverPopover.contentViewController?.view === face &&
+                face.window === win && win.isVisible
+            }
+            func usable(_ button: NSButton?) -> Bool {
+                guard let button, button.isEnabled, !button.isHiddenOrHasHiddenAncestor,
+                      !button.visibleRect.isEmpty, button.window === win else { return false }
+                let center = NSPoint(x:button.bounds.midX,y:button.bounds.midY)
+                return face.hitTest(button.convert(center,to:face.superview)) === button
+            }
+            let point = win.convertPoint(toScreen:more.convert(NSPoint(x:more.bounds.midX,y:more.bounds.midY),to:nil))
+            if withCrack {
+                // Match the menu's display even when the pet lives on another monitor.
+                crack.bird = win
+                crack.peck(at:point)
+            }
+            verify(hasImpact(point) == withCrack, tag+"-overlay")
+            verify(usable(more),tag+"-more-hit")
+            verify(face.activate(.more),tag+"-more")
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.34) {
+                guard stillOpen(), let page = face.currentPage, page.page == "more" else {
+                    verify(false,tag+"-lost-popover")
+                    finish()
+                    return
+                }
+                verify(snapshot(face,withCrack ? "ui-more-crack" : "ui-more"),tag+"-png")
+                verify(usable(page.backButton) && usable(page.button("repair")),tag+"-hit")
+                verify(usable(page.button("language")),tag+"-language-hit")
+                verify(usable(page.button("album")),tag+"-album-hit")
+                page.button("album")?.performClick(nil)
+                if let album=face.currentPage, album.page=="album" {
+                    verify(stillOpen() && GrowthAlbum.keys.allSatisfy { album.button("memory-"+$0) != nil },tag+"-album")
+                    if !withCrack { verify(snapshot(face,"ui-album"),"album-png") }
+                    album.backButton.performClick(nil)
+                } else { verify(false,tag+"-no-album") }
+                verify(usable(page.button("scenes")),tag+"-scenes-hit")
+                page.button("scenes")?.performClick(nil)
+                if let child = face.currentPage, child.page == "scenes" {
+                    verify(stillOpen() && (9...17).allSatisfy { child.button("scene-\($0)")?.isEnabled == true },tag+"-scenes")
+                    if !withCrack { verify(snapshot(face,"ui-scenes"),"scene-png") }
+                    child.backButton.performClick(nil)
+                } else { verify(false,tag+"-no-scenes") }
+                page.button("language")?.performClick(nil)
+                if let child = face.currentPage, child.page == "language" {
+                    verify(stillOpen() && usable(child.button("lang-system")),tag+"-language")
+                    if !withCrack { verify(snapshot(face,"ui-more-language"),"language-png") }
+                    child.backButton.performClick(nil)
+                } else { verify(false,tag+"-no-language") }
+                verify(face.currentPage === page && stillOpen(),tag+"-nested-back")
+                if withCrack {
+                    verify(hasImpact(point),"lost-impact")
+                    page.button("repair")?.performClick(nil)
+                    verify(stillOpen() && !hasImpact(point),"repair")
+                    verify(snapshot(face,"ui-more-repaired"),"repair-png")
+                }
+                page.backButton.performClick(nil)
+                verify(stillOpen() && face.currentPage == nil && usable(more),tag+"-back")
+                if withCrack {
+                    verify(snapshot(face,"ui-more-back"),"back-png")
+                    finish()
+                } else {
+                    check(true)
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+1.15) {
+            crack.clear()
+            self.presentRiverMenu(sender)
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.50) { check(false) }
+        }
+    }
 
+    private func makeMenuFace() -> RiverMenu {
+        let status = [weather.statusMenuItem, lanStatusItem]
+            .compactMap { row -> String? in
+                guard let row, !row.isHidden else { return nil }
+                return row.title
+            }.joined(separator:"  ·  ")
+        let ui = RiverMenu(visible:petController?.behavior.isOnScreen == true,
+                           status:status,needsAccess:dnd.axBroken,popover:riverPopover) { [weak self] choice,source in
+            guard let self else { return }
+            if choice == .more {
+                if let face = source.superview as? RiverMenu { self.openMore(in:face) }
+                return
+            }
+            if choice == .sound { self.toggleSound(); return }
+            if choice == .audition { self.previewSound(); return }
+            self.riverPopover.performClose(nil)
+            switch choice {
+            case .call: self.callOver()
+            case .sing: self.doSing()
+            case .mishap: self.doMiss()
+            case .feed: self.doFeed()
+            case .fish: self.doFish()
+            case .perch: self.doPerch()
+            case .peck: self.doPeck()
+            case .visibility: self.toggleVisibility()
+            case .settings: self.showSettings()
+            case .quit: self.quit()
+            case .access: self.openAccessibilitySettings()
+            case .sound,.audition,.more: break
+            }
+        }
+        menuFace = ui
+        return ui
+    }
+
+    // Present additional actions as pages of the existing popover. Opening
+    // an NSMenu from a transient popover starts a second tracking session and
+    // can dismiss the popover, particularly when a glass overlay is present.
+    private func openMore(in face: RiverMenu) {
+        typealias E = RiverMore.Entry
+        let t = RiverStyle.text
+        menuNeedsUpdate(menuModel)
+        func entry(_ id: String, _ action: Selector, _ icon: String) -> E? {
+            guard let it = menuModel.items.first(where: { $0.action == action && !$0.isHidden }) else { return nil }
+            return E(id, it, icon: icon)
+        }
+        var groups = [[E]]()
+        groups.append([
+            sceneMenu.map { E("scenes",$0,icon:"sun_3") },
+            entry("peck",#selector(doPeck),"peck_3"),
+            entry("repair",#selector(repairScreen),"bandage")
+        ].compactMap { $0 })
+        let album = NSMenuItem(title:t("成长相册","First moments"), action:nil, keyEquivalent:"")
+        album.submenu = NSMenu(title: album.title)
+        groups.append([E("album", album, icon:"photo.on.rectangle", detail:"\(GrowthAlbum.count) / 5")])
+        var neighbors = [E]()
+        if let it = lanVisitItem, !it.isHidden {
+            neighbors.append(E("visit",it,icon:"visitor_fly_4",title:Language.t("lan.visitMenu")))
+        }
+        if let it = lanFishItem, !it.isHidden {
+            neighbors.append(E("fish",it,icon:"fly_fish_3",title:Language.t("lan.fishMenu")))
+        }
+        groups.append(neighbors)
+        var preferences = [E]()
+        if let login = autoLoginMenuItem {
+            let text = login.title == Language.t("menu.autoLogin") ? login.title :
+                t("在系统设置中允许自启…","Allow login in System Settings…")
+            preferences.append(E("login", login, icon:"sunrise", title:text))
+        }
+        if let it = menuModel.items.first(where: { $0.submenu?.items.first?.action == #selector(switchLanguage(_:)) }) {
+            let current = it.submenu?.items.first { $0.state == .on }?.title ?? ""
+            preferences.append(E("language",it,icon:"globe",detail:current))
+        }
+        groups.append(preferences)
+        var info = [
+            entry("update",#selector(checkUpdate),"arrow.triangle.2.circlepath"),
+            entry("about",#selector(showAbout),"info.circle")
+        ].compactMap { $0 }
+        if let dev = menuModel.items.first(where: { $0.submenu != nil && $0.title.hasPrefix("🧪") }) {
+            info.append(E("developer",dev,icon:"hammer",title:t("开发测试","Developer tools")))
+        }
+        groups.append(info)
+        presentMorePage(in: face, id:"more", title:t("更多","More"),
+                        subtitle:t("翡 · 小毛团","Fei · Fluff"), bird:"watch_3", groups:groups)
+    }
+
+    private func presentMorePage(in face: RiverMenu, id: String, title: String, subtitle: String,
+                                 bird: String, groups: [[RiverMore.Entry]]) {
+        let page = RiverMore(frame:face.bounds,page:id,title:title,detail:subtitle,bird:bird,groups:groups,
+            back: { [weak face] in face?.pop() },
+            select: { [weak self,weak face] row in
+                guard let self, let face else { return }
+                self.chooseMore(row, in:face)
+            })
+        face.push(page)
+    }
+
+    private func chooseMore(_ entry: RiverMore.Entry, in face: RiverMenu) {
+        let item = entry.item
+        guard !item.isHidden, item.isEnabled else { return }
+        dnd.menuInteracted()
+        if let submenu = item.submenu {
+            if entry.id == "album" {
+                let rows=GrowthAlbum.items.map { moment in
+                    let item=NSMenuItem(title:moment.title, action:nil, keyEquivalent:"")
+                    return RiverMore.Entry("memory-"+moment.id,item,icon:moment.art,
+                           detail:GrowthAlbum.date(moment.id) ?? RiverStyle.text("待收集","To discover"))
+                }
+                let g = Growth.shared
+                let detail = RiverStyle.text("亲密度","Bond") + " \(g.intimacy)/100 · " + RiverStyle.text("孵化","Hatched") + " \(g.hatchCount)"
+                presentMorePage(in:face,id:"album",title:entry.title,subtitle:detail,
+                                bird:"happy_2",groups:[rows])
+                return
+            }
+            if entry.id == "scenes" {
+                let rows = zip(scenes, submenu.items).map { choice, menuItem in
+                    RiverMore.Entry("scene-\(choice.action.rawValue)",menuItem,icon:choice.image)
+                }
+                presentMorePage(in:face,id:"scenes",title:entry.title,
+                                subtitle:RiverStyle.text("点播一次，不改变天气设置","Play once · weather stays on auto"),
+                                bird:"sun_3",groups:[Array(rows.prefix(4)),Array(rows.dropFirst(4))])
+                return
+            }
+            let language = entry.id == "language"
+            let peer = entry.id == "visit" || entry.id == "fish"
+            if peer { menuNeedsUpdate(submenu) }
+            var groups = [[RiverMore.Entry]()]
+            for (index,child) in submenu.items.enumerated() where !child.isHidden {
+                if child.isSeparatorItem {
+                    groups.append([])
+                    continue
+                }
+                let id = language ? "lang-" + (child.representedObject as? String ?? "") : "item-\(index)"
+                let icon = language ? (id == "lang-system" ? "globe" : "character.bubble") :
+                    (peer ? "visitor_idle_0" : "hammer")
+                groups[groups.count-1].append(RiverMore.Entry(id,child,icon:icon))
+            }
+            let title = entry.id == "fish" ? RiverStyle.text("给邻居送条鱼","Share a fish") : entry.title
+            let subtitle = language ? RiverStyle.text("选择界面语言","Choose a language") :
+                peer ? RiverStyle.text("选择已配对的邻居","Choose a paired neighbor") : ""
+            presentMorePage(in:face,id:entry.id,title:title,subtitle:subtitle,
+                            bird:peer ? "visitor_idle_0" : "sing_4",groups:groups)
+            return
+        }
+        guard let action = item.action else { return }
+        // A repair can be acknowledged in place. Only a final action that
+        // leaves the menu (e.g. peck, update, language change) needs dismissal.
+        if entry.id == "repair" {
+            if NSApp.sendAction(action,to:item.target,from:item) { face.currentPage?.confirmRepair() }
+            return
+        }
+        riverPopover.performClose(nil)
+        NSApp.sendAction(action,to:item.target,from:item)
+    }
+
+    @objc private func openRiverMenu(_ sender: NSStatusBarButton) {
+        if riverPopover.isShown { riverPopover.performClose(nil); return }
+        dnd.menuInteracted()
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
+            showNativeMenu(sender)
+            return
+        }
+        presentRiverMenu(sender)
+    }
+
+    private func showNativeMenu(_ sender: NSStatusBarButton) {
+        menuModel.popUp(positioning:nil,at:NSPoint(x:0,y:sender.bounds.maxY),in:sender)
+    }
+
+    private func presentRiverMenu(_ sender: NSStatusBarButton) {
+        let vc = NSViewController()
+        vc.view = makeMenuFace()
+        vc.preferredContentSize = vc.view.frame.size
+        riverPopover.contentViewController = vc
+        riverPopover.contentSize = vc.view.frame.size
+        riverPopover.behavior = .transient
+        riverPopover.animates = true
+        riverPopover.show(relativeTo:sender.bounds,of:sender,preferredEdge:.minY)
+        // Keep translucent status-bar-level artwork below this menu.
+        if let window = vc.view.window, window.level.rawValue < NSWindow.Level.popUpMenu.rawValue {
+            window.level = .popUpMenu
+        }
+        vc.view.window?.makeFirstResponder(nil)
+    }
+
+    @objc private func previewSound() { SpriteLibrary.shared.previewSound() }
+
+    private func configureStatusItem() {
         let menu = NSMenu()
-        menu.autoenablesItems = false   // 系统自动启用会覆盖 isEnabled(老板实测:无邻居时串门/送鱼不置灰的根因)
-        menu.addItem(item(Language.t("menu.callOver"), action: #selector(callOver)))
-        menu.addItem(item(Language.t("menu.fish"), action: #selector(doFish)))
-        menu.addItem(item(Language.t("menu.sing"), action: #selector(doSing)))
-        menu.addItem(item(Language.t("menu.feed"), action: #selector(doFeed)))
-        menu.addItem(item(Language.t("menu.perch"), action: #selector(doPerch)))
-        menu.addItem(item(Language.t("menu.peck"), action: #selector(doPeck)))
+        menu.autoenablesItems = false
+        interactionItems.removeAll()
+        func interaction(_ key: String, _ symbol: String, _ action: Selector) {
+            let mi = item(Language.t(key), action: action)
+            mi.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            if key == "menu.miss" { mi.toolTip = Language.t("menu.missHint") }
+            interactionItems.append(mi)
+            menu.addItem(mi)
+        }
+        interaction("menu.callOver", "hand.wave", #selector(callOver))
+        interaction("menu.fish", "fish", #selector(doFish))
+        interaction("menu.miss", "water.waves", #selector(doMiss))
+        interaction("menu.sing", "music.note", #selector(doSing))
+        interaction("menu.feed", "heart", #selector(doFeed))
+        interaction("menu.perch", "macwindow", #selector(doPerch))
+        interaction("menu.peck", "cursorarrow.click", #selector(doPeck))
+        let scene = NSMenuItem(title: RiverStyle.text("场景","Scenes"), action:nil, keyEquivalent:"")
+        let list = NSMenu()
+        list.autoenablesItems = false
+        for option in scenes {
+            let choice = item(option.title,action:#selector(playScene(_:)))
+            choice.tag = Int(option.action.rawValue)
+            list.addItem(choice)
+        }
+        scene.submenu = list
+        sceneMenu = scene
+        interactionItems.append(scene)
+        menu.addItem(scene)
+        menu.addItem(.separator())
         menu.addItem(item(Language.t("menu.toggleVisibility"), action: #selector(toggleVisibility)))
         // 局域网小鸟(v1.7.0;设置开才显示):状态行 + 串门 + 送鱼
         let lanStatus = NSMenuItem(title: "🐦 " + Language.t("lan.none"), action: nil, keyEquivalent: "")
@@ -464,9 +930,24 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         weather.statusMenuItem = wxItem
         weather.refreshMenuTitle()
         menu.addItem(.separator())
+        if let button = statusItem.button {
+            let icon = RiverStyle.art("tray") ?? SpriteLibrary.shared.portrait(theme:"fluff",size:21)
+            icon?.size = NSSize(width:21,height:21)
+            icon?.isTemplate = false
+            button.image = icon
+            button.toolTip = Language.t("statusitem.tooltip")
+            button.setAccessibilityLabel(Language.t("ax.tooltip"))
+            button.target = self
+            button.action = #selector(openRiverMenu(_:))
+            button.sendAction(on:[.leftMouseUp,.rightMouseUp])
+        }
         soundMenuItem = item(Language.t("menu.soundOn"), action: #selector(toggleSound))
         menu.addItem(soundMenuItem)
+        let testSound = item(Language.t("menu.previewSound"),action:#selector(previewSound))
+        previewMenuItem = testSound
+        menu.addItem(testSound)
         autoLoginMenuItem = item(Language.t("menu.autoLogin"), action: #selector(toggleAutoLogin))
+        autoLoginMenuItem.isEnabled = !PetRun.isIsolated
         menu.addItem(autoLoginMenuItem)
         menu.addItem(item(Language.t("menu.repairScreen"), action: #selector(repairScreen)))
         menu.addItem(item(Language.t("menu.settings"), action: #selector(showSettings)))
@@ -485,6 +966,7 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menu.addItem(langItem)
         menu.addItem(.separator())
         let cuItem = item(Language.t("menu.checkUpdate"), action: #selector(checkUpdate))
+        cuItem.isEnabled = !PetRun.isIsolated
         menu.addItem(cuItem)
         updater.menuItem = cuItem   // 拆分后由 UpdateService 持有
         if updater.foundVersion != nil {   // 评审 A20:切语言重建菜单,静默发现新版的标注不丢
@@ -500,7 +982,17 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         // 菜单交互宽限(NSMenuDelegate):用户开菜单=正在跟鸟互动,60s 内勿扰不隐身
         menu.delegate = self
-        statusItem.menu = menu
+        menuModel = menu
+        for it in menu.items {
+            let icons: [Selector:String] = [
+                #selector(quit):"power", #selector(toggleAutoLogin):"sunrise",
+                #selector(checkUpdate):"arrow.triangle.2.circlepath",#selector(showAbout):"info.circle",
+                #selector(repairScreen):"bandage",#selector(showSettings):"slider.horizontal.3",
+                #selector(toggleVisibility):"eye",#selector(previewSound):"waveform"
+            ]
+            if let tag=it.action,let name=icons[tag] { it.image = NSImage(systemSymbolName:name,accessibilityDescription:nil) }
+        }
+        langItem.image = NSImage(systemSymbolName:"globe",accessibilityDescription:nil)
         refreshMenuState()
     }
 
@@ -576,17 +1068,14 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     @objc private func devGrowthNear() { Growth.shared.intimacy = 99; kfLog("dev: 亲密度=99(再 +1 触发孵化)") }
     @objc private func devGrowthReset() { Growth.shared.intimacy = 0; kfLog("dev: 亲密度重置 0") }
     @objc private func devDlgAx() {
-        let p = Bundle.main.bundleURL.path
-        KFDialog.show(title: "「翡」需要辅助功能权限",
-                      message: "勿扰模式(全屏看片/放音时鸟自动隐身静音)依赖辅助功能。\n\n请到 系统设置 → 隐私与安全性 → 辅助功能,删除旧的「翡」后重新添加并勾选(选择:\(p))",
-                      buttons: ["打开系统设置", "稍后"], width: 480) { _ in }
+        AccessNotice.show(path: Bundle.main.bundleURL.path) { _ in }
     }
     @objc private func devDlgUpdate() {
-        KFDialog.show(title: "发现新版本", message: "当前 v1.5.1。前往下载?",
+        KFDialog.show(title: "发现新版本", message: "当前 v2.1.1。前往下载?",
                       buttons: ["下载并更新", "打开 Releases 页", "稍后"]) { _ in }
     }
     @objc private func devDlgLatest() {
-        KFDialog.show(title: "已是最新版本", message: "v1.5.1", buttons: [Language.t("update.ok")]) { _ in }
+        KFDialog.show(title: "已是最新版本", message: "v2.1.1", buttons: [Language.t("update.ok")]) { _ in }
     }
     private var devProgressTimer: Timer?
     @objc private func devDlgProgress() {
@@ -611,6 +1100,7 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func handleLanEvent(_ ev: LanBirds.Event) {
         switch ev {
         case .peersChanged:
+            settingsWindowController?.neighborsChanged()
             refreshLanMenu()
             promptPairingForUnknownPeers()
         case .peepReceived:
@@ -670,6 +1160,12 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     // MARK: - LAN 目标子菜单(打开时按双向在线邻居重建)
 
     public func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === menuModel {
+            refreshLoginItem()
+            let visible = petController?.behavior.isOnScreen == true
+            for mi in interactionItems { mi.isEnabled = visible }
+            return
+        }
         let isVisit = menu.title == "visit"
         guard menu.title == "visit" || menu.title == "fish" else { return }
         menu.removeAllItems()
@@ -683,7 +1179,7 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         for name in dual {
             // 冷却标到鸟上(老板令):该邻居串门冷却中 → 名字后带剩余分钟
             let title = isVisit && !lan.visitCooldownPassed(name)
-                ? "\(name) · 串门冷却 \(lan.visitCooldownRemainingMinutes(name)) 分"
+                ? name + " · " + String(format: Language.t("lan.visitCooldownLeft"), lan.visitCooldownRemainingMinutes(name))
                 : name
             let it = NSMenuItem(title: title,
                                 action: isVisit ? #selector(lanVisitTargetAction) : #selector(lanFishTargetAction),
@@ -770,8 +1266,10 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func refreshMenuState() {
         soundMenuItem.title = Language.t(Settings.shared.soundOn ? "menu.soundOn" : "menu.soundOff")
-        let on = UserDefaults.standard.bool(forKey: Self.kAutoLogin)
-        autoLoginMenuItem.state = on ? .on : .off
+        soundMenuItem.image = NSImage(systemSymbolName:Settings.shared.soundOn ? "speaker.wave.2" : "speaker.slash",accessibilityDescription:nil)
+        previewMenuItem?.isEnabled = Settings.shared.soundOn
+        menuFace?.updateAudio()
+        refreshLoginItem()
     }
 
     private func item(_ title: String, action: Selector) -> NSMenuItem {
@@ -791,6 +1289,11 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let behavior = petController.behavior
         guard behavior.isOnScreen else { return }   // 隐藏时不响应(与 Windows 一致;恢复入口只有显示/隐藏)
         behavior.startFish()
+    }
+
+    @objc private func doMiss() {
+        guard petController.behavior.isOnScreen else { return }
+        petController.behavior.startMiss()
     }
 
     @objc private func doSing() {
@@ -859,14 +1362,15 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         branchCtl?.suspend()
         Effects.clearAll()                     // 清所有特效窗口(太阳/水花/zzz/音符)
         crackCtl?.setVisible(false)            // 裂纹覆盖层也隐藏
+        poopCtl?.setAllHidden(true)
+        branchCtl?.hideNow()
         kfLog("willSleep done effects=\(Effect.active.count)")
     }
 
-    /// 系统唤醒:清场(保险)+ 显示裂纹 + 恢复常驻 timer + 鸟赖床 2–4 秒后醒来。
+    /// 先清场，确认屏幕亮起且未处于全屏勿扰后再恢复各层。
     @objc private func systemDidWake() {
         kfLog("didWake effects=\(Effect.active.count)")
         Effects.clearAll()
-        crackCtl?.setVisible(true)
         // 统一恢复入口:3s 延迟 + DarkWake 守卫 + 幂等 + 必重启 watchdog
         resumeAfterWake()
     }
@@ -930,9 +1434,11 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 kfLog("wake resume cancelled: display asleep in 3s window")
                 return
             }
-            self.watchdog.start()
+            if !PetRun.isIsolated { self.watchdog.start() }
             if self.petController?.behavior.isVisible == true,   // 隐藏鸟不空转
                self.petController?.behavior.dndActive == false {   // 评审 A7:勿扰中唤醒也不空转(窗口还 orderOut 着)
+                self.crackCtl?.setVisible(true)
+                self.poopCtl?.setAllHidden(false)
                 self.poopCtl?.resume()
                 self.branchCtl?.resume()
             }
@@ -946,15 +1452,20 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         switch key {
         case "kingfisher.settings.soundOn":
             SpriteLibrary.shared.soundOn = Settings.shared.soundOn
-            soundMenuItem.title = Language.t(Settings.shared.soundOn ? "menu.soundOn" : "menu.soundOff")
-        case "kingfisher.settings.theme":
-            SpriteLibrary.shared.reload(theme: Settings.shared.theme)
+            refreshMenuState()
+            if Settings.shared.soundOn {
+                if let view=petController?.petView,view.state=="miss" {
+                    SpriteLibrary.shared.syncMishap(with:view)
+                } else { SpriteLibrary.shared.previewSound() }
+            }
+        case "kingfisher.settings.speed":
+            SpriteLibrary.shared.updateMishapRate()
         case "kingfisher.settings.weatherEnabled", "kingfisher.settings.weatherCity",
              "kingfisher.settings.weatherProvider", "kingfisher.settings.weatherKey",
              "kingfisher.settings.weatherHost":
-            weather.settingsChanged()   // 开着 → 重启换源/换城市即刷;关 → stop 清系数
+            if PetRun.canUseServices { weather.settingsChanged() }
         case "kingfisher.settings.lanBirds":
-            LanBirds.shared.setEnabled(Settings.shared.lanBirds)
+            if PetRun.canUseServices { LanBirds.shared.setEnabled(Settings.shared.lanBirds) }
             lanStatusItem?.isHidden = !Settings.shared.lanBirds
             lanVisitItem?.isHidden = !Settings.shared.lanBirds
             lanFishItem?.isHidden = !Settings.shared.lanBirds
@@ -963,31 +1474,48 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
+    private func refreshLoginItem() {
+        guard !PetRun.isIsolated else { return }
+        let status = SMAppService.mainApp.status
+        autoLoginMenuItem.state = status == .enabled ? .on : .off
+        autoLoginMenuItem.title = status == .requiresApproval
+            ? RiverStyle.text("在系统设置中允许开机自启…", "Allow launch at login in System Settings…")
+            : Language.t("menu.autoLogin")
+    }
+
     @objc private func toggleAutoLogin() {
-        let key = Self.kAutoLogin
-        let on = UserDefaults.standard.bool(forKey: key)
-        if on {
-            try? SMAppService.mainApp.unregister()
-            UserDefaults.standard.set(false, forKey: key)
-        } else {
-            do {
-                try SMAppService.mainApp.register()
-                UserDefaults.standard.set(true, forKey: key)
-            } catch {
-                // 注册失败(用户未在系统设置允许等):不持久化
+        guard !PetRun.isIsolated else { return }
+        let service = SMAppService.mainApp
+        defer { refreshLoginItem() }
+        do {
+            switch service.status {
+            case .enabled:
+                try service.unregister()
+                PetRun.defaults.set(false, forKey: Self.kAutoLogin)
+            case .notRegistered:
+                try service.register()
+                PetRun.defaults.set(true, forKey: Self.kAutoLogin)
+                if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+            default:
+                SMAppService.openSystemSettingsLoginItems()
+            }
+        } catch {
+            kfLog("login: \(error.localizedDescription)")
+            KFDialog.show(title: Language.t("menu.autoLogin"), message: error.localizedDescription,
+                          buttons: [RiverStyle.text("打开系统设置", "Open System Settings"), Language.t("update.later")]) { index in
+                if index == 0 { SMAppService.openSystemSettingsLoginItems() }
             }
         }
-        autoLoginMenuItem.state = UserDefaults.standard.bool(forKey: key) ? .on : .off
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
         petController?.behavior.savePosition()
+        PetRun.clearIsolatedDefaults()
     }
 
-    /// 托盘菜单刚打开 = 用户正在跟鸟互动:60 秒内勿扰不隐身
-    /// (老板实测:点「检查更新」等网络的空档被勿扰收走鸟,弹窗一出又回来,像层级坏了)
+    /// 忽略菜单切换的短时窗口变化。真正进入全屏后应立即让出屏幕。
     public func menuWillOpen(_ menu: NSMenu) {
-        dnd.dndGraceUntil = CACurrentMediaTime() + 60
+        dnd.menuInteracted()
     }
 
     @objc private func checkUpdate() {
@@ -995,22 +1523,98 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     @objc private func showAbout() {
-        let alert = NSAlert()
-        alert.messageText = Language.t("about.title")
-        let cur = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "dev"
-        alert.informativeText = String(format: Language.t("about.version"), cur) + "\n\n" + Language.t("about.body")
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: Language.t("about.github"))
-        alert.addButton(withTitle: Language.t("about.ok"))
-        if let img = SpriteLibrary.shared.frame("idle_0")?.image {
-            alert.icon = img
-        }
-        if alert.runModal() == .alertFirstButtonReturn {
-            NSWorkspace.shared.open(URL(string: "https://github.com/hizml/KingfisherPet")!)   // 仓库地址
+        if let aboutDialog { aboutDialog.bringToFront(); return }
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+        let lib = SpriteLibrary.shared
+        let subtitle = String(format: Language.t("about.version"), version) + " · " + Language.t("theme." + lib.currentTheme)
+        aboutDialog = KFDialog.show(
+            title: Language.t("about.title"), message: subtitle + "\n\n" + Language.t("about.body"),
+            buttons: [Language.t("about.ok"), Language.t("about.github")], width: 400,
+            icon: lib.portrait(theme: lib.currentTheme, size: 72)
+        ) { index in
+            if index == 1, let url = URL(string: "https://github.com/hizml/KingfisherPet") {
+                NSWorkspace.shared.open(url)
+            }
         }
     }
 
     @objc private func quit() {
         NSApp.terminate(nil)
+    }
+}
+
+extension AppDelegate {
+    /// Isolated status-item integration test. Only the test application's appearance
+    /// changes. Save its own live popover content without capturing the desktop.
+    private func runMenuBarTest(_ done: @escaping (Bool, String) -> Void) {
+        guard PetRun.isIsolated, let sender = statusItem.button else {
+            done(false, "missing isolated status item")
+            return
+        }
+        let original = NSApp.appearance
+        func dark(_ a: NSAppearance) -> Bool {
+            a.bestMatch(from:[.darkAqua, .aqua]) == .darkAqua
+        }
+        let systemDark = dark(NSApp.effectiveAppearance)
+        func stop(_ reason: String) {
+            self.riverPopover.performClose(nil)
+            NSApp.appearance = original
+            done(false, reason)
+        }
+        func native() {
+            // Observe the same NSMenu used by the right-click action. Verify
+            // tracking, not just whether the command objects were allocated.
+            let menu = self.menuModel
+            let center = NotificationCenter.default
+            var began = false
+            let token = center.addObserver(forName: NSMenu.didBeginTrackingNotification,
+                                           object: menu, queue: nil) { _ in began = true }
+            let stopTracking = Timer(timeInterval: 0.55, repeats: false) { _ in menu.cancelTracking() }
+            RunLoop.main.add(stopTracking, forMode: .common)
+            self.showNativeMenu(sender)
+            stopTracking.invalidate()
+            center.removeObserver(token)
+            let commands = menu.items.filter { !$0.isHidden && $0.isEnabled && $0.action != nil }
+            let ok = began && !commands.isEmpty && commands.allSatisfy { !$0.title.isEmpty && $0.attributedTitle == nil }
+            done(ok,"status=\(sender.window?.isVisible == true) systemDark=\(systemDark) appearanceSwitch=ok nativeTracking=\(began) nativeActions=\(commands.count)")
+        }
+        func capture(_ face: RiverMenu, _ label: String, expected: Bool) -> Bool {
+            guard self.riverPopover.isShown, face.window?.isVisible == true,
+                  face === self.menuFace, dark(face.effectiveAppearance) == expected else { return false }
+            face.layoutSubtreeIfNeeded()
+            face.displayIfNeeded()
+            guard let bitmap = face.bitmapImageRepForCachingDisplay(in:face.bounds) else { return false }
+            face.cacheDisplay(in:face.bounds, to:bitmap)
+            guard let data = bitmap.representation(using:.png, properties:[:]) else { return false }
+            let path = PetRun.debugDirectory.appendingPathComponent(label + ".png")
+            do { try data.write(to:path, options:.atomic); return true } catch { return false }
+        }
+        func next(_ face: RiverMenu, _ i: Int) {
+            let modes = [true, false, true]
+            if i == modes.count {
+                self.riverPopover.performClose(nil)
+                NSApp.appearance = original
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.45) { native() }
+                return
+            }
+            let expected = modes[i]
+            NSApp.appearance = NSAppearance(named:expected ? .darkAqua : .aqua)
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.30) {
+                guard let page = face.currentPage, page.page == "more",
+                      capture(face, "more-\(i)", expected: expected) else { stop("more-\(i)"); return }
+                page.backButton.performClick(nil)
+                guard face.currentPage == nil, capture(face,"menu-\(i)", expected: expected),
+                      face.activate(.more) else { stop("menu-\(i)"); return }
+                next(face,i+1)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+1.05) {
+            sender.performClick(nil)
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.52) {
+                guard let face = self.menuFace, capture(face,"system",expected:systemDark),
+                      face.activate(.more) else { stop("system"); return }
+                next(face,0)
+            }
+        }
     }
 }

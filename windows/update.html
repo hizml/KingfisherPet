@@ -1,149 +1,284 @@
-<!DOCTYPE html>
-<html lang="zh">
+<!doctype html>
+<html lang="zh-CN">
 <head>
-  <meta charset="UTF-8" />
-  <title>翡</title>
-  <style>
-    body { background: #f4f5f7; margin: 0; padding: 16px 18px; font: 13px system-ui, "Segoe UI", sans-serif;
-           background: #f6f6f6; color: #222; user-select: none; }
-    .ttl { font-size: 14px; font-weight: 600; margin-bottom: 8px; }
-    .msg { line-height: 1.6; color: #444; white-space: pre-line; }
-    .btns { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
-    button { padding: 5px 14px; font-size: 12.5px; cursor: pointer;
-             border: 1px solid #bbb; border-radius: 6px; background: #fff; }
-    button.primary { background: #0e7c86; color: #fff; border-color: #0e7c86; }
-    @keyframes kf-indet { from { transform: translateX(-120%); } to { transform: translateX(400%); } }
-    .indet { width: 24% !important; animation: kf-indet 1.2s linear infinite; }
-  </style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>翡 · Fei</title>
+  <link rel="stylesheet" href="/src/river.css">
+<link rel="stylesheet" href="/src/appearance.css">
 </head>
-<body>
-  <div class="ttl" id="t"></div>
-  <div class="msg" id="m"></div>
-  <div class="btns" id="b"></div>
+<body class="river-dialog">
+  <header id="windowBar"></header>
+  <main aria-labelledby="t">
+    <div class="landscape">
+      <div class="identity">
+        <div id="category"></div>
+        <h1 id="t"></h1>
+        <span id="version"></span>
+      </div>
+      <div class="perch" aria-hidden="true">
+        <div class="branch"></div><img id="pose" src="/Sprites/fluff/idle_2.png" alt="" draggable="false">
+        <i></i><i></i><i></i>
+      </div>
+      <svg class="bank" viewBox="0 0 480 16" preserveAspectRatio="none" aria-hidden="true">
+        <path d="M0 6 Q76 1 177 8 T333 10 Q423 0 480 3V16H0Z" fill="#fff9ed"/>
+      </svg>
+    </div>
+    <section class="river-body">
+      <div id="m" role="status" aria-atomic="true"></div>
+      <div id="trayExample" hidden aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></svg>
+        <span class="tray-fei"><img src="/Sprites/fluff/tray.png" alt=""></span>
+        <svg viewBox="0 0 24 24"><path d="M2 8Q12-1 22 8M5 11q7-6 14 0M8 14q4-3 8 0M11 17q1-1 2 0l-1 2Z"/></svg>
+        <svg viewBox="0 0 24 24"><path d="M3 9h4l5-5v16l-5-5H3ZM15 9q3 3 0 6M18 6q6 6 0 12"/></svg>
+        <svg viewBox="0 0 24 24"><rect x="1" y="6" width="19" height="12" rx="3"/><path d="M23 10v4M5 10h9v4H5Z"/></svg>
+      </div>
+      <div id="meter" hidden>
+        <div class="meter-line"><span id="phase"></span><output id="value"></output></div>
+        <div class="channel" role="progressbar" aria-labelledby="phase" aria-valuemin="0" aria-valuemax="100"><i></i></div>
+      </div>
+      <p id="notice" role="alert"></p>
+    </section>
+    <footer id="b"></footer>
+  </main>
   <script type="module">
     import { getCurrentWindow } from "@tauri-apps/api/window";
     import { invoke } from "@tauri-apps/api/core";
-    import { emit, listen } from "@tauri-apps/api/event";   // v1.6.0:安装按钮通知主窗/接收进度
-    // 内容由 query 驱动:t=found|latest|error|guide,latest=/cur= 版本号
-    const q = new URLSearchParams(location.search);
-    // 同窗变形监听推迟到渲染之后注册并兜底 catch(提前 listen 若遇 IPC 未就绪
-    // 会让整页脚本死=按钮全不渲染,关于框"找不到诊断信息"同源防御)。
-    // v1.7.18:listen 失败是 promise reject,同步 try/catch 捕不到(评审 🟢)——
-    // 注册失败时 3s 未变形回退重开,弹窗不再可能永卡「正在检查…」
-    const _deferListen = () => {
-      listen("update-result", (e) => { try { location.replace("update.html?" + (e.payload?.qs ?? "t=error")); } catch { /* */ } })
-        .catch((err) => { emit("log", "update-win: 变形监听注册失败 " + String(err)).catch(() => {}); });
+    import { emit, emitTo, listen } from "@tauri-apps/api/event";
+    import { check } from "@tauri-apps/plugin-updater";
+    import { relaunch } from "@tauri-apps/plugin-process";
+    import { updateSession } from "/src/update.mjs";
+    import { stagePlayer } from "/src/sprite.ts";
+    import { mountWindowBar } from "/src/window-bar.ts";
+
+    const $ = id => document.getElementById(id);
+    // Keep Enter on the default action without painting a keyboard outline
+    // merely because the application opened a new dialog.
+    document.addEventListener("keydown", () => {document.body.dataset.keyboard = "true";}, true);
+    document.addEventListener("pointerdown", () => {delete document.body.dataset.keyboard;}, true);
+    const win = window.__TAURI_INTERNALS__ ? getCurrentWindow() : null;
+    const progress = document.querySelector(".channel");
+    const nativeLanguage = (navigator.language || "en").toLowerCase().startsWith("zh");
+    const repo = "https://github.com/hizml/KingfisherPet";
+    const releases = repo + "/releases/latest";
+    let zh = nativeLanguage, current = "", mode = "", frameTimer, q, startTime = 0, action = "idle";
+    const tr = (cn,en) => zh ? cn : en;
+    const paths = {
+      pointer: "M5 3l15 9-7 1-3 7Z M14 15l5 6",
+      fish: "M3 7l5 4q7-8 14 1-7 9-14 1l-5 4 1-5Z M17 11h.1 M13 8l-2-3",
+      book: "M12 6q-4-3-10-1v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14",
+      pages: "M13 4H6q-2 0-2 2v12q0 2 2 2h12q2 0 2-2v-7 M11 13 21 3M15 3h6v6",
+      chart: "M3 4h18v16H3zM6 13h2l2-4 3 7 2-4h3",
+      download: "M12 3v12M7 10l5 5 5-5M4 16v4h16v-4",
+      done: "M4 12l5 5L20 6",
+      check: "M21 12a9 9 0 1 1-9-9 9 9 0 0 1 9 9ZM8 12l3 3 5-6",
+      cloud: "M8 18H6a4 4 0 0 1-1-8 7 7 0 0 1 14-1 5 5 0 0 1 0 9h-2M12 12v4m0 3v1",
+      gear: "M4 7h4m4 0h8M4 17h9m4 0h3 M8 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0m5 10a2 2 0 1 0 4 0 2 2 0 1 0-4 0",
+      leaf: "M4 20Q1 4 21 3q0 17-17 17Zm-2 2L16 8M9 15h6",
+      arrow: "M4 12h16m-7-7 7 7-7 7",
     };
-    // 界面语言由 Rust 定(settings.json 的 lang;老版本存在主窗的 localStorage 里,已迁走)。
-    // 包在 Promise 里再 catch:不在 Tauri 里打开(渲染冒烟的 headless Chrome)时 invoke 是同步抛的,
-    // 直接 .catch 接不住,整页脚本会死——按钮全不渲染
-    const lang = await Promise.resolve().then(() => invoke("ui_lang")).catch(() => "system");
-    const zh = lang === "zh" || (lang === "system" && (navigator.language || "en").toLowerCase().startsWith("zh"));
-    const close = () => getCurrentWindow().close();
-    const open = (url) => invoke("open_url", { url });   // 失败(Reject)由调用方决定是否关窗
-    const L = {
-      foundT: zh ? "发现新版本" : "New Version Available",
-      foundM: zh ? (l, c) => `最新 ${l}\n当前 v${c}。前往下载?` : (l, c) => `Latest ${l}\nCurrent v${c}. Download now?`,
-      latestT: zh ? "已是最新版本" : "Up to Date",
-      latestM: (c) => zh ? `当前 v${c},已是最新。` : `You are on v${c}, the latest.`,
-      errT: zh ? "检查更新失败" : "Update Check Failed",
-      errM: zh ? "无法访问 GitHub(网络原因)。\n可手动前往 Releases 页查看。" : "Cannot reach GitHub (network).\nYou can check the Releases page manually.",
-      aboutT: "翡 · KingfisherPet",
-      aboutM: zh ? "一只住在你 Windows 上的小生灵。\n它会自己活动,也会回应你——\n至于它都会些什么,养着养着就知道了。\n\n点它、拖它,或者就让它待着。"
-                 : "A little creature living on your Windows.\nIt does its own thing, and answers to you—\nwhat it can do, you'll discover as you keep it around.\n\nClick it, drag it, or just let it be.",
-      githubB: zh ? "GitHub 主页" : "GitHub Page",
-      guideT: zh ? "翠鸟已住进任务栏" : "Fei Is Now in Your Taskbar",
-      guideM: zh ? "Windows 默认会把新图标收进任务栏右下角的 ^ 溢出区。\n想让它常驻可见:设置 → 个性化 → 任务栏 → 其他系统托盘图标 → 打开「翡」。"
-                  : "Windows hides new tray icons in the ^ overflow flyout by default.\nTo keep it visible: Settings → Personalization → Taskbar →\nOther system tray icons → turn on Fei.",
-      go: zh ? "前往下载" : "Download", later: zh ? "稍后" : "Later", ok: zh ? "好" : "OK",
-      installB: zh ? "立即更新" : "Update Now", installing: zh ? "正在更新…" : "Updating…",
-      foundT2: zh ? "发现新版本" : "New Version",
-      installM: (lat, cu) => zh ? `新版本 ${lat} 已就绪(当前 v${cu})。\n下载完成后会自动安装并重启,不用去网页。`
-                                : `Version ${lat} is ready (current v${cu}).\nDownload, install and restart — no browser needed.`,
-      autoM: (lat, cu) => zh ? `检测到新版本 ${lat}(当前 v${cu}),正在自动更新…\n下载完成后会自动安装并重启,不用操作。`
-                             : `New version ${lat} detected (current v${cu}); updating automatically…\nIt will install and restart on its own — nothing to do.`,
-      openSet: zh ? "打开任务栏设置" : "Open Taskbar Settings",
-      openRel: zh ? "打开 Releases 页" : "Open Releases", closeB: zh ? "关闭" : "Close",
-    };
-    const t = q.get("t") || "error", latest = q.get("latest") || "", cur = q.get("cur") || "";   // 无参/异常一律按失败弹(默认"已是最新"会误导)
-    const elT = document.getElementById("t"), elM = document.getElementById("m"), elB = document.getElementById("b");
-    const btn = (txt, primary, fn) => { const b = document.createElement("button");
-      if (primary) b.className = "primary"; b.textContent = txt; b.onclick = fn; elB.appendChild(b); };
-    const REL = "https://github.com/hizml/KingfisherPet/releases/latest";
-    if (t === "install") {
-      // v1.6.0 应用内更新:下载→验签→安装→自动重启;主窗 do-update 执行,这里显示进度
-      // auto=1(v1.7.27 自动更新,老板令):静默检查发现新版直接开装,不等点击;无按钮,
-      // 下载完安装器接管重启;失败走下方 update-fail 恢复按钮(重试+前往下载)
-      const auto = q.get("auto") === "1";
-      elT.textContent = L.foundT2; elM.textContent = auto ? L.autoM(latest, cur) : L.installM(latest, cur);
-      const prog = document.createElement("div");
-      prog.style.cssText = "height:6px;border-radius:3px;background:#e3e8ea;overflow:hidden;margin-top:12px;display:none;";
-      const bar = document.createElement("div");
-      bar.style.cssText = "height:100%;width:0%;background:#0e7c86;transition:width .2s;";
-      prog.appendChild(bar); elM.after(prog);
-      const st = document.createElement("div");
-      st.textContent = L.installing; st.style.cssText = "color:#777;font-size:12px;";
-      if (auto) {
-        emit("do-update", null).catch(() => {});
-        elB.appendChild(st);
-        prog.style.display = "block";
-      } else {
-        btn(L.installB, true, () => {
-          emit("do-update", null).catch(() => {});
-          elB.textContent = "";
-          elB.appendChild(st);
-          prog.style.display = "block";
-        });
-        btn(L.later, false, close);
+    function icon(name) {
+      const svg = document.createElementNS("http://www.w3.org/2000/svg","svg");
+      svg.setAttribute("viewBox","0 0 24 24"); svg.setAttribute("aria-hidden","true");
+      const path = document.createElementNS(svg.namespaceURI,"path");
+      path.setAttribute("d",paths[name]); svg.append(path); return svg;
+    }
+    const animation = stagePlayer($("pose"), "fluff");
+    const still = matchMedia("(prefers-reduced-motion: reduce)");
+    function paint() {
+      clearTimeout(frameTimer);
+      if (!current || document.hidden || still.matches) return;
+      animation(action, (performance.now()-startTime)/1000);
+      frameTimer = setTimeout(paint, action==="hover" ? 45 : 80);
+    }
+    document.addEventListener("visibilitychange", paint);
+    still.addEventListener("change",paint);
+    let session, closedView = "";
+    function activity(view,busy) {
+      void emitTo("main","update-activity",{view,busy}).catch(console.warn);
+    }
+    async function hide() {
+      if (session) {
+        if (!session.cancel()) return;
+        session = null;
+        activity(current,false);
+        void emit("log","update: cancelled").catch(console.warn);
       }
-      // 进度:pct>=0 百分比;无 contentLength 时主窗发 pct:-1+已收字节 → 不定态动画+MB 数
-      // (评审 🟢:此前 total 缺失时进度条全程 0%、完成瞬间跳 100%。html 内联脚本是纯 JS,禁 TS 语法)
-      listen("update-progress", (e) => {
-        const p = e.payload;
-        if (!p || typeof p.pct !== "number" || p.pct < 0) {
-          bar.classList.add("indet");
-          if (p && p.mb) st.textContent = (zh ? "正在更新…" : "Updating…") + " " + (p.mb / 1048576).toFixed(1) + " MB";
-        } else {
-          bar.classList.remove("indet");
-          bar.style.width = p.pct + "%";
+      closedView = current;
+      current = "";
+      clearTimeout(frameTimer);
+      if (win) await win.hide();
+      else window.close();
+    }
+    const bar = mountWindowBar({kind:"update",zh,title:"Fei",onClose:hide});
+    function button(text,style,symbol,run) {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = style;
+      if (symbol) b.append(icon(symbol));
+      b.append(text);
+      b.onclick = async () => {
+        const id = current;
+        if (b.disabled) return;
+        b.disabled = true;
+        try { await run(); }
+        catch {
+          if (id === current) $("notice").textContent = tr("暂时无法打开，请稍后再试。","Couldn’t open this. Please try again.");
+        } finally { b.disabled = false; }
+      };
+      $("b").append(b); return b;
+    }
+    function link(text,symbol,url,style="primary") {
+      button(text,style,symbol,async () => {
+        const id = current;
+        await invoke("open_url",{url});
+        if (id===current) await hide();
+      });
+    }
+    function message(text,symbol) {
+      const p = document.createElement("p");
+      if (symbol) {
+        const badge = document.createElement("span");
+        badge.className="illustration"; badge.append(icon(symbol)); p.append(badge);
+      }
+      p.append(text); $("m").append(p);
+    }
+    const version = key => {
+      const raw = (q.get(key)||"").replace(/^v/i,"").trim();
+      return raw ? "v"+raw : "";
+    };
+    function updateMeter(p) {
+      const known = Number.isFinite(p?.pct) && p.pct >= 0;
+      const amount = known ? Math.max(0, Math.min(100, Math.round(p.pct))) : 0;
+      progress.classList.toggle("unknown", !known);
+      if (known) progress.setAttribute("aria-valuenow", amount);
+      else progress.removeAttribute("aria-valuenow");
+      progress.firstElementChild.style.width = known ? amount+"%" : "";
+      $("value").textContent = known ? amount+"%" : p?.mb ? (p.mb/1048576).toFixed(1)+" MB" : "";
+      $("phase").textContent = mode==="checking" ? tr("正在查看发布记录","Checking releases") :
+        amount===100 ? tr("正在安装","Installing") : tr("正在下载","Downloading");
+    }
+    function startUpdate() {
+      if (session || !current || mode !== "install") return;
+      render("progress");
+      if (!win) return;
+      const view = current;
+      const task = updateSession({
+        check, relaunch, progress: updateMeter,
+        installing() {
+          updateMeter({pct:100});
+          $("t").textContent = tr("正在安装更新","Installing update");
+          $("m").replaceChildren();
+          message(tr("安装已经开始，无法取消。完成后翡会重新启动。","Installation has started and can’t be cancelled. Fei will restart when it’s done."));
+          $("b").replaceChildren();
+          $("windowBar").querySelector(".win-close").disabled = true;
         }
-      }).catch(() => {});
-      // 评审 W3:失败/无包 → 恢复按钮(重试 + 前往下载),不再死屏
-      listen("update-fail", () => {
-        elB.textContent = "";
-        btn(L.go, true, () => { open(REL).then(() => close(), () => {}); });
-        btn(L.closeB, false, close);
-        st.remove();   // 「正在更新…」撤掉
-        prog.style.display = "none";
-      }).catch(() => {});
+      });
+      session = task;
+      activity(view,true);
+      void task.run(q.get("latest")).then(result => {
+        if (session !== task || current !== view) return;
+        if (result === "installed") return;
+        session = null;
+        activity(view,false);
+        $("windowBar").querySelector(".win-close").disabled = false;
+        render("failed");
+      });
     }
-    else if (t === "found") { elT.textContent = L.foundT; elM.textContent = L.foundM(latest, cur);
-      btn(L.go, true, () => { open(REL).then(() => close(), () => {}); }); btn(L.later, false, close); }
-    else if (t === "latest") { elT.textContent = L.latestT; elM.textContent = L.latestM(cur); btn(L.ok, true, close); }
-    else if (t === "error") { elT.textContent = L.errT; elM.textContent = L.errM;
-      btn(L.openRel, true, () => { open(REL).then(() => close(), () => {}); }); btn(L.closeB, false, close); }
-    else if (t === "checking") {   // v1.7.2:点检查更新立即开窗显示"正在检查…",结果回来同窗变形(老板要求,Mac 同款)
-      elT.textContent = zh ? "检查更新" : "Update";
-      elM.textContent = zh ? "正在检查新版本…" : "Checking for updates…";
+    function render(view) {
+      const types = ["about","guide","found","latest","error","install","checking","progress","failed"];
+      mode = types.includes(view) ? view : "error";
+      document.documentElement.lang = zh ? "zh-CN" : "en";
+      document.body.dataset.mode = mode;
+      const about = mode==="about", guide = mode==="guide";
+      const caption = about ? tr("关于翡","About Fei") : guide ? tr("初次见面","Welcome to Fei") : tr("翡 · 软件更新","Fei · Software update");
+      bar.update(zh, caption);
+      if (win) void win.setTitle(caption).catch(console.warn);
+      $("m").replaceChildren(); $("b").replaceChildren(); $("notice").textContent="";
+      $("trayExample").hidden = !guide;
+      $("meter").hidden = !["checking","progress"].includes(mode);
+      $("category").replaceChildren(icon("leaf"),tr("河畔日常","By the river"));
+      const cur = version("cur"), next = version("latest");
+      $("version").textContent = "";
+      const title = $("t");
+      const done = () => button(tr("知道了","Got it"),"primary","done",hide);
+      const later = () => button(tr("稍后","Later"),"quiet",null,hide);
+      if (about) {
+        $("category").replaceChildren(icon("leaf"),tr("桌面翠鸟","Desktop kingfisher"));
+        title.textContent = tr("翡","Fei");
+        $("version").textContent = cur;
+        message(tr("点一下打个招呼，按住拖动，给翡换个落脚点。","Click Fei to say hello. Drag to find a new perch."),"pointer");
+        message(tr("点任务栏里的翡，选「捕鱼翻车」，看小鱼怎么溜走。","Open Fei in the tray and choose “Mishap” to see the fish get away."),"fish");
+        button(tr("诊断信息","Diagnostics"),"text-link","chart",async () => { await emit("menu","diag"); });
+        link(tr("项目主页","GitHub"),"pages",repo,"quiet");
+        done();
+      } else if (guide) {
+        title.textContent = tr("在任务栏找到翡","Find Fei in the tray");
+        message(tr("点任务栏右侧的向上箭头，找到小翠鸟。想让它常驻，就在任务栏设置里打开翡的托盘图标。","Open the arrow in the system tray to find Fei. To keep the icon visible, enable it in Taskbar settings."));
+        later(); link(tr("打开任务栏设置","Taskbar settings"),"gear","ms-settings:taskbar");
+      } else {
+        $("category").replaceChildren(icon("download"),tr("版本更新","Software update"));
+        $("version").textContent = cur && next ? cur+"  →  "+next : cur || next;
+        if (mode==="found" || mode==="install") {
+          title.textContent = tr("翡有新版本了","An update for Fei");
+          const direct = mode==="install";
+          message(direct ? tr("下载完成后，翡会自动安装更新并重新启动。","Fei will install the update and restart when the download finishes.") :
+                         tr("前往发布页下载适用于 Windows 的新版本。","Visit the releases page to download the new Windows version."),"download");
+          later();
+          if (direct) button(tr("立即更新","Update now"),"primary","download",startUpdate);
+          else link(tr("前往下载","Download"),"pages",releases);
+        } else if (mode==="latest") {
+          title.textContent = tr("已是最新版本","You’re up to date");
+          message(tr("翡已经更新到最新版本，继续和它一起玩吧。","You’re running the latest version of Fei."),"check");
+          done();
+        } else if (mode==="checking" || mode==="progress") {
+          const checking = mode==="checking";
+          title.textContent = checking ? tr("检查新版本","Checking for updates") : tr("正在更新翡","Updating Fei");
+          message(checking ? tr("正在连接 GitHub，查看有没有新版本。","Connecting to GitHub to check for a new version.") :
+                             tr("下载完成后翡会自动安装并重启。下载时关闭窗口将取消本次更新。","Fei will install and restart automatically. Close this window during download to cancel the update."));
+          updateMeter();
+          button(checking ? tr("关闭","Close") : tr("取消更新","Cancel update"),"quiet",null,hide);
+        } else {
+          const failed = mode==="failed";
+          title.textContent = failed ? tr("更新未完成","Update incomplete") : tr("暂时查不到更新","Can’t check for updates");
+          message(failed ? tr("可以继续使用当前版本，或前往发布页手动下载。","Keep using the current version or download the update from GitHub.") :
+                           tr("暂时连不上 GitHub。稍后再试，或直接到发布页查看。","Fei couldn’t reach GitHub. Try again later or visit the releases page."),"cloud");
+          button(tr("关闭","Close"),"quiet",null,hide);
+          link(tr("打开发布页","View releases"),"pages",releases);
+        }
+      }
+      action = ({about:"idle", guide:"watch", found:"happy", install:"happy", latest:"sing",
+                 checking:"watch", progress:"hover", failed:"puff", error:"puff"})[mode];
+      $("pose").src = import.meta.env.BASE_URL+"Sprites/fluff/"+action+"_0.png";
+      startTime = performance.now();
+      paint();
+      $("m").parentElement.scrollTop = 0;
+      $("b").querySelector(".primary,button:last-child")?.focus({preventScroll:true});
     }
-    else if (t === "guide") { elT.textContent = L.guideT; elM.textContent = L.guideM;
-      btn(L.openSet, true, () => { open("ms-settings:taskbar").then(() => close(), () => {}); }); btn(L.later, false, close); }
-    else { elT.textContent = L.aboutT;
-      // 版本行(关于弹窗此前没版本号,老板要求)
-      if (cur) { const v = document.createElement("div"); v.textContent = (zh ? "当前版本 v" : "Version v") + cur; v.style.cssText = "color:#0e7c86;font-weight:600;margin-bottom:8px;"; elM.before(v); }
-      elM.textContent = L.aboutM;
-      btn(L.githubB, true, () => { open("https://github.com/hizml/KingfisherPet").then(() => close(), () => {}); });
-      // 诊断信息挪进关于(老板:托盘菜单学 Mac 精简;点了照旧收集并打开记事本,不关本窗)
-      btn(zh ? "诊断信息" : "Diagnostics", false, () => { try { void emit("menu", "diag"); } catch { /* */ } });
-      btn(L.ok, false, close);
-      // 鸟图标放最后加:曾用 new URL(src, BASE_URL),BASE_URL="/" 是非法 base 抛 Invalid URL,
-      // 把排在后面的按钮全崩没了(v1.7.16~24"关于里没按钮"的真凶);按钮先行 + 相对路径拼接(poop.html 同款)
-      const img = document.createElement("img");
-      img.src = `${import.meta.env.BASE_URL}Sprites/flat/idle_0.png`;
-      img.style.cssText = "position:absolute;top:14px;right:16px;width:52px;image-rendering:pixelated;";
-      document.body.style.position = "relative";
-      document.body.appendChild(img); }
-    _deferListen();
-</script>
+    function present(query) {
+      const next = new URLSearchParams(query);
+      const id = next.get("view") || "preview";
+      if (!session && id !== closedView && current !== id) {
+        q = next; current = id;
+        zh = q.has("lang") ? q.get("lang")==="zh" : nativeLanguage;
+        render(q.get("t"));
+        if (!win && q.get("auto")==="1") startUpdate();
+      }
+      if (win) void emitTo("main","update-presented",id).catch(console.warn);
+    }
+    if (win) {
+      await Promise.all([
+        win.onCloseRequested(event => { event.preventDefault(); void bar.close(); }),
+        listen("update-view", e => present(e.payload.qs)),
+        listen("update-result", e => {
+          if (!current || e.payload?.request !== current || mode!=="checking") return;
+          q = new URLSearchParams(e.payload.qs); render(q.get("t"));
+        }),
+        listen("update-shown", e => {
+          if (current === e.payload && q.get("auto")==="1") startUpdate();
+        }),
+      ]).catch(console.warn);
+    }
+    if (!current) present(location.search);
+  </script>
 </body>
 </html>

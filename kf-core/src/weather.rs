@@ -121,7 +121,7 @@ pub fn merge_main(a: Option<WeatherKind>, b: Option<WeatherKind>) -> Option<Weat
 /// 风速 >10.8 m/s(6 级)→ wind,按恶劣度与码位主档取更凶。
 pub fn main_from_open_meteo(code: i64, wind_speed: f64) -> Option<WeatherKind> {
     let by_code = match code {
-        0 | 1 | 2 => Some(WeatherKind::Sunny),
+        0..=2 => Some(WeatherKind::Sunny),
         3 => Some(WeatherKind::Overcast),
         45 | 48 => Some(WeatherKind::Fog),
         51 | 53 | 56 | 57 | 61 | 80 => Some(WeatherKind::RainLight),
@@ -148,7 +148,7 @@ pub fn main_from_qweather(code: i64, wind_scale: i64) -> Option<WeatherKind> {
         500..=515 => Some(WeatherKind::Fog),
         300 | 301 | 305 | 306 | 309 | 350 | 351 => Some(WeatherKind::RainLight),
         307 | 308 | 310 | 311 | 312 | 313 | 314..=318 => Some(WeatherKind::RainHeavy),
-        302 | 303 | 304 => Some(WeatherKind::Thunder),
+        302..=304 => Some(WeatherKind::Thunder),
         400 | 401 | 404 | 405 | 406 | 407 | 408 | 457 => Some(WeatherKind::SnowLight),
         402 | 403 | 409 | 410 | 456 => Some(WeatherKind::SnowHeavy),
         399 => Some(WeatherKind::RainLight),
@@ -287,6 +287,18 @@ pub fn sanitized_host(raw: &str) -> Option<String> {
     }
 }
 
+/// 两端在携带 API Key 发起请求前统一使用这个入口，也适用于从旧配置恢复的域名。
+pub fn qweather_host(raw: &str) -> Option<String> {
+    let host = sanitized_host(raw)?.to_ascii_lowercase();
+    if host.len() > 253 || !host.is_ascii()
+        || !(host.ends_with(".qweather.com") || host.ends_with(".qweatherapi.com"))
+        || !host.split('.').all(|s| (1..=63).contains(&s.len()) && !s.starts_with('-') && !s.ends_with('-'))
+    {
+        return None;
+    }
+    Some(host)
+}
+
 /// 天气刷新周期:成功 30 分钟,失败 5 分钟。
 ///
 /// v1.7.13 的提交说明承诺过"失败 5 分钟重试"但从未实现(固定 30 分钟)——用纯函数把这个契约锁死。
@@ -319,6 +331,15 @@ mod tests {
         }
         assert_eq!(k(WEATHER_NONE), None);
         assert_eq!(k(11), None);
+    }
+
+    #[test]
+    fn provider_hosts_are_checked_before_attaching_keys() {
+        assert_eq!(qweather_host("  https://TeSt-1.re.QWeatherApi.com  ").as_deref(), Some("test-1.re.qweatherapi.com"));
+        assert_eq!(qweather_host("devapi.qweather.com").as_deref(), Some("devapi.qweather.com"));
+        for raw in ["", "invalid.example", "qweather.com.example", "-x.qweather.com", "a..qweather.com", "天气.qweather.com", "a.qweather.com/", "a.qweatherapi.com:88"] {
+            assert!(qweather_host(raw).is_none(), "{raw}");
+        }
     }
 
     #[test]

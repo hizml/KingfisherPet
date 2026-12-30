@@ -300,6 +300,7 @@ public extension KFCore {
         public var hour: Int
         /// 本地日期序号(自 1970-01-01 起的天数,按本地时区)
         public var today: Int64
+        public var unixMs: Int64
         public var activity: Double
         public var speed: Double
         public var peckScreen: Bool
@@ -308,13 +309,14 @@ public extension KFCore {
         /// 正在跟踪的窗口的当前矩形
         public var perchedRect: Rect?
 
-        public init(screen: Screen, origin: Point, cursor: Point, hour: Int, today: Int64, activity: Double, speed: Double,
+        public init(screen: Screen, origin: Point, cursor: Point, hour: Int, today: Int64, unixMs: Int64, activity: Double, speed: Double,
              peckScreen: Bool, lanEnabled: Bool, lanDuet: Bool, perchedRect: Rect?) {
             self.screen = screen
             self.origin = origin
             self.cursor = cursor
             self.hour = hour
             self.today = today
+            self.unixMs = unixMs
             self.activity = activity
             self.speed = speed
             self.peckScreen = peckScreen
@@ -330,6 +332,7 @@ public extension KFCore {
             w.cursor = cursor.c
             w.hour = Int32(hour)
             w.today = today
+            w.unix_ms = unixMs
             w.activity = activity
             w.speed = speed
             if peckScreen { w.flags |= Int32(KF_SET_PECK_SCREEN) }
@@ -343,8 +346,9 @@ public extension KFCore {
     /// 贴图序列(`sprites.json` 里的状态名)
     enum Anim: Int32, CaseIterable {
         case idle, walk, fly, hover, dive, flyFish, eat, sing, watch, sun, sleep, happy, egg, dead, poop, peck, hide, shake, puff, shiver, forage
+        case miss = 21
 
-        var name: String {
+        package var name: String {
             switch self {
             case .idle: return "idle"
             case .walk: return "walk"
@@ -367,6 +371,7 @@ public extension KFCore {
             case .puff: return "puff"
             case .shiver: return "shiver"
             case .forage: return "forage"
+            case .miss: return "miss"
             }
         }
     }
@@ -374,6 +379,8 @@ public extension KFCore {
     /// 菜单 / 托盘上的动作
     enum MenuAction: Int32 {
         case callOver, fish, sing, feed, perch, peck, toggleVisibility
+        case miss = 8   // KF_MENU_MISS,7 保留
+        case sceneSun, sceneRain, sceneShake, sceneSnow, sceneForage, scenePuff, sceneSleep, sceneVisitor, scenePoop
     }
 
     /// 开发测试菜单的演出触发
@@ -433,7 +440,9 @@ public extension KFCore {
 
     enum Visitor {
         /// 访客飞过 / 邻居来串门(带 name 即邻居串门)
-        case pass(name: String?, theme: String?)
+        case pass(token: UInt32, name: String?, theme: String?)
+        case dismiss(UInt32)
+        case landed
         case eggWobble(Point)
         case childFlight(Point)
     }
@@ -569,9 +578,11 @@ public extension KFCore {
                 case 0:
                     let name = Self.text(c.name)
                     let theme = Self.text(c.theme)
-                    self = .visitor(.pass(name: name.isEmpty ? nil : name, theme: theme.isEmpty ? nil : theme))
+                    self = .visitor(.pass(token: c.token, name: name.isEmpty ? nil : name, theme: theme.isEmpty ? nil : theme))
                 case 1:
                     self = .visitor(.eggWobble(Point(c.at)))
+                case 3: self = .visitor(.dismiss(c.token))
+                case 4: self = .visitor(.landed)
                 default:
                     self = .visitor(.childFlight(Point(c.at)))
                 }
@@ -633,6 +644,7 @@ public extension KFCore {
             case .cue(let cue): return "cue \(cue)"
             case .growth(let g): return "growth \(g.intimacy)/100 ×\(g.hatchCount)"
             case .lanSendPeep: return "lan peep"
+            case .visitor(.landed): return "visitor landed"
             case .visitor: return "visitor"
             case .toast(let t):
                 switch t {
@@ -663,7 +675,8 @@ public extension KFCore {
         case dev(DevAction)
         case perchFound(token: UInt32, perch: Perch?)
         case occlusion(token: UInt32, front: UInt64?)
-        case visitorSettled(tagged: Bool)
+        case visitorSettled(token: UInt32, tagged: Bool)
+        case visitorFailed(token: UInt32)
         case weather(WeatherSnap?)
         case userAway(systemSleep: Bool)
         case userBack
@@ -688,7 +701,8 @@ public extension KFCore {
             case .dev(let a): return "dev \(a)"
             case .perchFound(let token, let perch): return "perchFound #\(token) \(perch.map { "win \($0.id)" } ?? "none")"
             case .occlusion(let token, let front): return "occlusion #\(token) front=\(front.map(String.init) ?? "desktop")"
-            case .visitorSettled(let tagged): return "visitorSettled tagged=\(tagged)"
+            case .visitorSettled(let token, let tagged): return "visitorSettled tagged=\(tagged) token=\(token)"
+            case .visitorFailed(let token): return "visitorFailed token=\(token)"
             case .weather(let snap): return "weather \(snap.map { $0.main.rawValue } ?? "nil")"
             case .userAway(let systemSleep): return "userAway systemSleep=\(systemSleep)"
             case .userBack: return "userBack"
@@ -819,8 +833,13 @@ public extension KFCore {
                 ev.kind = Int32(KF_EV_OCCLUSION)
                 ev.token = token
                 if let f = front { ev.flag1 = 1; ev.win1 = f }
-            case .visitorSettled(let tagged):
+            case .visitorFailed(let token):
                 ev.kind = Int32(KF_EV_VISITOR_SETTLED)
+                ev.token = token
+                ev.flag1 = 1
+            case .visitorSettled(let token, let tagged):
+                ev.kind = Int32(KF_EV_VISITOR_SETTLED)
+                ev.token = token
                 ev.flag0 = tagged ? 1 : 0
             case .weather(let snap):
                 ev.kind = Int32(KF_EV_WEATHER)

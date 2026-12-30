@@ -19,6 +19,18 @@ pub struct HitMasks {
     /// 每个序列的位图字节数
     per: usize,
     bits: Vec<u8>,
+    frames: Option<Vec<Sequence>>,
+}
+
+struct Sequence {
+    fps: usize,
+    count: usize,
+    start: usize,
+}
+
+/// Keep the mask clock and the TS player's end-of-sequence behavior in sync.
+pub(super) fn plays_once(anim: Anim) -> bool {
+    matches!(anim, Anim::Egg | Anim::Miss | Anim::Eat | Anim::Forage | Anim::Shake | Anim::Puff | Anim::Dive | Anim::FlyFish | Anim::Peck)
 }
 
 impl HitMasks {
@@ -31,7 +43,7 @@ impl HitMasks {
         if n == 0 || n > 160 {
             return Err(format!("hit.bin: 格数不对({n})"));
         }
-        if count < ANIM_COUNT as usize {
+        if count != ANIM_COUNT as usize {
             return Err(format!("hit.bin: 只有 {count} 条,脑认识 {} 个序列", ANIM_COUNT));
         }
         let per = (n * n + 7) / 8;
@@ -39,29 +51,97 @@ impl HitMasks {
         if bytes.len() < need {
             return Err(format!("hit.bin: 长度不够(要 {need},有 {})", bytes.len()));
         }
-        Ok(HitMasks { n, per, bits: bytes[8..need].to_vec() })
+        Ok(HitMasks { n, per, bits: bytes[8..need].to_vec(), frames: None })
     }
 
-    fn cell(&self, anim: Anim, i: usize) -> bool {
-        let idx = anim.code() as usize * self.per + i / 8;
-        self.bits.get(idx).map(|b| b & (0x80 >> (i % 8)) != 0).unwrap_or(false)
+    /// KFF2 stores each animation's frame count and FPS then an 80×80 MSB-first bitmap
+    /// for every cel. Validate once at startup. No file IO or allocations on cursor polls.
+    pub(super) fn frame_table(bytes: &[u8]) -> Result<Self, String> {
+        let header = 4 + ANIM_COUNT as usize * 4;
+        if bytes.len() < header || &bytes[..4] != b"KFF2" {
+            return Err("frames-hit.bin: invalid header".into());
+        }
+        let mut frames = Vec::with_capacity(ANIM_COUNT as usize);
+        let mut start = 0;
+        for row in bytes[4..header].chunks_exact(4) {
+            let count = u16::from_le_bytes([row[0], row[1]]) as usize;
+            let fps = u16::from_le_bytes([row[2], row[3]]) as usize;
+            if count == 0 || !(1..=120).contains(&fps) {
+                return Err("frames-hit.bin: invalid sequence".into());
+            }
+            frames.push(Sequence { fps, count, start });
+            start += count * 800;
+        }
+        if bytes.len() != header + start {
+            return Err("frames-hit.bin: length does not match the timeline".into());
+        }
+        Ok(Self { n: 80, per: 800, bits: bytes[header..].to_vec(), frames: Some(frames) })
     }
 
-    /// 本地逻辑点(相对鸟窗左上角)是否落在实体上
+    fn bitmap_at(&self, anim: Anim, elapsed: f64) -> &[u8] {
+        let id = anim.code() as usize;
+        let start = if let Some(ref timing) = self.frames {
+            let seq = &timing[id];
+            let phase = (elapsed.max(0.) * seq.fps as f64 / 1000.) as usize;
+            let frame = frame_index(anim, seq.count, phase);
+            seq.start + frame * self.per
+        } else {
+            id * self.per
+        };
+        &self.bits[start..start + self.per]
+    }
+
+    pub(super) fn hit_at(&self, anim: Anim, elapsed: f64, x: f64, y: f64, right: bool) -> bool {
+        Self::hit_frame(self.bitmap_at(anim, elapsed), self.n, x, y, right)
+    }
+
+    #[cfg(test)]
+    fn bitmap(&self, anim: Anim) -> &[u8] {
+        self.bitmap_at(anim, 0.)
+    }
+
+    /// 按素材原始朝向检查掩码。
+    #[cfg(test)]
     pub fn hit(&self, anim: Anim, lx: f64, ly: f64) -> bool {
+        self.hit_facing(anim, lx, ly, false)
+    }
+
+    /// 本地逻辑点(相对鸟窗左上角)是否落在当前朝向的实体上。
+    #[cfg(test)]
+    pub fn hit_facing(&self, anim: Anim, lx: f64, ly: f64, facing_right: bool) -> bool {
+        Self::hit_frame(self.bitmap(anim), self.n, lx, ly, facing_right)
+    }
+
+    /// 按同一套坐标和朝向读取一张位图。长镜头可直接传入当前帧的切片，无需分配。
+    pub(super) fn hit_frame(bits: &[u8], n: usize, lx: f64, ly: f64, facing_right: bool) -> bool {
         if !lx.is_finite() || !ly.is_finite() || lx < 0.0 || ly < 0.0 || lx >= SIZE || ly >= SIZE {
             return false;
         }
-        let cx = ((lx / SIZE) * self.n as f64).min(self.n as f64 - 1.0) as usize;
-        let cy = ((ly / SIZE) * self.n as f64).min(self.n as f64 - 1.0) as usize;
-        self.cell(anim, cy * self.n + cx)
+        let grid = |v: f64| ((v * n as f64 / SIZE) as usize).min(n - 1);
+        let (cx, cy) = (grid(lx), grid(ly));
+        // 渲染器朝右时水平镜像。先落格再翻列，避免 x=0 或格线上的点偏一格。
+        let cx = if facing_right { n - 1 - cx } else { cx };
+        let i = cy * n + cx;
+        bits.get(i / 8).is_some_and(|b| b & (0x80 >> (i % 8)) != 0)
     }
 
     /// 某序列的实体格数(测试 / 诊断用)
     #[cfg(test)]
     pub fn covered(&self, anim: Anim) -> usize {
-        (0..self.n * self.n).filter(|&i| self.cell(anim, i)).count()
+        self.bitmap(anim).iter().map(|b| b.count_ones() as usize).sum()
     }
+}
+
+// The intro is a one-time gesture. Only the original breathing / wingbeat
+// poses repeat, including when a late render has missed several loops.
+fn frame_index(anim: Anim, count: usize, phase: usize) -> usize {
+    if plays_once(anim) { return phase.min(count - 1); }
+    let lead = match (anim, count) {
+        (Anim::Fly, 14) => 4,
+        (Anim::Idle, 31) | (Anim::Sleep, 13) => 3,
+        _ => 0,
+    };
+    if phase < lead { phase } else { lead + (phase - lead) % (count - lead) }
 }
 
 // ───────── 拖拽状态机 ─────────
@@ -105,6 +185,10 @@ impl Input {
         self.st = St::Idle;
         self.was_down = false;
         self.last = None;
+    }
+
+    pub(super) fn active_press(&self) -> bool {
+        self.was_down || self.st != St::Idle
     }
 
     pub fn dragging(&self) -> bool {
@@ -164,6 +248,14 @@ impl Input {
 mod tests {
     use super::*;
 
+    #[test]
+    fn masks_skip_intro_on_the_second_wingbeat_and_breath() {
+        for (anim,count,lead) in [(Anim::Fly,14,4),(Anim::Idle,31,3),(Anim::Sleep,13,3)] {
+            for i in 0..count { assert_eq!(frame_index(anim,count,i),i); }
+            for i in 0..100 { assert_eq!(frame_index(anim,count,count+i),lead+i%(count-lead)); }
+        }
+    }
+
     /// 2×2 格的假掩码:只有 idle 的左上格是实体(每个序列 4 位 → 1 字节;最高位 = 左上格)
     fn masks() -> HitMasks {
         let mut v = vec![0u8; 8];
@@ -178,12 +270,12 @@ mod tests {
     /// 生成器(`tools/gen_sprites.py`)与这里的解析器是一对契约:拿仓库里真实的掩码文件对一遍
     #[test]
     fn the_real_hit_file_from_the_sprite_pipeline_parses() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Resources/Sprites/flat/hit.bin");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Resources/Sprites/fluff/hit.bin");
         let Ok(bytes) = std::fs::read(path) else { return };
         let m = HitMasks::parse(&bytes).expect("仓库里的 hit.bin 该能解析");
-        assert_eq!(bytes.len(), 8 + ANIM_COUNT as usize * 800, "80×80 位图 = 每个序列 800 字节");
+        assert_eq!(bytes.len(), 8 + ANIM_COUNT as usize * 800, "22 条 80×80 位图");
         let idle = m.covered(Anim::Idle);
-        assert!((1400..2000).contains(&idle), "idle 的实体格数不对:{idle}");
+        assert!((700..3500).contains(&idle), "idle 的实体格数不对:{idle}");
         // 鸟身中心可点,四个角与蛋形的上方角落点不到
         assert!(m.hit(Anim::Idle, 80.0, 100.0));
         assert!(!m.hit(Anim::Idle, 2.0, 2.0) && !m.hit(Anim::Idle, 158.0, 158.0));
@@ -216,6 +308,22 @@ mod tests {
         assert!(HitMasks::parse(&v).is_err());
         v[7] = ANIM_COUNT as u8;
         assert!(HitMasks::parse(&v).is_err(), "长度不够");
+    }
+
+    #[test]
+    fn reject_incomplete_or_invalid_timelines() {
+        let mut bytes = b"KFF2".to_vec();
+        for _ in 0..ANIM_COUNT { bytes.extend_from_slice(&[1,0,8,0]); }
+        bytes.resize(bytes.len()+800*ANIM_COUNT as usize,0);
+        assert!(HitMasks::frame_table(&bytes).is_ok());
+        bytes[4]=0;
+        assert!(HitMasks::frame_table(&bytes).is_err());
+        bytes[4]=1;
+        bytes[6]=0;
+        assert!(HitMasks::frame_table(&bytes).is_err());
+        bytes[6]=8;
+        bytes.pop();
+        assert!(HitMasks::frame_table(&bytes).is_err());
     }
 
     fn drag(input: &mut Input, cursor: (f64, f64), down: bool, hit: bool, origin: (f64, f64)) -> InputEv {

@@ -1,6 +1,13 @@
 import AppKit
 import Foundation
 
+/// Translate the instant to the local time axis before computing the civil
+/// day. This uses the offset at that instant, including DST, not 24h since
+/// a historical midnight or an hour-long cache that can cross midnight.
+package func localDay(_ date: Date, in zone: TimeZone = .autoupdatingCurrent) -> Int64 {
+    Int64(floor((date.timeIntervalSince1970 + Double(zone.secondsFromGMT(for: date))) / 86400))
+}
+
 /// 宠物行为的壳侧执行器。
 ///
 /// 判断全在 kf-core——两端共用的那颗"脑"(设计见 `docs/PLAN-kf-core.md`)。这个类只做三件事:
@@ -32,6 +39,8 @@ final class Behavior: PetViewDelegate {
 
     /// 进行中的移动(壳按帧插值;轨迹函数与脑共用同一个)
     private var moving: (spec: KFCore.Move, startedAt: Int64)?
+    /// 只有普通捕鱼需要单独的水面。翻车的水面已在逐帧画面里。
+    private var fishingPond: FishingPond?
     /// 正在跟踪的栖窗(脑用 TrackWindow 命令开关;每个节拍把它的矩形报给脑)
     private var tracked: CGWindowID?
     /// 栖窗矩形的缓存:查一次窗口要问 WindowServer(贵),最多 40ms 查一次。脑每 50ms 才看一眼,够新
@@ -53,10 +62,6 @@ final class Behavior: PetViewDelegate {
 
     private static let kX = "kingfisher.lastX"
     private static let kY = "kingfisher.lastY"
-    /// 本地日期序号的缓存:一天只算一次(跨小时刷一次足够)
-    private static let DAY_CACHE_SEC: Int64 = 3600
-    private var todayCache: (day: Int64, at: Int64) = (0, -1)
-
     init(view: PetView, window: NSWindow) {
         self.view = view
         self.window = window
@@ -73,6 +78,7 @@ final class Behavior: PetViewDelegate {
     }
 
     deinit {
+        fishingPond?.dismiss()
         timer?.invalidate()
         if let o = weatherObserver { NotificationCenter.default.removeObserver(o) }
     }
@@ -88,7 +94,15 @@ final class Behavior: PetViewDelegate {
     var dndActive: Bool { brain.isDnd }
     func currentStateForLog() -> String { brain.anim.name }
     func isResting() -> Bool { brain.isResting }
-    var birdScreen: NSScreen? { screen }
+    var birdScreen: NSScreen? {
+        // orderOut can clear NSWindow.screen. Moving focus to a different
+        // display must not change which full-screen window hides this bird.
+        if let window, window.screen == nil {
+            let center = CGPoint(x:window.frame.midX, y:window.frame.midY)
+            if let match = NSScreen.screens.first(where: { $0.frame.contains(center) }) { return match }
+        }
+        return screen
+    }
 
     func enterDnd() { send(.dnd(on: true, active: true)) }
     func exitDnd() { send(.dnd(on: false, active: true)) }
@@ -107,8 +121,10 @@ final class Behavior: PetViewDelegate {
     func weatherRetreat() { send(.dev(.hide)) }
     func weatherShiver() { send(.dev(.shiver)) }
     func startPuff() { send(.dev(.puff)) }
-    func feedFish() { send(.dev(.feed)) }
+    func feedFish() { send(.menu(.feed)) }
     func startFish() { send(.menu(.fish)) }
+    func performScene(_ action: KFCore.MenuAction) { send(.menu(action)) }
+    func startMiss() { send(.menu(.miss)) }
     func callOver() { send(.menu(.callOver)) }
     func startPerchWindow() { send(.menu(.perch)) }
     func startPeck() { send(.menu(.peck)) }
@@ -141,18 +157,25 @@ final class Behavior: PetViewDelegate {
             kfLog("screen \(Int(s.w))×\(Int(s.h)) visible (\(Int(s.visible.x)),\(Int(s.visible.y)),\(Int(s.visible.w)),\(Int(s.visible.h)))")
         }
         var saved: KFCore.Point?
-        let d = UserDefaults.standard
-        if d.object(forKey: Self.kX) != nil, let scr = screen {
+        let d = PetRun.defaults
+        if let x = (d.object(forKey: Self.kX) as? NSNumber)?.doubleValue,
+           let y = (d.object(forKey: Self.kY) as? NSNumber)?.doubleValue,
+           x.isFinite, y.isFinite, let scr = NSScreen.screens.first(where: {
+               $0.frame.contains(CGPoint(x: x + size.width / 2, y: y + size.height / 2))
+           }) {
+            // Restore on the original display before deriving local coordinates.
+            window?.setFrameOrigin(CGPoint(x:x, y:y))
             // 记的是 NS 坐标的窗口原点(左下);脑要的是左上角的本地坐标
-            saved = toLocal(CGPoint(x: d.double(forKey: Self.kX), y: d.double(forKey: Self.kY) + size.height), on: scr)
+            saved = toLocal(CGPoint(x:x, y:y + size.height), on: scr)
         }
         send(.launch(saved: saved))
     }
 
     func savePosition() {
-        guard let w = window else { return }
-        UserDefaults.standard.set(Double(w.frame.origin.x), forKey: Self.kX)
-        UserDefaults.standard.set(Double(w.frame.origin.y), forKey: Self.kY)
+        guard let w = window, brain.isOnScreen, let scr = w.screen,
+              scr.frame.contains(CGPoint(x:w.frame.midX, y:w.frame.midY)) else { return }
+        PetRun.defaults.set(Double(w.frame.origin.x), forKey: Self.kX)
+        PetRun.defaults.set(Double(w.frame.origin.y), forKey: Self.kY)
     }
 
     // MARK: - 执行器节拍
@@ -199,8 +222,17 @@ final class Behavior: PetViewDelegate {
         let n = clock()
         lastNow = n
         if Self.trace { kfLog("ev \(e.trace)") }
-        brain.send(e, now: n, world: makeWorld(now: n))
-        drain()
+        brain.send(e, now:n, world:makeWorld(now:n))
+        let manual: Bool
+        var repeatedCue: String?
+        switch e {
+        case .menu(.sing): manual = true; repeatedCue = "sing"
+        case .menu(.feed): manual = true; repeatedCue = "eat"
+        case .click: manual = true; repeatedCue = "happy"
+        case .menu: manual = true
+        default: manual = false
+        }
+        drain(direct: manual, repeatedCue: repeatedCue)
         syncTimer()
     }
 
@@ -214,12 +246,22 @@ final class Behavior: PetViewDelegate {
     }
 
     /// 把脑攒下的命令全部执行完。执行中脑可能又产生新命令(比如查询的回答),所以循环到取空为止。
-    private func drain() {
+    private func drain(direct: Bool = false, repeatedCue: String? = nil) {
+        defer {
+            // 俯冲随时可能被拖拽、菜单或睡眠打断。出水那拍先执行 splash 再做检查。
+            if let pond = fishingPond,
+               (brain.anim != .hover && brain.anim != .dive) || brain.isDragging ||
+                brain.isUserSleeping || brain.isDnd || !brain.isOnScreen {
+                pond.dismiss()
+                fishingPond = nil
+            }
+        }
         var rounds = 0
         while true {
             let cmds = brain.takeCommands()
             if cmds.isEmpty { return }
             for c in cmds { execute(c) }
+            SpriteLibrary.shared.renderAudio(cmds, view: view, direct: direct, repeatedCue: repeatedCue)
             rounds += 1
             if rounds > 50 {
                 // 不该发生:命令与回答互相触发不止。丢掉剩余的,留日志
@@ -248,28 +290,21 @@ final class Behavior: PetViewDelegate {
         } else {
             trackedCache = nil
         }
+        let wallTime = Date()
         return KFCore.World(
             screen: KFCore.Screen(w: frame.width, h: frame.height,
                                  visible: KFCore.Rect(x: vis.minX - frame.minX, y: frame.maxY - vis.maxY, w: vis.width, h: vis.height)),
             origin: birdTopLeftLocal(),
             cursor: cursor,
             hour: DayRhythm.currentHour(),
-            today: today(),
+            today: localDay(wallTime),
+            unixMs: Int64((wallTime.timeIntervalSince1970 * 1000).rounded()),
             activity: s.activity,
             speed: s.speed,
             peckScreen: s.peckScreen,
             lanEnabled: LanBirds.shared.isEnabled,
             lanDuet: s.lanDuet,
             perchedRect: perched)
-    }
-
-    /// 本地日期序号(与 `Growth.today()` 同口径;缓存一小时)
-    private func today() -> Int64 {
-        let sec = Int64(Date().timeIntervalSince1970)
-        if todayCache.at >= 0, sec - todayCache.at < Self.DAY_CACHE_SEC { return todayCache.day }
-        let day = Growth.today()
-        todayCache = (day, sec)
-        return day
     }
 
     private static func weatherSnap() -> KFCore.WeatherSnap? {
@@ -320,7 +355,15 @@ final class Behavior: PetViewDelegate {
 
     // MARK: - 脑的命令 → 平台动作
 
+    // KF_TEST 只在命令完成后观察状态，不另建一套行为机。
+    var sceneObserver: ((KFCore.Command) -> Void)?
+    func injectSceneWeather(_ kind: WeatherKind, alerts: [UInt64] = []) {
+        guard PetRun.isIsolated else { return }
+        send(.weather(.init(main: kind, hot: kind == .hot, cold: kind == .cold, alertIds: alerts)))
+    }
+
     private func execute(_ c: KFCore.Command) {
+        defer { sceneObserver?(c) }
         if Self.trace { kfLog("cmd \(c.trace)") }
         let scr = screen
         let wf = window?.frame ?? .zero
@@ -334,15 +377,34 @@ final class Behavior: PetViewDelegate {
         case .cancelMove:
             moving = nil
         case .anim(let a):
+            // 离开盯蛋动作时撤掉被打断的蛋。正常孵化先发 childFlight，
+            // 它已接管池化窗，后续的 happy 不会误收小鸟或其他访客。
+            if a != .watch { VisitorService.shared.dismissEgg() }
+            Effects.poseChanged(to: a)
             view?.state = a.name
+            switch a {
+            case .flyFish: GrowthAlbum.mark("fish")
+            case .sing: GrowthAlbum.mark("sing")
+            case .forage: GrowthAlbum.mark("forage")
+            default: break
+            }
+            if a == .hover, let scr = scr {
+                fishingPond?.dismiss()
+                // dive_8 的喙尖落在 160 点鸟窗的 (40, 122)，朝右时镜像。
+                let right = brain.isFacingRight
+                let point = CGPoint(x: wf.minX + FishingPond.beakX(right),
+                                    y: scr.visibleFrame.minY + FishingPond.contactHeight)
+                fishingPond = FishingPond(impact: point, facingRight: right)
+            }
         case .face(let right):
             view?.facingRight = right
         case .sound:
-            SpriteLibrary.shared.playPeep()
+            break // paired with the animation by renderAudio after draining
         case .stopSounds:
             SpriteLibrary.shared.pauseAllPeeps()
         case .mute(let on):
             SpriteLibrary.shared.mutedForSleep = on
+            if on { VisitorService.shared.hide(); Effects.clearAll() }
         case .effect(let e):
             executeEffect(e)
         case .dropPoop(let at):
@@ -353,6 +415,7 @@ final class Behavior: PetViewDelegate {
             if let scr = scr { branch?.showAt(toNS(feet, on: scr)) }
         case .trackWindow(let id):
             tracked = id.map(CGWindowID.init)
+            trackedCache = nil
         case .queryPerch(let token):
             // 最前面那个够大的普通窗口 + 它的实时矩形
             var perch: KFCore.Perch?
@@ -376,10 +439,10 @@ final class Behavior: PetViewDelegate {
             switch t {
             case .visit(let name):
                 kfLog("lan: 邻居串门 \(name)")
-                Effects.toast("🐦 \(name) 来串门了", at: CGPoint(x: wf.midX, y: wf.maxY), on: scr)
+                Effects.toast(String(format: Language.t("lan.visitFrom"), name), at: CGPoint(x: wf.midX, y: wf.maxY), on: scr)
             case .fishGift(let name):
                 kfLog("lan: 收到 \(name) 送的鱼")
-                Effects.toast("🐟 收到 \(name) 送的鱼(亲密度+2)", at: CGPoint(x: wf.midX, y: wf.maxY), on: scr)
+                Effects.toast(String(format: Language.t("lan.fishFrom"), name), at: CGPoint(x: wf.midX, y: wf.maxY), on: scr)
             }
         case .log(let text):
             if !text.isEmpty { kfLog(text) }
@@ -394,7 +457,13 @@ final class Behavior: PetViewDelegate {
         let center = CGPoint(x: wf.midX, y: wf.midY)
         switch e {
         case .splash(let at):
-            if let scr = scr { Effects.splash(at: toNS(at, on: scr), on: scr) }
+            if let pond = fishingPond {
+                pond.splash()
+                fishingPond = nil
+            } else if let scr = scr {
+                let p = toNS(at, on: scr)
+                FishingPond(impact: p, facingRight: brain.isFacingRight).splash()
+            }
         case .droplets:
             Effects.droplets(at: center, on: scr)
         case .rain:
@@ -419,6 +488,8 @@ final class Behavior: PetViewDelegate {
         switch cue {
         case .hatch:
             // 破壳而出:显示鸟窗与阴影,恢复帧动画 / 树枝 / 屎的定时器
+            crack?.setVisible(true)
+            poopCtl?.setAllHidden(false)
             view?.applyNow()
             shadow?.setVisible(true)
             window?.makeKeyAndOrderFront(nil)
@@ -427,30 +498,23 @@ final class Behavior: PetViewDelegate {
             poopCtl?.resume()
         case .returnHome:
             // 串门回家:鸟已被脑放到屏幕边缘
+            crack?.setVisible(true)
+            poopCtl?.setAllHidden(false)
             view?.resumeAnimation()
             branch?.resume()
             poopCtl?.resume()
             window?.orderFrontRegardless()
             shadow?.updateNow()
-        case .hidden:
-            // 隐藏完成(死掉掉出屏幕的落底):贴图切回 egg,停全部定时器
+            shadow?.setVisible(true)
+        case .hidden, .away, .dndEnter:
+            // 主窗离场后不能留下悬空的树枝、裂纹或冻结的落物。串门仍由脑通知回家。
+            VisitorService.shared.hide()
+            Effects.clearAll()
             window?.orderOut(nil)
-            shadow?.setVisible(false)
-            view?.state = "egg"
-            view?.applyNow()
-            view?.suspendAnimation()
-            branch?.suspend()
-            poopCtl?.suspend()
-        case .away:
-            // 串门离家:同上但不切 egg。脑还在计时(几秒后回家),节拍照走
-            window?.orderOut(nil)
-            shadow?.setVisible(false)
-            view?.suspendAnimation()
-            branch?.suspend()
-            poopCtl?.suspend()
-        case .dndEnter:
-            // 全屏看片时任何贴图都不能盖视频:鸟 / 阴影 / 树枝 / 屎 / 裂纹全撤,停全部定时器
-            window?.orderOut(nil)
+            if case .hidden = cue {
+                view?.state = "egg"
+                view?.applyNow()
+            }
             shadow?.setVisible(false)
             branch?.hideNow()
             poopCtl?.setAllHidden(true)
@@ -467,6 +531,7 @@ final class Behavior: PetViewDelegate {
             branch?.resume()
             poopCtl?.resume()
             shadow?.updateNow()
+            shadow?.setVisible(true)
         case .resumeFrames:
             // 解锁必恢复逐帧动画:锁屏路径停过它
             view?.resumeAnimation()
@@ -475,21 +540,31 @@ final class Behavior: PetViewDelegate {
 
     /// 访客演出由访客服务播放;它停稳时回来告诉脑(查询回答,不是新事件)
     private func executeVisitor(_ v: KFCore.Visitor) {
-        guard let scr = screen else { return }
         let wf = window?.frame ?? .zero
         switch v {
-        case .pass(let name, let theme):
+        case .landed:
+            GrowthAlbum.mark("visit")
+        case .dismiss(let token):
+            VisitorService.shared.dismissVisitor(token)
+        case .pass(let token, let name, let theme):
+            guard let scr = screen, window?.isVisible == true else {
+                answer(.visitorFailed(token: token))
+                return
+            }
             // 邻居来串门(带名牌、穿对方皮肤)时本鸟应答一声;路过的访客停稳后本鸟若闲着也对一句
             let tagged = name != nil
-            VisitorService.shared.visitorPass(near: wf, on: scr, birdSings: { [weak self] in
+            VisitorService.shared.visitorPass(token: token, near: wf, on: scr, birdSings: { [weak self] in
                 guard let self = self else { return }
-                self.answer(.visitorSettled(tagged: tagged))
+                self.answer(.visitorSettled(token: token, tagged: tagged))
                 self.drain()
                 self.syncTimer()
             }, nameTag: name, visitorTheme: theme)
         case .eggWobble(let at):
+            guard let scr = screen else { return }
             VisitorService.shared.eggWobble(at: toNS(at, on: scr), on: scr)
         case .childFlight(let from):
+            GrowthAlbum.mark("hatch")
+            guard let scr = screen else { return }
             VisitorService.shared.childFlight(fromEgg: toNS(from, on: scr), around: wf, on: scr)
         }
     }

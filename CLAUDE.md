@@ -1,3 +1,5 @@
+> 2.1 版已收敛到单一造型。先看 [当前构建说明](docs/2.1.md)。下文涉及旧主题、旧版生成器及统计数量的部分仅供追溯。
+
 # CLAUDE.md
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.

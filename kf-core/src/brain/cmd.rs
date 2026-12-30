@@ -69,7 +69,11 @@ pub enum Cue {
 pub enum Visitor {
     /// 访客飞过 / 邻居来串门。带 `name` 即邻居串门(带名牌、穿对方皮肤),停稳后壳回报
     /// [`Event::VisitorSettled`]。`theme` 为空串表示用本机皮肤。
-    Pass { name: Option<String>, theme: Option<String> },
+    Pass { token: u32, name: Option<String>, theme: Option<String> },
+    /// 只收走这场访客，不清除水池、跟班或孵化中的蛋。
+    Dismiss { token: u32 },
+    /// 只记录一次有效的 LAN 落地，场景预览不计入日记。
+    Landed,
     /// 蛋从屁股后面落下并摇摆
     EggWobble { at: Point },
     /// 小鸟从蛋的位置破壳绕飞告别
@@ -142,6 +146,19 @@ pub enum MenuAction {
     Perch,
     Peck,
     ToggleVisibility,
+    /// 捕鱼翻车。7 保留，旧的未知菜单码仍然忽略。
+    Miss = 8,
+    /// One-shot scenes. They never change weather, time, or pairing.
+    SceneSun = 9,
+    SceneRain = 10,
+    SceneShake = 11,
+    SceneSnow = 12,
+    SceneForage = 13,
+    ScenePuff = 14,
+    SceneSleep = 15,
+    SceneVisitor = 16,
+    ScenePoop = 17,
+
 }
 
 /// 开发测试菜单的演出触发(绕过随机概率;生产构建无入口)
@@ -206,7 +223,9 @@ pub enum Event {
     /// 对 [`Command::QueryOcclusion`] 的回答(`front` = 那点上最前面的窗口;没有 = 桌面)
     Occlusion { token: u32, front: Option<u64> },
     /// 访客停稳了。`tagged` = 这是来串门的邻居(本鸟应答一声)而不是路过的访客
-    VisitorSettled { tagged: bool },
+    VisitorSettled { token: u32, tagged: bool },
+    /// 舞台启动失败，立刻解除等候，不模拟落地。
+    VisitorFailed { token: u32 },
     Weather(Option<WeatherNow>),
     /// 用户离开(锁屏 / 系统睡眠)
     UserAway { system_sleep: bool },

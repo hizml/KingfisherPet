@@ -132,9 +132,10 @@ pub enum Anim {
     Puff,
     Shiver,
     Forage,
+    Miss,
 }
 
-pub const ANIM_COUNT: i32 = 21;
+pub const ANIM_COUNT: i32 = 22;
 
 impl Anim {
     pub fn name(self) -> &'static str {
@@ -160,6 +161,7 @@ impl Anim {
             Anim::Puff => "puff",
             Anim::Shiver => "shiver",
             Anim::Forage => "forage",
+            Anim::Miss => "miss",
         }
     }
 
@@ -190,6 +192,7 @@ impl Anim {
             18 => Anim::Puff,
             19 => Anim::Shiver,
             20 => Anim::Forage,
+            21 => Anim::Miss,
             _ => return None,
         })
     }
@@ -212,11 +215,12 @@ impl Anim {
                 | Anim::Puff
                 | Anim::Shiver
                 | Anim::Forage
+                | Anim::Miss
         )
     }
 }
 
-/// 移动轨迹。`Linear` 是匀速直线;`Flight` 是原版的三次贝塞尔 + 拍翅起伏。
+/// 移动轨迹。`Linear` 是匀速直线，`Flight` 包含蹬腿、腾空、拍翅和收脚。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Path {
     Linear,
@@ -248,15 +252,17 @@ pub fn path_point(spec: &MoveSpec, t: f64) -> Point {
         Path::Flight => {
             let s = spec.from;
             let e = spec.to;
-            // 先平后升、顶端拉平
-            let c1 = Point { x: s.x + (e.x - s.x) * 0.35, y: s.y + (e.y - s.y) * 0.15 };
-            let c2 = Point { x: e.x - (e.x - s.x) * 0.15, y: e.y - (e.y - s.y) * 0.10 };
-            let mt = 1.0 - t;
-            let x = mt * mt * mt * s.x + 3.0 * mt * mt * t * c1.x + 3.0 * mt * t * t * c2.x + t * t * t * e.x;
-            let y = mt * mt * mt * s.y + 3.0 * mt * mt * t * c1.y + 3.0 * mt * t * t * c2.y + t * t * t * e.y;
-            // 拍翅起伏。原 Mac 实现在 NS 坐标(y 向上)里是 `y + bob * 4`,换到 y 向下取负,画面不变
-            let bob = (t * std::f64::consts::PI * 6.0).sin();
-            Point { x: x + bob * 1.5, y: y - bob * 4.0 }
+            // 起步前两帧压腿，不滑脚。收脚时水平速度趋于零，避免突然撞停。
+            let u = ((t - 0.075) / 0.925).max(0.0);
+            let q = u * u * (3.0 - 2.0 * u);
+            let p = Point::lerp(s, e, q);
+            // 两端都贴近地面时仍要腾空（尤其是衔鱼返回）。幅度随净空、跨度
+            // 收缩，横坐标始终单调，起止点没有残留上下抖动。
+            let lift = (4.0 * q * (1.0 - q)).powi(2);
+            let arc = (36.0 + (s.x - e.x).abs() * 0.10).min(98.0);
+            let room = p.y.max(0.0) * 0.46;
+            let beat = (u * std::f64::consts::PI * 5.0).sin() * 4.0;
+            Point { x: p.x, y: p.y - lift * room.min(arc + beat) }
         }
     }
 }
@@ -314,6 +320,8 @@ pub struct World {
     pub hour: u8,
     /// 本地日期序号(自 1970-01-01 起的天数,按本地时区算)——成长系统的"每日上限"按它跨天
     pub today: i64,
+    /// 持久化的冷却使用 Unix 毫秒。动画时钟在睡眠时暂停，不能跨进程比较。
+    pub unix_ms: i64,
     pub settings: Settings,
     /// 正在跟踪的窗口的当前矩形(见 `Command::TrackWindow`);`None` = 没在跟踪,或窗口没了
     pub perched_rect: Option<Rect>,
@@ -327,6 +335,7 @@ impl Default for World {
             cursor: Point::ZERO,
             hour: 12,
             today: 0,
+            unix_ms: 0,
             settings: Settings::default(),
             perched_rect: None,
         }
@@ -343,6 +352,7 @@ mod tests {
             Anim::Idle, Anim::Walk, Anim::Fly, Anim::Hover, Anim::Dive, Anim::FlyFish, Anim::Eat,
             Anim::Sing, Anim::Watch, Anim::Sun, Anim::Sleep, Anim::Happy, Anim::Egg, Anim::Dead,
             Anim::Poop, Anim::Peck, Anim::Hide, Anim::Shake, Anim::Puff, Anim::Shiver, Anim::Forage,
+            Anim::Miss,
         ];
         assert_eq!(all.len() as i32, ANIM_COUNT);
         for (i, a) in all.iter().enumerate() {
@@ -352,6 +362,7 @@ mod tests {
         assert_eq!(Anim::from_code(-1), None);
         assert_eq!(Anim::from_code(ANIM_COUNT), None);
         assert_eq!(Anim::FlyFish.name(), "fly_fish");
+        assert_eq!(Anim::Miss.name(), "miss");
         assert!(Anim::Watch.is_resting());
         assert!(!Anim::Fly.is_resting());
     }

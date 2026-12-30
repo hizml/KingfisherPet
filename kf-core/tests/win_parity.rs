@@ -208,9 +208,9 @@ fn weather_qweather_wind() {
 #[test]
 fn weather_temp_flags_boundaries() {
     assert_eq!(temp_flags(Some(33.0)), (true, false));
-    assert_eq!(temp_flags(Some(32.0)).0, false);
+    assert!(!temp_flags(Some(32.0)).0);
     assert_eq!(temp_flags(Some(4.0)), (false, true));
-    assert_eq!(temp_flags(Some(5.0)).1, false);
+    assert!(!temp_flags(Some(5.0)).1);
     assert_eq!(temp_flags(None), (false, false));
 }
 
@@ -455,9 +455,9 @@ fn lan_visitor_theme_fallback() {
     for t in lan::LAN_THEMES {
         assert_eq!(lan::visitor_theme(t, "flat"), t);
     }
-    assert_eq!(lan::visitor_theme("../../../etc", "flat"), "flat");
-    assert_eq!(lan::visitor_theme("", "ink"), "ink");
-    assert_eq!(lan::visitor_theme("FLAT", "ink"), "ink");
+    assert_eq!(lan::visitor_theme("../../../etc", "flat"), "fluff");
+    assert_eq!(lan::visitor_theme("", "ink"), "fluff");
+    assert_eq!(lan::visitor_theme("FLAT", "ink"), "fluff");
 }
 
 // ── Windows lan.rs 里搬过来的纯函数测试(adapter_is_virtual 留在 lan.rs,它是 Windows 专属概念)──

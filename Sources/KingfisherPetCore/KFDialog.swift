@@ -1,12 +1,7 @@
 import AppKit
 
-/// 自绘小弹窗(项目红线「弹窗必须自绘」,替换原生 NSAlert runModal)。
-/// 形态对齐 macOS NSAlert:左侧应用图标 + 右侧标题/正文,底部右对齐按钮排,
-/// 主按钮(序号 0)在最右(macOS 规范:默认动作靠右、取消/稍后靠左)。
-/// v1.7.2:支持同窗原地变形(老板实测"新框出来太慢/老框别消失"):
-/// refresh 换内容不换窗、enterProgress 进度态、buttons 可为空(纯告知)。
-/// 模态语义:按钮点击 → onClose(序号);用户点关闭钮/Esc → onClose(-1)。
-/// noAutoCloseButton 命中的序号只回调不关窗(调用方随后 refresh/进度/手动 close)。
+/// All notices share one AppKit window per flow. The first button is the
+/// main action. The close button and Esc both use the cancellation path.
 final class KFDialog: NSObject, NSWindowDelegate {
 
     private var window: NSWindow?
@@ -14,20 +9,30 @@ final class KFDialog: NSObject, NSWindowDelegate {
     /// Same-window deformation path: externally replaceable callback (for the single-window update flow; takes priority over onClose)
     var onAction: ((Int) -> Void)?
     private var closed = false
+    private var installing = false
 
     private static var live: [KFDialog] = []   // 保活:闭包持有自己直到关闭
 
-    private var width: CGFloat = 380
+    private var width: CGFloat = 464
     private var noAutoClose: Int? = nil
     private var progressWin: ProgressPanel?
+    private var customIcon: NSImage?
+
+    func bringToFront() {
+        let opening = window?.isVisible != true
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+        if opening { window?.makeFirstResponder(nil) }
+    }
 
     @discardableResult
     static func show(title: String, message: String, buttons: [String],
-                     width: CGFloat = 380, noAutoCloseButton: Int? = nil,
+                     width: CGFloat = 380, noAutoCloseButton: Int? = nil, icon: NSImage? = nil,
                      onClose: @escaping (Int) -> Void) -> KFDialog {
         let d = KFDialog()
         d.onClose = onClose
-        d.width = width
+        d.width = max(464, width)
+        d.customIcon = icon
         d.noAutoClose = noAutoCloseButton
         d.build(title: title, message: message, buttons: buttons)
         live.append(d)
@@ -50,10 +55,20 @@ final class KFDialog: NSObject, NSWindowDelegate {
         let p = ProgressPanel(title: title, width: width)
         swapContent(to: p, newHeight: ProgressPanel.height)
         progressWin = p
+        p.onCancel = { [weak self] in self?.finish(-1) }
     }
 
     func updateProgress(_ pct: Int) {
         progressWin?.update(pct)
+    }
+
+    func markInstalling() {
+        guard !closed else { return }
+        installing = true
+        window?.standardWindowButton(.closeButton)?.isEnabled = false
+        refresh(title: RiverStyle.text("正在安装更新", "Installing update"),
+                message: RiverStyle.text("安装完成后，翡会重新启动。", "Fei will restart when installation is complete."),
+                buttons: [])
     }
 
     /// 调用方主动关(进度结束/失败转场)
@@ -62,138 +77,195 @@ final class KFDialog: NSObject, NSWindowDelegate {
     }
 
     /// Esc 等价键入口(KFDialogWindow 回调;等价关闭钮 → -1)
-    func finishFromKeyEquivalent() { finish(-1) }
+    func finishFromKeyEquivalent() { if !installing { finish(-1) } }
 
     // MARK: - 内部
 
-    // 品牌青(主题色);dark 模式下提亮一档保持可读
-    private static func primaryColor() -> NSColor {
-        NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                ? NSColor(calibratedRed: 0.10, green: 0.62, blue: 0.66, alpha: 1)
-                : NSColor(calibratedRed: 0.055, green: 0.486, blue: 0.525, alpha: 1)
-        }
-    }
+    var previewView: NSView? { window?.contentView }
 
-    /// 统一按钮工厂:主按钮青底白字,次按钮浅底细边框;均无系统 bezel/焦点环。
-    private func makeButton(title raw: String, primary: Bool, tag: Int) -> NSButton {
-        let b = NSButton(title: raw, target: self, action: #selector(tapped(_:)))
-        b.tag = tag
-        b.isBordered = false                  // 去系统 bezel(老板:UI 丑的根源)
-        b.focusRingType = .none               // 自绘底色上系统焦点环会溢出成蓝框
-        b.wantsLayer = true
-        b.layer?.cornerRadius = 8
-        b.font = .systemFont(ofSize: 13, weight: primary ? .semibold : .regular)
-        let dark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        if primary {
-            b.layer?.backgroundColor = Self.primaryColor().cgColor
-            b.contentTintColor = .white
-        } else {
-            b.layer?.backgroundColor = (dark ? NSColor(calibratedWhite: 0.16, alpha: 1)
-                                             : NSColor(calibratedWhite: 0.95, alpha: 1)).cgColor
-            b.layer?.borderWidth = 1
-            b.layer?.borderColor = NSColor.separatorColor.cgColor
-            // 显式文字色(与底色配套):contentTintColor=.labelColor 在无框按钮上
-            // 解析不可靠 → 白底白字(老板实锤看不清)
-            b.contentTintColor = dark ? NSColor(calibratedWhite: 0.95, alpha: 1)
-                                      : NSColor(calibratedWhite: 0.12, alpha: 1)
+    /// The offscreen previews cannot exercise AppKit's key-window focus selection.
+    /// Give this isolated About panel a local callback only. No URL is opened.
+    static func checkKeyWindow(in directory: URL, completion: @escaping (Bool) -> Void) {
+        guard PetRun.isIsolated else { completion(false); return }
+        var result: Int?
+        let about = show(title: Language.t("about.title"), message: Language.t("about.body"),
+                         buttons: [Language.t("about.ok"), Language.t("about.github")]) { result = $0 }
+        func inspect(remaining: Int) {
+            guard let w = about.window, let view = w.contentView else {
+                about.close(); completion(false); return
+            }
+            if !w.isKeyWindow && remaining > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now()+0.1) { inspect(remaining: remaining-1) }
+                return
+            }
+            let buttons = view.subviews.compactMap { $0 as? PanelButton }
+            func save(_ state: String) -> Data? {
+                view.layoutSubtreeIfNeeded()
+                w.displayIfNeeded()
+                guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+                view.cacheDisplay(in: view.bounds, to: bitmap)
+                guard let data = bitmap.representation(using: .png, properties: [:]) else { return nil }
+                do {
+                    try data.write(to: directory.appendingPathComponent("ui-about-" + state + ".png"), options: .atomic)
+                    return data
+                } catch { return nil }
+            }
+            func move(forward: Bool) -> PanelButton? {
+                for _ in 0..<8 {
+                    if forward { w.selectNextKeyView(nil) } else { w.selectPreviousKeyView(nil) }
+                    if let button = w.firstResponder as? PanelButton { return button }
+                }
+                return nil
+            }
+            let neutral = w.isKeyWindow && !(w.firstResponder is RiverControlButton)
+            let muted = buttons.count == 2 && buttons.allSatisfy {
+                $0.focusRingType == .none && $0.cell?.focusRingType == NSFocusRingType.none && !$0.showsKeyboardFocus
+            }
+            let initial = save("key")
+            let first = move(forward: true)
+            let tab = first?.showsKeyboardFocus == true
+            let keyboard = save("tab")
+            let second = move(forward: true)
+            let switched = first !== second && second?.showsKeyboardFocus == true && first?.showsKeyboardFocus == false
+            let back = move(forward: false)
+            let reversed = back === first && back?.showsKeyboardFocus == true
+            let painted = initial != nil && keyboard != nil && initial != keyboard
+            let cleared = w.makeFirstResponder(nil) && buttons.allSatisfy { !$0.showsKeyboardFocus }
+            let ok = neutral && muted && tab && switched && reversed && cleared && painted && result == nil
+            kfLog("ui focus: key=\(w.isKeyWindow) neutral=\(neutral) noSystemRing=\(muted) tab=\(tab) switched=\(switched) back=\(reversed) cleared=\(cleared) painted=\(painted)")
+            about.close()
+            completion(ok)
         }
-        return b
+        DispatchQueue.main.asyncAfter(deadline: .now()+0.15) { inspect(remaining: 15) }
     }
 
     private func build(title: String, message: String, buttons: [String]) {
+        typealias R = RiverStyle
         progressWin = nil
-        let m: CGFloat = 24                       // 左右边距
-        let iconS: CGFloat = 48
-        let textX = m + iconS + 16                // 文本块起点(图标右侧)
-        let textW = width - textX - m
-
-        let titleL = NSTextField(wrappingLabelWithString: title)
-        titleL.font = .systemFont(ofSize: 14, weight: .semibold)
-        titleL.preferredMaxLayoutWidth = textW
-        titleL.lineBreakMode = .byCharWrapping    // 长串(路径/版本号)按字折行,不截断
-        titleL.sizeToFit()
-
-        let msgL = NSTextField(wrappingLabelWithString: message)
-        msgL.font = .systemFont(ofSize: 12)
-        msgL.textColor = .secondaryLabelColor
-        msgL.preferredMaxLayoutWidth = textW
-        msgL.lineBreakMode = .byCharWrapping      // DND 引导弹窗正文含完整 app 路径,按词折行必截断
-        msgL.sizeToFit()
-
-        let titleH = max(20, titleL.fittingSize.height)
-        let msgH = max(18, msgL.fittingSize.height)
-        let textBlockH = titleH + 6 + msgH
-        let btnH: CGFloat = 32
-        let hasButtons = !buttons.isEmpty
-
-        // 按钮:宽按文字自适应;渲染时主按钮(index 0)放最右,其余向左排
-        var btnViews: [NSButton] = []
-        var widths: [CGFloat] = []
-        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13, weight: .semibold)]
-        for (i, raw) in buttons.enumerated() {
-            let tw = (raw as NSString).size(withAttributes: attrs).width
-            let w = max(88, ceil(tw) + 32)
-            widths.append(w)
-            btnViews.append(makeButton(title: raw, primary: i == 0, tag: 100 + i))
+        let about = title == Language.t("about.title")
+        let access = title == AccessNotice.title
+        let failure = title == Language.t("update.failed")
+        let latest = title == Language.t("update.latest")
+        let update = title.hasPrefix(Language.t("update.found")) || latest || failure || title == Language.t("menu.checkUpdate")
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+        let isPair = title.hasPrefix(String(Language.t("lan.pairTitle").prefix(4)))
+        let caption = about ? R.text("关于翡", "About Fei") :
+            access ? R.text("全屏勿扰", "Full-screen focus") :
+            isPair ? R.text("附近的翠鸟", "Nearby birds") :
+            update ? R.text("软件更新", "Software update") : R.text("翡", "Fei")
+        let bird = about ? "idle_2" : access ? "sleep_2" : failure ? "miss_88" :
+            latest ? "happy_5" : isPair ? "idle_6" : "watch_1"
+        let sub = about ? R.text("小毛团", "Fluff") + "   ·   v" + version :
+            latest ? "v" + version : R.text("翡  ·  翠鸟桌宠", "Fei  ·  Desktop Kingfisher")
+        let headerHeight: CGFloat = 136
+        let m: CGFloat = 24
+        let gap: CGFloat = 9
+        let minButton: CGFloat = 78
+        let maxWidth = (NSScreen.main?.visibleFrame.width ?? 780) - 40
+        let font = R.type(13, .semibold)
+        let widths: [CGFloat] = buttons.map {
+            max(minButton, ceil(($0 as NSString).size(withAttributes: [.font: font]).width)+32)
         }
-        let gap: CGFloat = 10
-        let rowW = widths.reduce(0, +) + gap * CGFloat(max(0, buttons.count - 1))
-
-        let contentH = m + max(iconS, textBlockH) + 22 + (hasButtons ? btnH : 8) + 22
-
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: width, height: contentH))
-
-        // 图标垂直居中于文本块
-        let iconTop = m + max(0, (textBlockH - iconS) / 2)
-        let icon = NSImageView(frame: NSRect(x: m, y: contentH - iconTop - iconS, width: iconS, height: iconS))
-        icon.image = NSApplication.shared.applicationIconImage
-        icon.imageScaling = .scaleProportionallyUpOrDown
-        root.addSubview(icon)
-
-        titleL.frame = CGRect(x: textX, y: contentH - m - titleH, width: textW, height: titleH)
-        msgL.frame = CGRect(x: textX, y: contentH - m - titleH - 6 - msgH, width: textW, height: msgH)
-        root.addSubview(titleL)
-        root.addSubview(msgL)
-
-        // 按钮行:右对齐;主按钮最右,数组其余序号向左
-        if hasButtons {
-            var x = width - m - rowW
-            for i in 0..<btnViews.count {
-                // 渲染顺序反转:主(0)在右端
-                let slot = btnViews.count - 1 - i
-                btnViews[slot].frame = NSRect(x: x, y: 22, width: widths[slot], height: btnH)
-                root.addSubview(btnViews[slot])
-                x += widths[slot] + gap
-            }
-        }
-
-        if let w = window {
-            swapContent(to: root, newHeight: contentH)
+        let rowWidth = widths.reduce(0,+) + CGFloat(max(0,buttons.count-1))*gap
+        width = min(maxWidth, max(width, rowWidth + m*2))
+        let stacked = rowWidth > width-m*2
+        let rowHeight: CGFloat = buttons.isEmpty ? 20 : (stacked ? CGFloat(buttons.count)*45 - 9 : 36)
+        let textWidth = width - m*2
+        let titleCap = RiverHeader.textWidth(width: width, height: headerHeight, pair: isPair)
+        let titleLong = (title as NSString).size(withAttributes: [.font: R.type(15, .bold)]).width > titleCap - 10
+        let portrait = about ? R.art("idle_2") ?? customIcon : customIcon
+        let shortTitle = titleLong ? caption : title
+        var body = about ? Language.t("about.body") : latest ? R.text("正在使用最新版本的翡。", "Your copy of Fei is up to date.") : message
+        if titleLong { body = title + "\n\n" + body }
+        let label = NSTextField(wrappingLabelWithString: body)
+        label.font = R.type(14, .medium)
+        label.textColor = R.ink
+        label.lineBreakMode = .byWordWrapping
+        label.preferredMaxLayoutWidth = textWidth
+        label.isSelectable = true
+        let attr = NSMutableParagraphStyle()
+        attr.lineSpacing = 3
+        attr.lineBreakMode = .byWordWrapping
+        label.attributedStringValue = NSAttributedString(string: body, attributes: [
+            .font: R.type(14, .medium), .foregroundColor: R.ink, .paragraphStyle: attr
+        ])
+        let measured = label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: textWidth, height: 6000)).height ?? 0
+        let lines = max(measured, label.attributedStringValue.boundingRect(
+            with: NSSize(width: textWidth-6, height: 6000), options: [.usesLineFragmentOrigin,.usesFontLeading]).height)
+        let bodyHeight = max(24, ceil(lines)+5)
+        let available = NSScreen.main?.visibleFrame.height ?? 650
+        let bodyLimit = max(65, available-headerHeight-rowHeight-125)
+        let textHeight = min(bodyHeight, bodyLimit)
+        let height = headerHeight + 20 + textHeight + 15 + rowHeight + 21
+        let root = RiverView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        root.fill = R.cream
+        let head = RiverHeader(width: width, height: headerHeight, bird: bird, title: shortTitle,
+                               detail: sub, caption: titleLong ? R.text("翡", "Fei") : caption,
+                               pair: isPair, customImage: portrait)
+        root.addSubview(head)
+        let textRect = NSRect(x: m, y: headerHeight+20, width: textWidth, height: textHeight)
+        if textHeight < bodyHeight {
+            let pane = NSScrollView(frame: textRect)
+            pane.hasVerticalScroller = true
+            pane.scrollerStyle = .overlay
+            pane.drawsBackground = false
+            let doc = RiverView(frame: NSRect(x: 0, y: 0, width: textWidth, height: bodyHeight))
+            label.frame = doc.bounds
+            doc.addSubview(label)
+            pane.documentView = doc
+            root.addSubview(pane)
         } else {
-            let w = KFDialogWindow(contentRect: root.bounds,
-                                   styleMask: [.titled, .closable],
+            label.frame = textRect
+            root.addSubview(label)
+        }
+        var right = width - m
+        for (i, title) in buttons.enumerated() {
+            let bw = stacked ? textWidth : widths[i]
+            let y = height - 21 - 36 - (stacked ? CGFloat(i)*45 : 0)
+            let button = PanelButton(title, frame: NSRect(x: stacked ? m : right-bw, y: y, width: bw, height: 36),
+                                     style: i == 0 ? .primary : .secondary, target: self, action: #selector(tapped(_:)))
+            button.tag = 100+i
+            if i == 0 && !isPair { button.keyEquivalent = "\r" }
+            right -= bw + gap
+            root.addSubview(button)
+        }
+        if buttons.isEmpty {
+            let spinner = NSProgressIndicator(frame: NSRect(x: m, y: height - 43, width: 18, height: 18))
+            spinner.style = .spinning
+            spinner.controlSize = .small
+            spinner.isIndeterminate = true
+            root.addSubview(spinner)
+            spinner.startAnimation(nil)
+        }
+        if let window {
+            window.title = title
+            swapContent(to: root, newHeight: height)
+        } else {
+            let w = KFDialogWindow(contentRect: root.bounds, styleMask: [.titled, .closable, .fullSizeContentView],
                                    backing: .buffered, defer: false)
+            R.configure(w)
+            w.title = title
             w.escDialog = self
-            w.title = ""
-            w.titlebarAppearsTransparent = true
-            w.isReleasedWhenClosed = false
             w.delegate = self
             w.contentView = root
+            w.initialFirstResponder = nil
+            w.recalculateKeyViewLoop()
             w.center()
             window = w
-            NSApp.activate(ignoringOtherApps: true)
-            w.makeKeyAndOrderFront(nil)
+            if !RiverPreview.isCapturing { bringToFront() }
         }
     }
 
-    /// 同窗换内容视图并改高(保持窗口中心不动)
+    /// Resize in place, preserving the center unless it would be off-screen.
     private func swapContent(to root: NSView, newHeight: CGFloat) {
         guard let w = window else { return }
         let old = w.frame
-        let origin = CGPoint(x: old.midX - width / 2, y: old.midY - newHeight / 2)
+        let ideal = NSRect(x: old.midX-width/2, y: old.midY-newHeight/2, width: width, height: newHeight)
+        w.setFrame(w.constrainFrameRect(ideal, to: w.screen), display: false)
         w.contentView = root
-        w.setFrame(NSRect(origin: origin, size: CGSize(width: width, height: newHeight)), display: true)
+        w.recalculateKeyViewLoop()
+        w.makeFirstResponder(nil)
+        w.displayIfNeeded()
     }
 
     @objc private func tapped(_ b: NSButton) {
@@ -205,7 +277,7 @@ final class KFDialog: NSObject, NSWindowDelegate {
         finish(idx)
     }
 
-    func windowShouldClose(_ sender: NSWindow) -> Bool { true }
+    func windowShouldClose(_ sender: NSWindow) -> Bool { !installing }
 
     func windowWillClose(_ notification: Notification) {
         finish(-1)
@@ -216,7 +288,7 @@ final class KFDialog: NSObject, NSWindowDelegate {
         closed = true
         window?.orderOut(nil)
         Self.live.removeAll { $0 === self }
-        (onAction ?? onClose)?(idx == -2 ? -1 : idx)
+        if idx != -2 { (onAction ?? onClose)?(idx) }
         // 清回调断环(评审 M8:UpdateService 的 handler 强捕获 dlg,dlg→onAction→dlg
         // 自环让整棵窗口对象图在关窗后滞留——每次「检查更新」泄漏一份)
         onAction = nil
@@ -236,36 +308,38 @@ final class KFDialogWindow: NSWindow {
     }
 }
 
-/// 进度面板内容(检查更新/下载的同窗进度态):标题 + 进度条 + 百分比
-final class ProgressPanel: NSView {
-    static let height: CGFloat = 156   // v1.7.12 加高:此前 118 标题被裁(老板实锤)
-    private let bar = NSProgressIndicator()
-    private let label = NSTextField(labelWithString: "0%")
+final class ProgressPanel: RiverView {
+    static let height: CGFloat = 252
+    private var label: NSTextField!
+    private var track: RiverView!
+    private var progress: RiverView!
+    var onCancel: (() -> Void)?
 
     init(title: String, width: CGFloat) {
+        typealias R = RiverStyle
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: Self.height))
-        let t = NSTextField(wrappingLabelWithString: title)
-        t.font = .systemFont(ofSize: 14, weight: .semibold)
-        t.lineBreakMode = .byCharWrapping
-        t.frame = NSRect(x: 24, y: Self.height - 52, width: width - 48, height: 36)
-        bar.style = .bar
-        bar.isIndeterminate = false   // 默认 true=不定态,doubleValue 不画(老板实锤:62% 只画 2%)
-        bar.minValue = 0; bar.maxValue = 100
-        bar.frame = NSRect(x: 24, y: 64, width: width - 48, height: 20)
-        label.font = .systemFont(ofSize: 12)
-        label.textColor = .secondaryLabelColor
-        label.alignment = .center
-        label.frame = NSRect(x: 24, y: 28, width: width - 48, height: 18)
-        addSubview(t); addSubview(bar); addSubview(label)
+        fill = R.cream
+        addSubview(RiverHeader(width: width, height: 136, bird: "fly_fish_3", title: title,
+                                detail: R.text("下载完成后会安装并重新启动。", "Fei will install and restart when ready."),
+                                caption: R.text("软件更新", "Software update")))
+        track = box(NSRect(x: 24, y: 164, width: width-102, height: 10), R.reed, radius: 5, stroke: nil)
+        progress = track.box(track.bounds, R.jade, radius: 5, stroke: nil)
+        label = R.label("0%", in: self, rect: NSRect(x: width-75, y: 157, width: 50, height: 24), size: 15,
+                        weight: .bold, color: R.moss, align: .right)
+        addSubview(PanelButton(R.text("取消更新", "Cancel update"), frame: NSRect(x: width-161, y: 199, width: 137, height: 32),
+                               style: .secondary, target: self, action: #selector(cancel)))
+        update(0)
     }
+
+    @objc private func cancel() { onCancel?() }
 
     func update(_ pct: Int) {
-        let v = Double(min(100, max(0, pct)))
-        bar.doubleValue = v
-        bar.needsDisplay = true          // .bar 样式偶发不重绘(老板实锤:62% 只画 2%)
-        bar.displayIfNeeded()
-        label.stringValue = "\(min(100, max(0, pct)))%"
+        let value = min(100, max(0, pct))
+        progress.frame.size.width = track.bounds.width * CGFloat(value)/100
+        progress.isHidden = value == 0
+        progress.needsDisplay = true
+        label.stringValue = "\(value)%"
     }
 
-    required init?(coder: NSCoder) { fatalError("unsupported") }
+    required init?(coder: NSCoder) { fatalError() }
 }

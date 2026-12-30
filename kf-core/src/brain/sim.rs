@@ -47,6 +47,9 @@ pub struct Stats {
     pub cues_dnd_exit: u64,
     pub cues_resume_frames: u64,
     pub visitor_passes: u64,
+    pub visitor_landings: u64,
+    pub visitor_dismissals: u64,
+    pub last_visitor_token: u32,
     pub egg_wobbles: u64,
     pub child_flights: u64,
     pub lan_peeps: u64,
@@ -166,6 +169,7 @@ impl Sim {
     /// 壳侧事件:交给脑并执行它产生的命令
     pub fn send(&mut self, ev: Event) {
         self.world.cursor = self.cursor; // 事件处理用的是当时的快照:先刷新脚本改过的鼠标位置
+        self.world.unix_ms = self.now;
         self.brain.event(ev, self.now, &self.world);
         self.run_commands();
     }
@@ -232,6 +236,7 @@ impl Sim {
     /// 推进一步:先送达到期的回调,再像壳一样 tick 脑并执行命令,最后查不变量
     pub fn step(&mut self) {
         self.now += self.step_ms;
+        self.world.unix_ms = self.now;
 
         // 壳侧:进行中的移动按帧插值
         if let Some((spec, start)) = self.moving {
@@ -372,11 +377,14 @@ impl Sim {
             Command::Growth(_) => self.stats.growth_cmds += 1,
             Command::LanSendPeep => self.stats.lan_peeps += 1,
             Command::Visitor(v) => match v {
-                Visitor::Pass { name, .. } => {
+                Visitor::Pass { token, name, .. } => {
                     self.stats.visitor_passes += 1;
+                    self.stats.last_visitor_token = token;
                     let tagged = name.is_some();
-                    self.pending.push_back((self.now + self.visitor_settle_ms, Event::VisitorSettled { tagged }));
+                    self.pending.push_back((self.now + self.visitor_settle_ms, Event::VisitorSettled { token, tagged }));
                 }
+                Visitor::Landed => self.stats.visitor_landings += 1,
+                Visitor::Dismiss { .. } => self.stats.visitor_dismissals += 1, // Keep stale callbacks queued.
                 Visitor::EggWobble { .. } => self.stats.egg_wobbles += 1,
                 Visitor::ChildFlight { .. } => self.stats.child_flights += 1,
             },

@@ -29,3 +29,20 @@ windows/src/*.js
 
 # kf-core(Rust 核心)的构建产物
 kf-core/target/
+
+# 三维动画渲染时的临时文件
+tools/fluff/film
+tools/fluff/final/
+tools/fluff/*.log
+tools/fluff/foley.wav
+tools/fluff/movie.mp4
+tools/fluff/watch.gif
+
+# Render and gallery exports
+tools/fluff/film
+tools/fluff/final/
+tools/fluff/foley.wav
+tools/fluff/movie.mp4
+tools/fluff/watch.gif
+tools/fluff/shutter.log
+动作图鉴.html

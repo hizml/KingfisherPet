@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7(pin SHA,评审 B1)
 
       # 评审 B9:发版机器防线——tag 必须与仓库三处版本一致(分叉会触发"装完新版仍报有新版"更新循环)
-      - name: 版本一致性门(tag == 仓库三处)
+      - name: 版本一致性门(tag == VERSION == Windows 三处)
         run: |
           TAG="${GITHUB_REF_NAME#v}"
           read -r T P C <<< "$(python3 - <<'PY'
@@ -34,7 +34,7 @@ jobs:
           PY
           )"
           echo "tag=$TAG tauri=$T package=$P cargo=$C"
-          [[ "$TAG" == "$T" && "$TAG" == "$P" && "$TAG" == "$C" ]] || { echo "::error::版本不一致:先提版本同步提交再打 tag(三处同 bump)"; exit 1; }
+          [[ "$TAG" == "$(cat VERSION)" && "$TAG" == "$T" && "$TAG" == "$P" && "$TAG" == "$C" ]] || { echo "::error::版本不一致:先提版本同步提交再打 tag(同步 VERSION 和 Windows 三处版本)"; exit 1; }
 
       # kf-core(Rust 核心)是 Mac 应用的组成部分:先编出静态库,SwiftPM 才链接得上(tools/core.sh)。
       # pin 到与 Windows job 同一个 commit SHA(评审 B1);SHA 形式不带 toolchain 默认值,必须显式给
@@ -68,52 +68,16 @@ jobs:
           APP="build/KingfisherPet.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Sprites"
           cp .build/release/KingfisherPet "$APP/Contents/MacOS/"
-          for d in Resources/Sprites/*/; do
-            t=$(basename "$d"); mkdir -p "$APP/Contents/Resources/Sprites/$t"
-            # 分条容错(对齐 build.sh):一条 || true 会因任一 json 缺失丢掉整主题 png(评审)
-            cp "$d"*.png "$APP/Contents/Resources/Sprites/$t/" || echo "::warning::$t 缺 png"
-            cp "$d"sprites.json "$APP/Contents/Resources/Sprites/$t/" || { echo "::error::$t 缺 sprites.json(主题丢 manifest=切主题鸟静止,评审 B3)"; exit 1; }
-            cp "$d"colors.json "$APP/Contents/Resources/Sprites/$t/" || echo "::warning::$t 缺 colors.json"
-            rm -f "$APP/Contents/Resources/Sprites/$t/contact.png"
+          d=Resources/Sprites/fluff
+          dst="$APP/Contents/Resources/Sprites/fluff"
+          mkdir -p "$dst"
+          cp "$d/"*.png "$d/sprites.json" "$d/colors.json" "$dst/"
+          for cue in peep_{0..3} miss hatch fly shake eat forage peck splash happy sing; do
+            cp "Resources/$cue.wav" "$APP/Contents/Resources/"
           done
-          cp Resources/peep_*.wav "$APP/Contents/Resources/"
-          ICONSET="$(mktemp -d)/AppIcon.iconset"; mkdir -p "$ICONSET"
-          SRC="Resources/Sprites/flat/idle_0.png"
-          for spec in "16" "32 16@2x" "32" "64 32@2x" "128" "256 128@2x" "256" "512 256@2x" "512" "1024 512@2x" "1024"; do
-            set -- $spec
-            if [[ $# -eq 1 ]]; then sips -z "$1" "$1" "$SRC" --out "$ICONSET/icon_${1}x${1}.png" >/dev/null
-            else sips -z "$1" "$1" "$SRC" --out "$ICONSET/icon_${2}.png" >/dev/null; fi
-          done
-          iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
-          cat > "$APP/Contents/Info.plist" <<'PLIST'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-          <key>CFBundleName</key><string>翡 · KingfisherPet</string>
-          <key>CFBundleDisplayName</key><string>翡</string>
-          <key>CFBundleIdentifier</key><string>com.hizml.kingfisher-pet</string>
-          <key>CFBundleVersion</key><string>1</string>
-          <key>CFBundleShortVersionString</key><string>1.3.0</string>
-          <key>CFBundlePackageType</key><string>APPL</string>
-          <key>CFBundleExecutable</key><string>KingfisherPet</string>
-          <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-          <key>LSMinimumSystemVersion</key><string>13.0</string>
-          <key>LSUIElement</key><true/>
-          <key>NSHighResolutionCapable</key><true/>
-          <key>NSPrincipalClass</key><string>NSApplication</string>
-          <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
-          <key>CFBundleLocalizations</key><array><string>zh-Hans</string><string>en</string></array>
-          <key>CFBundleIconFile</key><string>AppIcon</string>
-          </dict></plist>
-          PLIST
-          # 版本号:tag 构建用 tag 号,dispatch 构建读 tauri.conf.json(不再硬编码)
-          if [[ "$GITHUB_REF_NAME" == v* ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          else
-            VERSION=$(python3 -c "import json;print(json.load(open('windows/src-tauri/tauri.conf.json'))['version'])")
-          fi
-          sed -i '' "s/<string>1\.3\.0<\/string>/<string>${VERSION}<\/string>/" "$APP/Contents/Info.plist"
-          grep -q "<string>${VERSION}</string>" "$APP/Contents/Info.plist" || { echo "::error::版本号写入失败($VERSION)"; exit 1; }
+          cp windows/src-tauri/icons/icon.icns "$APP/Contents/Resources/AppIcon.icns"
+          bash tools/write-app-info.sh "$APP"
+          [[ "$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")" == "${GITHUB_REF_NAME#v}" ]]
           # v1.6.0:Developer ID 正式签名 + notarytool 公证(免右键打开的完整链)。
           # 凭证缺失(fork)回退自签证书 → 无自签回退 ad-hoc,均不公证(fork 能出包)
           if [ -n "$APPLE_DEV_ID_P12_B64" ]; then
@@ -189,7 +153,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7(pin SHA,评审 B1)
 
       # 评审 B9:发版机器防线——tag 必须与仓库三处版本一致(分叉会触发"装完新版仍报有新版"更新循环)
-      - name: 版本一致性门(tag == 仓库三处)
+      - name: 版本一致性门(tag == VERSION == Windows 三处)
         shell: bash
         run: |
           TAG="${GITHUB_REF_NAME#v}"
@@ -201,7 +165,7 @@ jobs:
           PY
           )"
           echo "tag=$TAG tauri=$T package=$P cargo=$C"
-          [[ "$TAG" == "$T" && "$TAG" == "$P" && "$TAG" == "$C" ]] || { echo "::error::版本不一致:先提版本同步提交再打 tag(三处同 bump)"; exit 1; }
+          [[ "$TAG" == "$(cat VERSION)" && "$TAG" == "$T" && "$TAG" == "$P" && "$TAG" == "$C" ]] || { echo "::error::版本不一致:先提版本同步提交再打 tag(同步 VERSION 和 Windows 三处版本)"; exit 1; }
 
       - uses: actions/setup-node@v7
         with:
@@ -247,7 +211,7 @@ jobs:
           projectPath: windows
           tagName: ${{ github.ref_name }}
           releaseName: "翡 KingfisherPet ${{ github.ref_name }}"
-          releaseBody: "桌面宠物(Tauri Windows 版;Mac 请用原生版 KingfisherPet-mac-native.zip"
+          releaseBody: "翡 · 翠鸟桌宠。Windows 请下载 x64 安装器，Mac 请下载 KingfisherPet-mac-native.zip。"
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}

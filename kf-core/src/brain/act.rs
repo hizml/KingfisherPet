@@ -57,6 +57,7 @@ impl Brain {
 
     /// 隐藏:死掉 → 自由落体掉出屏幕
     pub(crate) fn fall_away(&mut self) {
+        self.cancel_visit();
         if !self.scr().is_usable() {
             self.on_screen = false;
             return;
@@ -69,17 +70,23 @@ impl Brain {
     // ───────── 交互 ─────────
 
     pub(crate) fn was_clicked(&mut self) {
+        if self.react_to_attention() { return; }
         self.begin_action();
-        self.emit(Command::Sound);
+        if self.temperament.chirp_allowed(self.t) { self.emit(Command::Sound); }
+        let dx = self.world.cursor.x - self.pos.x - SIZE / 2.0;
+        if dx.abs() > 8.0 && dx.abs() < SIZE && self.facing_right != (dx > 0.0) {
+            self.face(dx > 0.0);
+        }
         self.enter(Anim::Happy);
         // 亲密度 +1(60 秒抚摸冷却;冷却内只害羞不计分)
         if self.growth_gate(false) {
             self.growth_add(1, false);
         }
-        self.hold(0.8, HoldNext::Finish);
+        self.hold(self.pet_duration(), HoldNext::Finish);
     }
 
     pub(crate) fn drag_begin(&mut self) {
+        self.cancel_visit();
         self.begin_action(); // 取消一切进行中的动作(拖拽优先级最高)
         self.leave_perch(); // 被拿起来了,脱离栖枝
         self.dragging = true;
@@ -154,7 +161,6 @@ impl Brain {
         let on_win = self.perch.is_some();
         let wid = self.perch.as_ref().map(|p| p.id);
         self.begin_action();
-        self.clear_perch_keep_tracking(); // 走 = 自己移动,脱离栖枝;窗口还在不在,走完靠 World::perched_rect 判断
         self.enter(Anim::Walk);
         let dir = if self.rng.coin() { 1.0 } else { -1.0 };
         let dist = self.rr(80.0, 200.0);
@@ -162,7 +168,7 @@ impl Brain {
         let raw = start_x + dir * dist;
         let mut lo_x = s.visible.x + 8.0;
         let mut hi_x = s.visible.x + s.visible.w - SIZE - 8.0;
-        if let Some(b) = self.world.perched_rect {
+        if let (true, Some(b)) = (on_win, self.world.perched_rect) {
             lo_x = b.x;
             hi_x = b.x.max(b.right() - SIZE);
         }
@@ -177,7 +183,7 @@ impl Brain {
         let dur = (target_x - start_x).abs() / 70.0;
         self.move_to(
             Point::new(target_x, self.pos.y), // 表面是平的:行走时高度不变
-            dur.max(0.6),
+            dur.max(0.28),
             Path::Linear,
             MoveNext::AfterWalk { on_win, win: wid, fly_off: hit_edge },
         );
@@ -229,7 +235,7 @@ impl Brain {
         self.branch_if_needed(dest);
         let air_poop_at = if self.rng.below(100) < 35 {
             let d = self.rr(0.3, 0.7);
-            Some(self.t + self.scaled_ms(d))
+            Some(self.t.saturating_add(self.scaled_ms(d)))
         } else {
             None
         };
@@ -256,14 +262,19 @@ impl Brain {
     // ───────── 捕鱼 / 觅食 ─────────
 
     /// 俯冲捕鱼(招牌):自然轨迹上顶 → 悬停 → 直下俯冲 → 叼鱼飞回 → 吞
-    pub(crate) fn start_fish(&mut self) {
+    pub(crate) fn start_fish(&mut self, spontaneous: bool) {
         let s = self.scr();
         if !s.is_usable() {
             self.finish();
             return;
         }
-        if self.rng.below(100) < 25 {
+        let roll = self.rng.below(100);
+        if spontaneous && roll < 25 {
             self.start_forage(); // 25% 变体:地面觅食
+            return;
+        }
+        // 自主捕鱼中 10% 翻车。菜单里点普通捕鱼一定俯冲。
+        if spontaneous && roll < 35 && self.start_miss() {
             return;
         }
         self.begin_action();
@@ -271,6 +282,90 @@ impl Brain {
         self.face(target_x > self.pos.x + SIZE / 2.0);
         self.enter(Anim::Fly);
         self.move_to(Point::new(target_x - SIZE / 2.0, s.visible.y), 1.0, Path::Flight, MoveNext::Hover { target_x });
+    }
+
+    /// 翻车的水面在脚下，必须有足够宽高容纳整段演出。
+    fn miss_ground(&self, x: f64) -> Option<Point> {
+        let s = self.scr();
+        if !s.is_usable() || s.visible.w < SIZE || s.visible.h < FEET_FROM_TOP
+            || !s.min_x().is_finite() || !s.max_x().is_finite() || !s.ground().is_finite()
+        {
+            return None;
+        }
+        let x = if x.is_finite() { x } else { s.visible.mid_x() - SIZE / 2.0 };
+        Some(Point::new(clamp_val(x, s.min_x(), s.max_x()), s.ground() - FEET_FROM_TOP))
+    }
+
+    pub(super) fn miss_in_progress(&self) -> bool {
+        self.anim == Anim::Miss || self.moving.as_ref().is_some_and(|m| m.next == MoveNext::MissLand)
+    }
+
+    /// 任务栏或工作区变化可能只体现在下一次快照里。飞行途中修正旧目标，播放中只校正坐标。
+    pub(super) fn realign_miss(&mut self) {
+        if let Some(m) = &self.moving {
+            if self.miss_ground(m.spec.to.x) != Some(m.spec.to) {
+                self.cancel_pending();
+                if !self.start_miss() {
+                    self.finish();
+                }
+            }
+            return;
+        }
+        let o = self.world.origin;
+        if let Some(p) = self.miss_ground(o.x) {
+            // 允许 Windows 在高 DPI 下取整到整数物理像素，避免每拍反复移动窗口。
+            if (p.y - o.y).abs() > 0.5 || (p.x - o.x).abs() > 0.5 {
+                self.teleport(p);
+            }
+        } else {
+            self.cancel_pending();
+            self.finish();
+        }
+    }
+
+    /// 正在演出或落地时重复点菜单不重置计时。锁屏时忽略，解锁后的赖床期仍可唤醒。
+    pub(super) fn start_miss(&mut self) -> bool {
+        if !self.can_act()
+            || self.miss_in_progress()
+        {
+            return false;
+        }
+        let Some(ground) = self.miss_ground(self.world.origin.x) else { return false };
+        self.begin_action();
+        self.pos = self.world.origin;
+        if !self.in_screen(self.pos) {
+            self.teleport(self.clamp_perch(self.pos));
+        }
+        if ground.y - self.pos.y <= 0.5 {
+            if self.perch.is_some() {
+                self.leave_perch();
+            }
+            self.play_miss();
+        } else {
+            // 飞向屏幕内侧。直线落地不会像普通飞行的拍翅起伏那样越过地面。
+            let s = self.scr();
+            let right = ground.x + SIZE / 2.0 < s.visible.mid_x();
+            let dx = if right { 96.0 } else { -96.0 };
+            let x = clamp_val(ground.x + dx, s.min_x(), s.max_x());
+            self.face(right);
+            self.enter(Anim::Fly);
+            self.move_to(Point::new(x, ground.y), 0.9, Path::Linear, MoveNext::MissLand);
+        }
+        true
+    }
+
+    fn play_miss(&mut self) {
+        // 落地时工作区可能已变高或变矮。重新对齐后，窗口全程静止。
+        let Some(ground) = self.miss_ground(self.pos.x) else {
+            self.finish();
+            return;
+        };
+        if self.pos != ground {
+            self.teleport(ground);
+        }
+        self.enter(Anim::Miss);
+        // 水花和小鱼已画在 99 帧里，直接收尾，不结算捕鱼奖励或延迟排泄。
+        self.hold(MISS_DURATION_MS as f64 / 1000.0, HoldNext::Finish);
     }
 
     /// 觅食回巢:飞落地 → 连啄叼虫 → 飞上高处 → 吞 → 满足
@@ -331,11 +426,12 @@ impl Brain {
     }
 
     /// 啄屏幕:先叫一声,再连啄几次;啄裂则每啄让裂纹长大
-    pub(crate) fn start_peck(&mut self) {
+    pub(crate) fn start_peck(&mut self, manual: bool) {
         self.begin_action();
         self.emit(Command::Sound);
         let count = 3 + self.rng.below(3);
-        let crack = self.rng.below(100) < 12;
+        // 用户点啄屏时展示完整裂纹；自主啄屏仍只有 12% 会敲裂。
+        let crack = manual || self.rng.below(100) < 12;
         self.hold(0.25, HoldNext::PeckBurst { remaining: count, crack });
     }
 
@@ -348,10 +444,10 @@ impl Brain {
         }
         if remaining > 1 {
             self.hold(0.3, HoldNext::PeckBurst { remaining: remaining - 1, crack });
-        } else if crack && self.rng.below(100) < 25 {
-            self.start_puff(); // 啄裂屏幕:被自己吓一跳
         } else {
-            self.finish();
+            // 最后一次也要完整播放，不能同一拍就退回 idle，留下无声的裂缝。
+            let puff = crack && self.rng.below(100) < 25;
+            self.hold(0.3, HoldNext::PeckFinish { puff });
         }
     }
 
@@ -366,7 +462,7 @@ impl Brain {
 
     /// 吃完鱼后延时拉屎(现实时间,不受动画速度影响;被任何新动作取消)
     pub(crate) fn schedule_poop(&mut self, secs: f64) {
-        self.poop_at = Some(self.t + (secs * 1000.0) as i64);
+        self.poop_at = Some(self.t.saturating_add((secs * 1000.0) as i64));
     }
 
     pub(crate) fn start_poop(&mut self) {
@@ -413,6 +509,12 @@ impl Brain {
 
     /// 飞到最前面那个普通窗口的上沿(太高 / 没有就飞走)
     pub(crate) fn start_perch_window(&mut self) {
+        // 用户主动改选停窗。即使没找到窗口，也不能残留翻车的落地回调或计时。
+        if self.miss_in_progress() || self.hopping() {
+            self.cancel_pending();
+            self.enter(Anim::Idle);
+            self.busy = false;
+        }
         if !self.scr().is_usable() {
             self.finish();
             return;
@@ -470,6 +572,8 @@ impl Brain {
             self.weather = None;
             self.wx = None;
             self.last_weather_main = None;
+            // Do not announce an all-clear when another city/provider has no alerts.
+            self.last_alert_ids.clear();
             return;
         };
         let mut f = weather_factors(snap.main, snap.hot, snap.cold);
@@ -523,6 +627,11 @@ impl Brain {
     /// 彩蛋执行口:2 小时冷却;隐藏 / 勿扰不表演。冷却只在真正演出时占
     /// (否则勿扰 / 隐藏期间发生的彩蛋既不演出又吃掉冷却 = 事件凭空丢失)。
     fn fire_egg(&mut self, egg: Egg, act: EggAct) {
+        // A weather transition must not send the host to a different window
+        // in the middle of a duet. Explicit weather scene requests still work.
+        if self.t < self.guest_until && matches!(act, EggAct::Retreat) {
+            return;
+        }
         if let Some(at) = self.egg_at.get(&egg) {
             if self.t.saturating_sub(*at) < 2 * 3600 * 1000 {
                 return;
@@ -559,6 +668,7 @@ impl Brain {
 
     pub(crate) fn play_hide(&mut self) {
         // 环境动画:躲雨时天上要有雨(光躲不打雨不行)
+        self.temperament.sheltered(self.t);
         self.emit(Command::Effect(Effect::Rain));
         self.enter(Anim::Hide);
         self.hold_rand(5.0, 9.0, HoldNext::Finish);
@@ -578,13 +688,18 @@ impl Brain {
 
     /// 寒颤(冷副档生效时的插播;不动权重,纯演出)
     pub(crate) fn weather_shiver(&mut self) {
+        let snow = self.weather.as_ref().is_some_and(|w| matches!(w.main, WeatherKind::SnowLight | WeatherKind::SnowHeavy));
+        self.shiver_with_snow(snow);
+    }
+
+    pub(crate) fn shiver_with_snow(&mut self, snow: bool) {
         if !self.can_act() || !self.scr().is_usable() {
             return;
         }
         self.begin_action();
         self.emit(Command::Effect(Effect::Mood { mood: Mood::Snowflake, offset: self.head_offset(80.0, 80.0, 44.0) }));
         // 雪天环境动画:当前天气是雪 → 天上飘雪幕
-        if self.weather.as_ref().is_some_and(|w| matches!(w.main, WeatherKind::SnowLight | WeatherKind::SnowHeavy)) {
+        if snow {
             self.emit(Command::Effect(Effect::Snow));
         }
         self.enter(Anim::Shiver);
@@ -602,10 +717,12 @@ impl Brain {
         }
         self.begin_action();
         self.enter(Anim::Fly);
-        // 光标侧偏一点(不来 exact 位置,停在旁边看)
-        let tx = self.world.cursor.x + self.rr(-160.0, 160.0);
-        let tx = clamp_val(tx, s.visible.x + 40.0, s.visible.x + s.visible.w - SIZE - 40.0);
-        let ty = s.ground() - s.visible.h * self.rr(0.35, 0.6) - SIZE;
+        // 熟悉后主动靠近，仍给鼠标留出间隙。优先选择较宽的一侧。
+        let p = self.world.cursor;
+        let gap = SIZE / 2.0 + 68.0 - 10.0 * f64::from(self.growth.stage());
+        let side = if p.x < s.visible.mid_x() { 1.0 } else { -1.0 };
+        let tx = p.x - SIZE / 2.0 + side * gap;
+        let ty = p.y - SIZE / 2.0 + self.rr(-40.0, 40.0);
         let dest = self.clamp_origin(Point::new(tx, ty));
         self.face(dest.x > self.pos.x);
         self.branch_if_needed(dest);
@@ -618,7 +735,8 @@ impl Brain {
             return;
         }
         self.emit(Command::Log(c"growth: 访客飞过"));
-        self.emit(Command::Visitor(Visitor::Pass { name: None, theme: None }));
+        let token = self.hold_for_visitor(None);
+        self.emit(Command::Visitor(Visitor::Pass { token, name: None, theme: None }));
         // 访客停稳后壳回报 VisitorSettled、本鸟应答;万一壳那边没回报(演出被掐),
         // 到点照常想下一个动作,鸟不能就此停摆(与原实现的差异:原实现完全依赖回调)
         if !self.busy && self.think_at.is_none() {
@@ -641,12 +759,30 @@ impl Brain {
 
     // ───────── 勿扰 / 睡眠 / 恢复 ─────────
 
+    /// 飞行中换屏原本等到落地再校正。暂停会取消飞行，恢复时工作区也可能已经变了。
+    /// 只移动仍在屏上的鸟，隐藏与串门回家的位置仍由各自的流程决定。
+    fn align_paused_position(&mut self) {
+        let s = self.scr();
+        if !self.on_screen || !s.is_usable() || s.visible.w <= 0.0 || s.visible.h <= 0.0 {
+            return;
+        }
+        let o = self.world.origin;
+        let p = if self.perch.is_some() { self.clamp_perch(o) } else { self.clamp_origin(o) };
+        if p != o {
+            self.teleport(p);
+        }
+    }
+
     /// 全屏应用:静默隐身——不播任何动画(动画本身也会盖在视频上)
     pub(crate) fn enter_dnd(&mut self) {
+        if self.dnd { return; }
+        self.cancel_visit();
         self.dnd = true;
+        self.restore_dnd_on_wake = false;
         self.dragging = false; // 拖拽中进勿扰:mouseUp 已随窗口 orderOut 丢失,不清则树枝永不再现
-        self.begin_action();
-        self.user_sleeping = false;
+        // 真锁屏继续睡眠；解锁后的赖床动作可以取消。不能通过 begin_action 先解除静音。
+        if self.zzz_on { self.user_sleeping = false; }
+        self.cancel_pending();
         self.emit(Command::Mute(true));
         self.emit(Command::StopSounds);
         if let Some(p) = self.perch.as_mut() {
@@ -654,10 +790,22 @@ impl Brain {
         }
         self.busy = false;
         self.emit(Command::Cue(Cue::DndEnter));
+        self.align_paused_position();
     }
 
-    pub(crate) fn exit_dnd(&mut self) {
+    pub(crate) fn exit_dnd(&mut self, active: bool) {
+        if !self.dnd { return; }
         self.dnd = false;
+        if self.user_sleeping || self.suspended {
+            self.restore_dnd_on_wake = self.on_screen;
+            return;
+        }
+        // 隐藏或串门中的鸟不显示；同时解除本轮静音，避免回家后永久无声。
+        if !self.on_screen || !active {
+            self.emit(Command::Mute(false));
+            return;
+        }
+        self.align_paused_position();
         self.emit(Command::Mute(false));
         self.emit(Command::Cue(Cue::DndExit));
         self.busy = false;
@@ -668,15 +816,19 @@ impl Brain {
     /// - 系统睡眠:进程将挂起,无条件停掉一切待办,防唤醒时密集补发堆出特效卡死(历史顽疾)。
     /// - 锁屏:进程继续,打断当前动作即可;屏幕黑,不飘 zzz。
     pub(crate) fn sleep_for_user_absence(&mut self, system_sleep: bool) {
-        let already = self.user_sleeping;
+        self.cancel_visit();
         if system_sleep {
             self.suspend();
-        } else if !already {
-            self.begin_action(); // 首次锁屏:取消进行中的飞 / 走
+        } else {
+            // 锁屏也会丢失 mouseUp。赖床期间再次锁屏时同样取消上一轮唤醒。
+            self.dragging = false;
+            self.cancel_pending();
+            self.busy = true;
             if let Some(p) = self.perch.as_mut() {
                 p.check_on = false; // 鸟静止,停栖窗检查
             }
         }
+        self.align_paused_position();
         self.user_sleeping = true; // 标志在 begin_action / suspend 之后设,避免入睡误触发惊醒
         self.emit(Command::Mute(true));
         self.emit(Command::StopSounds);
@@ -686,20 +838,28 @@ impl Brain {
     /// 用户回来(解锁 / 系统唤醒)→ 赖床随机 2–4 秒后醒来。
     /// 赖床期间用户点击 / 菜单操作会走 begin_action 惊醒打断。
     pub(crate) fn wake_from_user_absence(&mut self) {
+        let was_suspended = self.suspended;
+        self.suspended = false;
         if !self.user_sleeping {
+            // 壳延迟上报 UserBack 的间隙已被点击等动作惊醒。保留新动作,只恢复节拍与逐帧动画。
+            if was_suspended && self.on_screen && !self.dnd {
+                self.emit(Command::Cue(Cue::ResumeFrames));
+            }
             return;
         }
-        self.suspended = false;
         if self.dnd {
             // 勿扰中唤醒:窗口隐藏着,只清睡眠状态——zzz / 恢复会把鸟画到全屏视频上
             self.user_sleeping = false;
-            self.emit(Command::Mute(false));
             self.busy = false;
             self.enter(Anim::Idle);
             return;
         }
+        if std::mem::take(&mut self.restore_dnd_on_wake) && self.on_screen {
+            // 锁屏期间退出了全屏。恢复窗口，声音仍等赖床结束再恢复。
+            self.emit(Command::Cue(Cue::DndExit));
+        }
         if let Some(p) = self.perch.as_mut() {
-            p.grace_until = self.t + 6000; // 唤醒宽限 6 秒:系统层级稳定要几秒
+            p.grace_until = self.t.saturating_add(6000); // 唤醒宽限 6 秒:系统层级稳定要几秒
             p.bad_streak = 0;
         }
         if !self.on_screen {
@@ -711,6 +871,7 @@ impl Brain {
             return;
         }
         // 解锁必恢复逐帧动画:锁屏路径停过它,此前正常解锁没人恢复 → 贴图冻在最后一帧
+        self.align_paused_position();
         self.emit(Command::Cue(Cue::ResumeFrames));
         self.enter(Anim::Sleep);
         self.start_zzz();
@@ -730,6 +891,7 @@ impl Brain {
 
     /// 熔断恢复(看门狗):解除 sleep 标志 + 回 idle + 排 think
     pub(crate) fn force_idle(&mut self) {
+        if self.dnd { return; }
         self.user_sleeping = false;
         self.suspended = false;
         self.emit(Command::Mute(false));
@@ -752,7 +914,7 @@ impl Brain {
 
     /// 对唱应答:邻居叫了一声 → 本鸟回一声 + 音符(轻量,不打断进行中的动作)
     pub(crate) fn lan_answer_peep(&mut self) {
-        if !self.can_act() {
+        if !self.can_act() || !self.world.settings.lan_duet {
             return;
         }
         self.emit(Command::Sound);
@@ -760,14 +922,80 @@ impl Brain {
         self.emit(Command::Effect(Effect::Notes { offset: Point::new(SIZE / 2.0 + dx, 40.0) }));
     }
 
+    // The longer of the two approaches takes (8-2.2)/2, followed by a
+    // 2.2 second duet. Keep manual actions, dragging and wake-ups responsive.
+    fn hold_for_visitor(&mut self, name: Option<String>) -> u32 {
+        let token = self.next_token();
+        self.guest_token = Some(token);
+        self.guest_answered = false;
+        self.guest_name = name;
+        self.guest_until = self.t.saturating_add(self.scaled_ms(5.2));
+        // Finish pecking in place. The optional flight back to a high branch
+        // would otherwise take the host away while its guest is still landing.
+        if let Some(h) = self.hold.as_mut().filter(|h| h.next == HoldNext::ForageUp) {
+            h.next = HoldNext::Finish;
+        }
+        if let Some(p) = self.perch.as_mut() {
+            p.occl_token = None;
+        }
+        token
+    }
+
+    pub(super) fn end_guest(&mut self, dismiss: bool) {
+        if let Some(token) = self.guest_token.take() {
+            if dismiss {
+                self.emit(Command::Visitor(Visitor::Dismiss { token }));
+            }
+        }
+        self.guest_until = 0;
+        self.guest_name = None;
+    }
+
+    pub(super) fn cancel_visit(&mut self) {
+        self.pending_visit = None;
+        self.end_guest(true);
+    }
+
     /// 邻居来串门:访客演出带名牌 + 穿对方自己的皮肤
     pub(crate) fn lan_visit(&mut self, name: String, theme: String) {
-        if !self.can_act() {
+        // Retransmission must not restart the flight or extend the queue deadline.
+        if (self.t < self.guest_until && self.guest_name.as_ref() == Some(&name))
+            || self.pending_visit.as_ref().is_some_and(|v| v.name == name && self.t < v.expires) {
             return;
         }
+        // One guest window per host. A late or interrupted approach must
+        // never reappear after locking, hiding, dragging or leaving home.
+        self.pending_visit = Some(PendingVisit { name, theme, expires: self.t.saturating_add(12_000) });
+        self.welcome_pending_visitor();
+    }
+
+    pub(super) fn welcome_pending_visitor(&mut self) {
+        let Some(visit) = self.pending_visit.as_ref() else { return };
+        if !self.can_act() || self.user_sleeping || !self.scr().is_usable() || self.t >= visit.expires
+            || self.anim == Anim::Dead || matches!(self.moving.as_ref().map(|m| m.next),
+                Some(MoveNext::FallDone | MoveNext::AwayGone { .. }))
+        {
+            self.pending_visit = None;
+            return;
+        }
+        // A different neighbour can wait for the current exchange to finish.
+        if self.t < self.guest_until { return; }
+        // Keep the current action, in particular the dive, splash and lift.
+        // Between those moves there are short holds at the water and in the air.
+        if self.moving.is_some() || self.awaiting.is_some()
+            || matches!(self.hold.as_ref().map(|h| h.next),
+                Some(HoldNext::Dive { .. } | HoldNext::CatchFish | HoldNext::EggLay | HoldNext::EggFly))
+        {
+            return;
+        }
+        let Some(PendingVisit { name, theme, .. }) = self.pending_visit.take() else { return };
+        if !self.in_screen(self.pos) {
+            self.teleport(self.clamp_perch(self.pos));
+        }
+        let token = self.hold_for_visitor(Some(name.clone()));
         self.emit(Command::Toast(Toast::Visit(name.clone())));
         let theme = if theme.is_empty() { None } else { Some(theme) };
-        self.emit(Command::Visitor(Visitor::Pass { name: Some(name), theme }));
+        self.emit(Command::Visitor(Visitor::Pass { token, name: Some(name), theme }));
     }
 
     /// 收到邻居送的鱼:喂鱼演出 + 亲密度 +2
@@ -790,6 +1018,7 @@ impl Brain {
         if !self.can_act() || !self.scr().is_usable() {
             return;
         }
+        self.cancel_visit();
         self.begin_action();
         self.enter(Anim::Fly);
         let s = self.scr();
@@ -846,18 +1075,44 @@ impl Brain {
                 self.enter(Anim::Dive);
                 let s = self.scr();
                 self.move_to(
-                    Point::new(target_x - SIZE / 2.0, s.ground() - SIZE),
+                    Point::new(target_x - SIZE / 2.0, s.ground() - POND_CONTACT_HEIGHT - DIVE_BEAK_Y),
                     0.45,
                     Path::Linear,
-                    MoveNext::Splash { target_x },
+                    MoveNext::WaterContact,
                 );
             }
+            HoldNext::CatchFish => {
+                let s = self.scr();
+                // 在转身之前取喙尖。若特效窗刚刚重建，仍可从同一个落点溅水。
+                let at = Point::new(self.pos.x + dive_beak_x(self.facing_right), s.ground() - POND_CONTACT_HEIGHT);
+                self.enter(Anim::FlyFish);
+                self.emit(Command::Effect(Effect::Splash { at }));
+                let perch_x = self.rr(s.visible.x + 30.0, (s.visible.x + 31.0).max(s.max_x() - 30.0));
+                let perch_y = if self.rng.coin() { s.visible.y } else { s.ground() - FEET_FROM_TOP };
+                let dest = self.clamp_origin(Point::new(perch_x, perch_y));
+                self.face(perch_x > self.pos.x);
+                self.branch_if_needed(dest);
+                self.move_to(dest, 0.95, Path::Flight, MoveNext::EatFish);
+            }
             HoldNext::FishEaten => {
+                // 先咽下鱼再甩水，不会重复发出入水声。串门时给客人的应答留空。
+                if self.t < self.guest_until {
+                    self.on_hold(HoldNext::DryAfterCatch);
+                } else {
+                    self.enter(Anim::Shake);
+                    self.emit(Command::Effect(Effect::Droplets));
+                    self.hold(1.4, HoldNext::DryAfterCatch);
+                }
+            }
+            HoldNext::DryAfterCatch => {
                 self.finish();
                 let after = self.rr(4.0, 7.0);
                 self.schedule_poop(after);
             }
+            HoldNext::TakeSpace => self.take_space(),
             HoldNext::PeckBurst { remaining, crack } => self.peck_burst(remaining, crack),
+            HoldNext::PeckFinish { puff: true } => self.start_puff(),
+            HoldNext::PeckFinish { puff: false } => self.finish(),
             HoldNext::PoopDrop { at } => {
                 self.emit(Command::DropPoop { at });
                 self.hold(0.4, HoldNext::Finish);
@@ -911,7 +1166,7 @@ impl Brain {
                 self.face(dest2.x > self.pos.x);
                 self.branch_if_needed(dest2);
                 self.enter(Anim::Fly);
-                self.move_to(dest2, 1.0, Path::Flight, MoveNext::ForageSwallow);
+                self.move_to(dest2, 1.0, Path::Flight, MoveNext::ForageReturn);
             }
             HoldNext::AwayRetry { .. } => {
                 // 走 on_away,不该到这里;留着是为了让 match 穷尽
@@ -924,7 +1179,7 @@ impl Brain {
         let HoldNext::AwayRetry { from_left, tries } = next else { return };
         if self.dnd {
             if tries > 0 {
-                let until = self.t + 2000;
+                let until = self.t.saturating_add(2000);
                 self.away = Some(Hold { until, next: HoldNext::AwayRetry { from_left, tries: tries - 1 } });
             }
             return;
@@ -933,7 +1188,7 @@ impl Brain {
         // 锁屏期间到点照样回家,还会被 callOver 惊醒、解除静音接着活动。这里每 2 秒看一次,
         // 不消耗重试次数(用户离开多久都该等到他回来)。
         if self.user_sleeping || self.suspended {
-            let until = self.t + 2000;
+            let until = self.t.saturating_add(2000);
             self.away = Some(Hold { until, next: HoldNext::AwayRetry { from_left, tries } });
             return;
         }
@@ -948,23 +1203,17 @@ impl Brain {
                 self.enter(Anim::Hover);
                 self.hold(0.7, HoldNext::Dive { target_x });
             }
-            MoveNext::Splash { target_x } => {
-                self.enter(Anim::FlyFish);
-                let s = self.scr();
-                self.emit(Command::Effect(Effect::Splash { at: Point::new(target_x, s.ground() - 8.0) }));
-                let perch_x = self.rr(s.visible.x + 30.0, (s.visible.x + 31.0).max(s.max_x() - 30.0));
-                let perch_y = if self.rng.coin() { s.visible.y } else { s.ground() - FEET_FROM_TOP };
-                let dest = self.clamp_origin(Point::new(perch_x, perch_y));
-                self.face(perch_x > self.pos.x);
-                self.branch_if_needed(dest);
-                self.move_to(dest, 0.95, Path::Linear, MoveNext::EatFish);
-            }
+            // 终点保留最后一张俯冲帧，让喙真正碰到鱼。与其他动作共用可打断的节拍。
+            MoveNext::WaterContact => self.hold(0.060, HoldNext::CatchFish),
             MoveNext::EatFish => {
                 self.enter(Anim::Eat);
                 self.emit(Command::Sound);
                 self.growth_add(1, false); // 自发捕鱼成功 +1
-                self.hold(1.1, HoldNext::FishEaten);
+                self.hold(1.4, HoldNext::FishEaten);
             }
+            MoveNext::MissLand => self.play_miss(),
+            MoveNext::HopUp { landing } => self.move_to(landing, 0.22, Path::Linear, MoveNext::HopDown),
+            MoveNext::HopDown => self.hop_reply(),
             MoveNext::PerchLand { perch } => {
                 let rect = self.world.perched_rect.unwrap_or(perch.rect);
                 self.set_perch(perch.id, rect);
@@ -976,16 +1225,17 @@ impl Brain {
                 self.play_hide();
             }
             MoveNext::AffectionWatch => {
+                self.face(self.world.cursor.x > self.pos.x + SIZE / 2.0);
                 self.enter(Anim::Watch); // 看你一眼
                 self.hold(1.3, HoldNext::AffectionDone);
             }
             MoveNext::ForagePeck => {
-                self.enter(Anim::Forage); // 啄两下 → 叼虫
+                self.enter(Anim::Forage); // 啄取、抬头、吞咽，一次播完
                 self.hold(1.8, HoldNext::ForageUp);
             }
-            MoveNext::ForageSwallow => {
-                self.enter(Anim::Forage); // 仰头吞咽帧
-                self.hold(0.9, HoldNext::HappyThen { secs: 0.6 });
+            MoveNext::ForageReturn => {
+                self.enter(Anim::Happy); // 已在原地吞下，飞回树枝不再重复找虫
+                self.hold(0.65, HoldNext::Finish);
             }
             MoveNext::FallDone => {
                 // on_screen 到此才落账:动画途中被点击 / 拖拽 / 锁屏打断时,鸟可见存活但"官方不可见"
@@ -1001,7 +1251,7 @@ impl Brain {
                 self.on_screen = false;
                 self.emit(Command::Cue(Cue::Away));
                 self.emit(Command::Log(c"lan: 串门离家(4s 后回来)"));
-                let until = self.t + 4000;
+                let until = self.t.saturating_add(4000);
                 self.away = Some(Hold { until, next: HoldNext::AwayRetry { from_left, tries: 30 } });
             }
         }

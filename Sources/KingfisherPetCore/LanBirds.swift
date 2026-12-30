@@ -42,14 +42,37 @@ public final class LanBirds {
             return (m.type, protoVersion, m.name, m.mid, m.token, m.theme)
         }
 
+        /// A TCP read may split a character or include several messages. Limit
+        /// individual lines in wire bytes, and decode only after the delimiter.
+        package static func lines(_ bytes: Data, partial: inout Data) -> [String]? {
+            var complete = [String]()
+            for byte in bytes {
+                if byte == 10 {
+                    if !partial.isEmpty, let line = String(data: partial, encoding: .utf8) {
+                        complete.append(line)
+                    }
+                    partial.removeAll(keepingCapacity: true)
+                } else {
+                    guard partial.count < maxLine - 1 else { return nil }
+                    partial.append(byte)
+                }
+            }
+            return complete
+        }
+
+        package static func target(_ selected: String?, online: [String]) -> String? {
+            guard let selected else { return online.first }
+            return online.contains(selected) ? selected : nil
+        }
+
         /// 机器指纹:IOPlatformUUID 哈希取 16 位十六进制(稳定/不可逆,不广播原始 UUID)。
         /// 同机多实例握手即断(老板红线:本机的鸟不跟本机的鸟通信,开多少只都不行)
         public static func machineID() -> String {
             let uuid: String = {
-                let port = IORegistryEntryFromPath(kIOMasterPortDefault, "IOService:/")
+                let port = IORegistryEntryFromPath(kIOMainPortDefault, "IOService:/")
                 defer { IOObjectRelease(port) }
                 guard let cf = IORegistryEntryCreateCFProperty(
-                    port, "IOPlatformUUID" as CFString, kCFAllocatorDefault, 0)?.takeUnretainedValue(),
+                    port, "IOPlatformUUID" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue(),
                     let s = cf as? String else { return "mac-unknown" }
                 return s
             }()
@@ -62,12 +85,14 @@ public final class LanBirds {
     struct Peer {
         let conn: NWConnection
         var lastRecv: TimeInterval
-        var theme: String = ""   // 对方皮肤(HELLO 携带;串门访客穿对方皮肤——老板令)
+        var theme = SpriteLibrary.defaultTheme
     }
 
     private(set) var peers: [String: Peer] = [:]     // 邻居名 → 连接
     private var connNames: [ObjectIdentifier: String] = [:]   // 连接 → 邻居名(入向连接收 HELLO 才知道)
-    private var lineBuf: [ObjectIdentifier: String] = [:]
+    private var lineBuf: [ObjectIdentifier: Data] = [:]
+    private var backupSince: [String:TimeInterval] = [:]
+    private var waiting: [ObjectIdentifier: (conn: NWConnection, name: String?, since: TimeInterval)] = [:]
     var onlineNames: [String] { peers.keys.sorted() }
 
     /// 事件回调(主线程;KingfisherPetApp 注入:配对弹窗/演出/托盘刷新)
@@ -88,18 +113,18 @@ public final class LanBirds {
     private static let kInbound = "kingfisher.lan.inbound"       // [String] 对方端已允许了我(PAIR 同步)
     private static let kMyToken = "kingfisher.lan.token"          // 本机身份令牌(随机 16 hex,一次生成)
     private static let kTokens = "kingfisher.lan.tokens"          // [String:String] 邻居名→对方令牌(PAIR 首次落账)
-    var allowed: [String] { UserDefaults.standard.stringArray(forKey: Self.kAllowed) ?? [] }
-    var denied: [String] { UserDefaults.standard.stringArray(forKey: Self.kDenied) ?? [] }
-    var inbound: [String] { UserDefaults.standard.stringArray(forKey: Self.kInbound) ?? [] }
+    var allowed: [String] { PetRun.defaults.stringArray(forKey: Self.kAllowed) ?? [] }
+    var denied: [String] { PetRun.defaults.stringArray(forKey: Self.kDenied) ?? [] }
+    var inbound: [String] { PetRun.defaults.stringArray(forKey: Self.kInbound) ?? [] }
     /// 本机身份令牌(所有出站消息携带;代号可被冒名,令牌不能)
     var myToken: String {
-        if let t = UserDefaults.standard.string(forKey: Self.kMyToken), !t.isEmpty { return t }
+        if let t = PetRun.defaults.string(forKey: Self.kMyToken), !t.isEmpty { return t }
         let t = String(format: "%016llx", UInt64.random(in: UInt64.min...UInt64.max))
-        UserDefaults.standard.set(t, forKey: Self.kMyToken)
+        PetRun.defaults.set(t, forKey: Self.kMyToken)
         return t
     }
     private var tokens: [String: String] {
-        UserDefaults.standard.dictionary(forKey: Self.kTokens) as? [String: String] ?? [:]
+        PetRun.defaults.dictionary(forKey: Self.kTokens) as? [String: String] ?? [:]
     }
     /// 令牌落账(first-wins:已存不同=疑似假冒抢注 → false)
     @discardableResult
@@ -108,7 +133,7 @@ public final class LanBirds {
         var all = tokens
         if let t = all[name] { return t == token }
         all[name] = token
-        UserDefaults.standard.set(all, forKey: Self.kTokens)
+        PetRun.defaults.set(all, forKey: Self.kTokens)
         return true
     }
     private func tokenMatches(_ name: String, _ token: String) -> Bool {
@@ -117,23 +142,23 @@ public final class LanBirds {
     }
     func allowPeer(_ name: String) {
         if !allowed.contains(name) {
-            UserDefaults.standard.set(allowed + [name], forKey: Self.kAllowed)
+            PetRun.defaults.set(allowed + [name], forKey: Self.kAllowed)
         }
-        UserDefaults.standard.set(denied.filter { $0 != name }, forKey: Self.kDenied)   // 允许即解除拒绝
+        PetRun.defaults.set(denied.filter { $0 != name }, forKey: Self.kDenied)   // 允许即解除拒绝
         notifyPair(name, paired: true)
     }
     func denyPeer(_ name: String) {
         if !denied.contains(name) {
-            UserDefaults.standard.set(denied + [name], forKey: Self.kDenied)
+            PetRun.defaults.set(denied + [name], forKey: Self.kDenied)
         }
-        UserDefaults.standard.set(allowed.filter { $0 != name }, forKey: Self.kAllowed)
+        PetRun.defaults.set(allowed.filter { $0 != name }, forKey: Self.kAllowed)
         notifyPair(name, paired: false)
     }
     /// 名单管理:移除「我已允许」(取消授权;不改变拒绝态)
     func removePeer(_ name: String) {
-        UserDefaults.standard.set(allowed.filter { $0 != name }, forKey: Self.kAllowed)
-        UserDefaults.standard.set(denied.filter { $0 != name }, forKey: Self.kDenied)
-        UserDefaults.standard.set(inbound.filter { $0 != name }, forKey: Self.kInbound)
+        PetRun.defaults.set(allowed.filter { $0 != name }, forKey: Self.kAllowed)
+        PetRun.defaults.set(denied.filter { $0 != name }, forKey: Self.kDenied)
+        PetRun.defaults.set(inbound.filter { $0 != name }, forKey: Self.kInbound)
         notifyPair(name, paired: false)
     }
     /// 双向已配对(串门/送鱼的放行条件)
@@ -146,20 +171,19 @@ public final class LanBirds {
     /// 串门冷却(每邻居名持久化;双向各自记对方名=每对邻居一个冷却)
     private static func visitKey(_ name: String) -> String { "kingfisher.lan.visit.\(name)" }
     func visitCooldownPassed(_ name: String) -> Bool {
-        Date().timeIntervalSince(UserDefaults.standard.object(forKey: Self.visitKey(name)) as? Date ?? .distantPast)
-            >= Lan.visitCooldown
+        visitCooldownRemainingMinutes(name) == 0
     }
     func markVisit(_ name: String) {
-        UserDefaults.standard.set(Date(), forKey: Self.visitKey(name))
+        PetRun.defaults.set(Date(), forKey: Self.visitKey(name))
     }
     /// 串门冷却剩余分钟(纯函数,0=可串/过期;剩不足 1 分按 1 计)。
     /// 曾用 max(1,…) 永远 ≥1:过期后菜单永远挂着「冷却 1 分」、从未串过的也显示 1(Win 同款病同日修)
     public static func visitCdMinutes(elapsed: TimeInterval) -> Int {
-        Int(KFCore.visitCdMinutes(elapsed: elapsed))
+        elapsed < 0 ? 0 : Int(KFCore.visitCdMinutes(elapsed: elapsed))
     }
     /// 串门冷却剩余分钟(0=可串;反馈文案用——老板两连撞冷却,只说"冷却中"等于没说)
     func visitCooldownRemainingMinutes(_ name: String) -> Int {
-        let last = UserDefaults.standard.object(forKey: Self.visitKey(name)) as? Date ?? .distantPast
+        let last = PetRun.defaults.object(forKey: Self.visitKey(name)) as? Date ?? .distantPast
         return LanBirds.visitCdMinutes(elapsed: Date().timeIntervalSince(last))
     }
 
@@ -170,7 +194,7 @@ public final class LanBirds {
     }
 
     /// 访客皮肤白名单(纯函数,实现在 kf-core):
-    /// 只认六主题 id,空/未知回退本机(访客穿自己的皮肤——老板令)
+    /// 只认本机支持的主题 id,空/未知回退本机(访客穿自己的皮肤——老板令)
     public static func guestThemeValid(_ theme: String) -> Bool {
         KFCore.themeValid(theme)
     }
@@ -192,16 +216,32 @@ public final class LanBirds {
 
     private func start() {
         guard listener == nil else { return }
-        myName = UserDefaults.standard.string(forKey: "kingfisher.lan.name") ?? Lan.randomCodename()
-        UserDefaults.standard.set(myName, forKey: "kingfisher.lan.name")
+        myName = PetRun.defaults.string(forKey: "kingfisher.lan.name") ?? Lan.randomCodename()
+        PetRun.defaults.set(myName, forKey: "kingfisher.lan.name")
         do {
             let l = try NWListener(using: .tcp, on: .any)
             l.service = NWListener.Service(name: myName, type: Lan.serviceType)
-            l.newConnectionHandler = { [weak self] c in self?.accept(c) }
-            l.serviceRegistrationUpdateHandler = { [weak self] _ in self?.browse() }
-            l.start(queue: .global(qos: .utility))
+            l.newConnectionHandler = { [weak self, weak l] c in
+                guard let self, let l, self.listener === l else { c.cancel(); return }
+                self.connect(c, peerName: nil)
+            }
+            l.serviceRegistrationUpdateHandler = { [weak self, weak l] _ in
+                guard let self, let l, self.listener === l else { return }
+                self.browse()
+            }
+            l.stateUpdateHandler = { [weak self, weak l] state in
+                guard let self, let l, self.listener === l else { return }
+                switch state {
+                case .ready: kfLog("lan: listener ready")
+                case .waiting(let error): kfLog("lan: listener waiting \(error)")
+                case .failed(let error): kfLog("lan: listener failed \(error)")
+                default: break
+                }
+            }
             listener = l
-            kfLog("lan: 服务已注册 \(myName)")
+            l.start(queue: .main)
+            // Browsing can work even when the local registration is delayed.
+            browse()
             heartbeatTimer?.invalidate()
             let t = Timer(timeInterval: Lan.heartbeat, repeats: true) { [weak self] _ in
                 self?.heartbeat()
@@ -223,68 +263,86 @@ public final class LanBirds {
             send(p.conn, obj: ["t": "BYE", "v": Lan.protoVersion, "name": myName])
             p.conn.cancel()
         }
+        for pending in waiting.values { pending.conn.cancel() }
+        waiting.removeAll()
+        backupSince.removeAll()
         peers.removeAll(); connNames.removeAll(); lineBuf.removeAll()
         if had { onEvent?(.peersChanged) }
         kfLog("lan: 已关闭")
     }
 
-    /// 浏览:服务名 > 自己名字的邻居由我方发起连接(< 的由对方连我,避免双连接)。
-    /// 线程纪律(R8 修复):所有 NW 回调第一步切主线程再碰状态——browser/connection
-    /// 都是 .global 并发队列,回调线程与主线程对 peers/connNames/lineBuf 的并发读写
-    /// 是未定义行为(随机崩溃源)
+    // Network.framework handles I/O. Serialize its small state callbacks on
+    // main with the menus, settings and timers, and ignore retired connections.
     private func browse() {
-        guard browser == nil else { return }
+        guard isEnabled, browser == nil else { return }
         let params = NWParameters()
         params.includePeerToPeer = false
         let b = NWBrowser(for: .bonjour(type: Lan.serviceType, domain: nil), using: params)
-        b.browseResultsChangedHandler = { [weak self] results, _ in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                for r in results {
-                    guard case let .service(name, _, _, _) = r.endpoint,
-                          name > self.myName, self.peers[name] == nil else { continue }
-                    kfLog("lan: 发现邻居 \(name),发起连接")
-                    let c = NWConnection(to: r.endpoint, using: .tcp)
-                    self.connect(c, peerName: name)
-                }
+        b.browseResultsChangedHandler = { [weak self, weak b] results, _ in
+            guard let self, let b, self.browser === b else { return }
+            self.discover(results)
+        }
+        b.stateUpdateHandler = { [weak self, weak b] state in
+            guard let self, let b, self.browser === b else { return }
+            switch state {
+            case .ready: kfLog("lan: discovery ready")
+            case .waiting(let e): kfLog("lan: discovery waiting \(e)")
+            case .failed(let e): kfLog("lan: discovery failed \(e)")
+            default: break
             }
         }
-        b.start(queue: .global(qos: .utility))
         browser = b
+        b.start(queue: .main)
     }
 
-    private func connect(_ c: NWConnection, peerName: String) {
-        peers[peerName] = Peer(conn: c, lastRecv: CACurrentMediaTime())
-        connNames[ObjectIdentifier(c)] = peerName
-        c.stateUpdateHandler = { [weak self] st in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                switch st {
-                case .ready: self.send(c, obj: ["t": "HELLO", "v": Lan.protoVersion, "name": self.myName,
-                                                "mid": self.myMid,
-                                                "theme": SpriteLibrary.shared.currentTheme])
-                case .failed, .cancelled: self.drop(peerName)
-                default: break
-                }
+    private func discover(_ results: Set<NWBrowser.Result>) {
+        let now = CACurrentMediaTime()
+        var nearby = Set<String>()
+        for result in results {
+            guard case let .service(name, _, _, _) = result.endpoint, name != myName,
+                  !name.isEmpty, name.utf8.count <= 64, peers[name] == nil else { continue }
+            nearby.insert(name)
+            guard !waiting.values.contains(where: { $0.name == name }) else { continue }
+            // Prefer just one initiator. Some networks only deliver one side's
+            // advertisement. Let the other end dial after a grace period.
+            if name < myName {
+                if backupSince[name] == nil { backupSince[name] = now }
+                if now - (backupSince[name] ?? now) < 2.5 { continue }
+            }
+            connect(NWConnection(to: result.endpoint, using: .tcp), peerName: name)
+        }
+        backupSince = backupSince.filter { nearby.contains($0.key) }
+    }
+
+    private func connect(_ c: NWConnection, peerName: String?) {
+        let id = ObjectIdentifier(c)
+        waiting[id] = (c, peerName, CACurrentMediaTime())
+        c.stateUpdateHandler = { [weak self, weak c] state in
+            guard let self, let c else { return }
+            switch state {
+            case .ready:
+                if peerName != nil, self.waiting[id] != nil { self.sayHello(c) }
+            case .failed(let e): kfLog("lan: connection failed \(e)"); self.disconnect(c)
+            case .cancelled: self.disconnect(c)
+            default: break
             }
         }
-        c.start(queue: .global(qos: .utility))
+        c.start(queue: .main)
         receiveLoop(c)
     }
 
-    private func accept(_ c: NWConnection) {
-        c.stateUpdateHandler = { [weak self] st in
-            guard let self = self else { return }
-            if case .failed = st {
-                DispatchQueue.main.async {
-                    let key = ObjectIdentifier(c)
-                    if let n = self.connNames[key] { self.drop(n) }
-                    self.lineBuf[key] = nil   // 匿名连接(没等到 HELLO)也清残留缓冲
-                }
-            }
-        }
-        c.start(queue: .global(qos: .utility))
-        receiveLoop(c)
+    private func sayHello(_ c: NWConnection) {
+        send(c, obj: ["t": "HELLO", "v": Lan.protoVersion, "name": myName,
+                      "mid": myMid, "theme": SpriteLibrary.defaultTheme])
+    }
+
+    private func disconnect(_ c: NWConnection) {
+        let id = ObjectIdentifier(c)
+        waiting[id] = nil
+        lineBuf[id] = nil
+        if let name = connNames[id], peers[name]?.conn === c {
+            drop(name)
+        } else { c.cancel() }
     }
 
     // MARK: - 收发
@@ -297,71 +355,49 @@ public final class LanBirds {
     }
 
     private func receiveLoop(_ c: NWConnection) {
-        c.receive(minimumIncompleteLength: 1, maximumLength: Lan.maxLine) { [weak self] data, _, isComplete, err in
-            guard let self = self else { return }
-            if let d = data, !d.isEmpty {
-                DispatchQueue.main.async { self.feed(d, conn: c) }   // feed 写 lineBuf:主线程
-            }
-            if err == nil && !isComplete {
-                self.receiveLoop(c)   // 重挂留在连接队列(与连接同队列,Network 框架要求)
-            } else {
-                DispatchQueue.main.async {
-                    let key = ObjectIdentifier(c)
-                    if let n = self.connNames[key] { self.drop(n) }
-                    self.lineBuf[key] = nil
+        c.receive(minimumIncompleteLength: 1, maximumLength: Lan.maxLine) { [weak self, weak c] data, _, eof, err in
+            guard let self, let c, self.isEnabled else { return }
+            let id = ObjectIdentifier(c)
+            guard self.waiting[id] != nil || self.connNames[id] != nil else { return }
+            if let bytes = data {
+                guard let lines = Lan.lines(bytes, partial: &self.lineBuf[id, default: Data()]) else {
+                    self.disconnect(c)
+                    return
+                }
+                for line in lines {
+                    if let message = Lan.decode(line) { self.handle(message, conn: c) }
+                    if self.waiting[id] == nil && self.connNames[id] == nil { return }
                 }
             }
-        }
-    }
-
-    /// 按行切包喂协议(主线程)
-    private func feed(_ data: Data, conn c: NWConnection) {
-        let key = ObjectIdentifier(c)
-        let chunk = (lineBuf[key] ?? "") + String(decoding: data, as: UTF8.self)
-        // 防灌包:半行累积超上限即断(此前无上限——对端持续发不带换行的数据可无限撑大内存)
-        guard chunk.count <= Lan.maxLine else {
-            kfLog("lan: 超长行,断开该连接(防灌包)")
-            lineBuf[key] = nil
-            c.cancel()
-            return
-        }
-        var lines = chunk.components(separatedBy: "\n")
-        lineBuf[key] = lines.removeLast()
-        for line in lines where !line.isEmpty {
-            guard let m = Lan.decode(line) else { continue }
-            handle(m, conn: c)   // feed 已在主线程,直接处理
+            if eof || err != nil { self.disconnect(c) }
+            else { self.receiveLoop(c) }
         }
     }
 
     private func handle(_ m: (type: String, v: Int, name: String, mid: String, token: String, theme: String), conn c: NWConnection) {
         let key = ObjectIdentifier(c)
         if m.type == "HELLO" {
-            // 同机实例互斥:机器指纹相同 → 回 BYE 断开,不入邻居册
-            if !m.mid.isEmpty, m.mid == myMid {
-                kfLog("lan: 同机实例(\(m.name)),按协议断开")
-                send(c, obj: ["t": "BYE", "v": Lan.protoVersion, "name": myName])
-                c.cancel()
+            // Promote both connection directions only after HELLO. An outgoing
+            // TCP connection alone must never make a bird appear online.
+            guard let pending = waiting[key] else { return }
+            let n = m.name
+            guard !n.isEmpty, n != myName, m.mid.isEmpty || m.mid != myMid,
+                  pending.name == nil || pending.name == n, peers[n] == nil,
+                  tokenMatches(n, m.token) else {
+                disconnect(c)
                 return
             }
-            let n = m.name
-            if peers[n] == nil {
-                peers[n] = Peer(conn: c, lastRecv: CACurrentMediaTime())
-                connNames[key] = n
-                // 入向连接回敬 HELLO(让对方也知道我是谁)
-                send(c, obj: ["t": "HELLO", "v": Lan.protoVersion, "name": myName,
-                              "mid": myMid,
-                              "theme": SpriteLibrary.shared.currentTheme])
-                // 双向配对状态随握手同步:离线期间点的允许,重连即补报
-                if allowed.contains(n) {
-                    send(c, obj: ["t": "PAIR", "v": Lan.protoVersion, "name": myName])
-                }
-                onEvent?(.peersChanged)
-                kfLog("lan: 邻居上线 \(n)")
-            }
-            peers[n]?.theme = m.theme   // 记住对方皮肤(主动连接先登记无名 Peer,对方 HELLO 回来时在此补上)
+            waiting[key] = nil
+            peers[n] = Peer(conn: c, lastRecv: CACurrentMediaTime())
+            connNames[key] = n
+            if pending.name == nil { sayHello(c) }
+            if allowed.contains(n) { notifyPair(n, paired: true) }
+            else if denied.contains(n) { notifyPair(n, paired: false) }
+            onEvent?(.peersChanged)
+            kfLog("lan: 邻居上线 \(n)")
             return
         }
-        guard let n = connNames[key], peers[n] != nil else { return }
+        guard let n = connNames[key], peers[n]?.conn === c else { return }
         peers[n]?.lastRecv = CACurrentMediaTime()
         switch m.type {
         case "PING": send(c, obj: ["t": "PONG", "v": Lan.protoVersion, "name": myName])
@@ -375,7 +411,7 @@ public final class LanBirds {
             let on = m.type == "PAIR"
             let cur = inbound
             let next = on ? (cur.contains(n) ? cur : cur + [n]) : cur.filter { $0 != n }
-            UserDefaults.standard.set(next, forKey: Self.kInbound)
+            PetRun.defaults.set(next, forKey: Self.kInbound)
             onEvent?(.peersChanged)   // 菜单/设置窗刷新(对方刚允许了我=单向变双向)
         
         case "PEEP":
@@ -417,6 +453,10 @@ public final class LanBirds {
         // 先收集后删除(R9 修复:遍历字典期间 drop 原地 removeValue 是未定义行为)
         let timedOut = peers.filter { now - $0.value.lastRecv > Lan.peerTimeout }.map(\.key)
         for n in timedOut { drop(n) }
+        let expired = waiting.values.filter { now - $0.since > Lan.peerTimeout }
+        for pending in expired { disconnect(pending.conn) }
+        // Bonjour does not always publish a change after a transient TCP loss.
+        if let browser { discover(browser.browseResults) }
         for (_, p) in peers {
             send(p.conn, obj: ["t": "PING", "v": Lan.protoVersion, "name": myName])
         }
@@ -443,8 +483,9 @@ public final class LanBirds {
     /// 返回 nil=已发出,否则=失败原因码)
     func requestVisit(to want: String? = nil) -> String? {
         let dualOnline = onlineNames.filter { isDualPaired($0) }
-        let target = want.flatMap { w in dualOnline.first { $0 == w } } ?? dualOnline.first
+        let target = Lan.target(want, online: dualOnline)
         guard let target else {
+            if let want, !onlineNames.contains(want) { return "visitNoPeer" }
             return onlineNames.contains(where: allowed.contains) ? "visitNeedDual" : "visitNoPeer"
         }
         guard visitCooldownPassed(target) else { return "visitCooldown" }
@@ -456,7 +497,7 @@ public final class LanBirds {
     /// 给邻居送鱼(双向配对才放行;to=指定目标)
     func sendFish(to want: String? = nil) -> String? {
         let dualOnline = onlineNames.filter { isDualPaired($0) }
-        let target = want.flatMap { w in dualOnline.first { $0 == w } } ?? dualOnline.first
+        let target = Lan.target(want, online: dualOnline)
         guard let target, let p = peers[target] else { return "fishNoPeer" }
         send(p.conn, obj: ["t": "FISH", "v": Lan.protoVersion, "name": myName])
         return nil

@@ -1,0 +1,9 @@
+{
+  "identifier": "river-panel",
+  "windows": [
+    "panel"
+  ],
+  "permissions": [
+    "core:event:default"
+  ]
+}

@@ -11,9 +11,12 @@ use super::*;
 #[derive(Debug)]
 pub(super) struct Fake {
     pub facts: Facts,
+    /// 可选的多屏桌面，按物理矩形模拟 MonitorFromPoint / MonitorFromWindow。
+    pub displays: Vec<(PRect, PRect, f64)>,
     pub now: i64,
     pub wall: (i64, i64),
     pub down: bool,
+    pub actual: Option<bool>,
     pub calls: Vec<String>,
     /// 假桌面上的普通窗口(id, 物理矩形);第一个被当作"最前面的窗口"
     pub windows: Vec<(u64, PRect)>,
@@ -51,6 +54,14 @@ impl Platform for Fake {
     fn facts(&mut self) -> Facts {
         self.facts
     }
+    fn drag_area(&mut self, cursor: (f64, f64)) -> Option<(PRect, f64)> {
+        self.displays.iter().find(|(m, _, _)| m.contains(cursor)).map(|(_, w, s)| (*w, *s))
+    }
+    fn move_across_dpi(&mut self, x: i32, y: i32, side: i32) {
+        self.calls.push(format!("resize {side}"));
+        self.facts.scale = side as f64 / SIZE;
+        self.move_window(x, y);
+    }
     fn now_ms(&mut self) -> i64 {
         self.now
     }
@@ -60,7 +71,15 @@ impl Platform for Fake {
     fn move_window(&mut self, x: i32, y: i32) {
         self.calls.push(format!("move {x} {y}"));
         self.facts.origin = (x as f64, y as f64);
+        let half = SIZE * self.facts.scale() / 2.0;
+        let middle = (x as f64 + half, y as f64 + half);
+        if let Some(&(m, w, s)) = self.displays.iter().find(|(m, _, _)| m.contains(middle)) {
+            self.facts.monitor = m;
+            self.facts.work = w;
+            self.facts.scale = s;
+        }
     }
+    fn actual_click_through(&self) -> Option<bool> { self.actual }
     fn set_click_through(&mut self, through: bool) {
         self.calls.push(format!("through {}", through as u8));
     }
@@ -106,6 +125,9 @@ impl Platform for Fake {
     fn save_pos(&mut self, x: i64, y: i64) {
         self.poses.push((x, y));
     }
+    fn memory(&mut self, key: &'static str) {
+        self.calls.push(format!("memory {key}"));
+    }
     fn log(&mut self, line: &str) {
         self.calls.push(format!("log {line}"));
     }
@@ -114,6 +136,7 @@ impl Platform for Fake {
 /// 1920×1080、100% 缩放、任务栏在底部 40 像素;光标放在左上角(离鸟远远的)
 pub(super) fn fake() -> Fake {
     Fake {
+        displays: Vec::new(),
         facts: Facts {
             monitor: PRect::new(0.0, 0.0, 1920.0, 1080.0),
             work: PRect::new(0.0, 0.0, 1920.0, 1040.0),
@@ -125,6 +148,7 @@ pub(super) fn fake() -> Fake {
         // 2026-12-24 04:00 UTC = 北京时间 12:00
         wall: (20_811 * 86_400_000 + 4 * 3_600_000, 8 * 3600),
         down: false,
+        actual: None,
         calls: Vec::new(),
         windows: Vec::new(),
         stage_ready: true,

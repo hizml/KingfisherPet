@@ -54,7 +54,7 @@ fn long_run_keeps_invariants_across_seeds() {
         // 闲着却没有任何待办:每拍最多一个 tick 的空档
         assert!(s.stats.max_stall_ms <= 100, "seed {seed}:停摆 {} ms", s.stats.max_stall_ms);
         // 两小时里主要动作都该出现过
-        for a in [Anim::Fly, Anim::Sing, Anim::Watch, Anim::Sun, Anim::Sleep, Anim::Walk, Anim::Poop, Anim::Happy] {
+        for a in [Anim::Fly, Anim::Sing, Anim::Watch, Anim::Sun, Anim::Sleep, Anim::Walk, Anim::Poop, Anim::Happy, Anim::Miss] {
             assert!(s.entered(a) > 0, "seed {seed}:{} 一次都没出现", a.name());
         }
         assert!(s.stats.poops > 0, "seed {seed}:没拉过屎");
@@ -95,6 +95,9 @@ fn deep_night_sleeps_more_than_daytime() {
             }
         }
         asserts_clean(&s, "昼夜");
+        if hour == 3 {
+            assert_eq!(s.entered(Anim::Miss), 0, "深夜禁止自主捕鱼，也不应出现翻车");
+        }
         asleep
     };
     assert!(asleep_ms(3) > asleep_ms(12) * 3, "深夜睡着的时间应远多于白天");
@@ -159,11 +162,219 @@ fn click_is_shy_then_resumes() {
 }
 
 #[test]
+fn miss_is_one_stationary_clip_without_a_catch() {
+    for (speed, duration) in [(0.5, 13200), (1.0, 6600), (1.5, 4400), (f64::NAN, 6600)] {
+        let mut s = Sim::new(1, Sim::typical_screen(), 10);
+        s.launch(None);
+        assert!(settle(&mut s, 2000));
+        s.world.settings.speed = speed;
+        let start = s.origin();
+        let teleports = s.stats.teleports;
+        s.send(Event::Menu(MenuAction::Miss));
+        s.run(1000);
+        s.send(Event::Menu(MenuAction::Miss)); // 重复点不重头播，也不延长
+        s.run(duration - 1010);
+        assert_eq!(s.brain.anim(), Anim::Miss);
+        assert!(s.brain.is_busy() && !s.brain.is_moving() && !s.brain.on_window());
+        assert_eq!(s.origin(), start);
+        assert_eq!((s.stats.moves, s.stats.teleports), (0, teleports));
+        s.step();
+        assert_eq!(s.brain.anim(), Anim::Idle);
+        assert!(!s.brain.is_busy() && s.brain.wants_tick());
+        assert_eq!(s.entered(Anim::Miss), 1);
+        assert_eq!((s.entered(Anim::FlyFish), s.entered(Anim::Eat), s.entered(Anim::Happy)), (0, 0, 0));
+        assert_eq!((s.stats.effects, s.stats.poops, s.stats.growth_cmds), (0, 0, 0));
+        assert_eq!(s.brain.growth().intimacy, 0);
+        asserts_clean(&s, "翻车");
+    }
+}
+
+#[test]
+fn miss_cancels_the_previous_meal_and_stale_perch_query() {
+    let mut s = sim(11);
+    s.launch(None);
+    assert!(settle(&mut s, 2000));
+    for _ in 0..10 {
+        s.send(Event::Menu(MenuAction::Fish));
+        assert!(settle(&mut s, 8000));
+        if s.entered(Anim::Eat) > 0 { break; }
+    }
+    assert_eq!(s.brain.growth().intimacy, 1);
+    assert_eq!(s.entered(Anim::Miss), 0);
+    s.add_window(Rect::new(100.0, 300.0, 800.0, 500.0));
+    s.send(Event::Menu(MenuAction::Perch));
+    s.world.settings.speed = 0.5; // 覆盖上一轮捕鱼完成后 4–7 秒的延时
+    s.send(Event::Menu(MenuAction::Miss));
+    assert!(until(&mut s, |s| s.brain.anim() == Anim::Miss, 2000));
+    assert!(settle(&mut s, 14000));
+    assert_eq!((s.stats.tracked, s.stats.poops, s.entered(Anim::Poop)), (0, 0, 0));
+    assert_eq!((s.stats.splashes, s.stats.growth_cmds, s.entered(Anim::Miss)), (1, 1, 1));
+    asserts_clean(&s, "旧回调作废");
+}
+
+#[test]
+fn miss_preserves_progress_when_speed_changes() {
+    let mut s = Sim::new(2, Sim::typical_screen(), 10);
+    s.launch(None);
+    assert!(settle(&mut s, 2000));
+    s.send(Event::Menu(MenuAction::Miss));
+    s.run(3300); // 一半
+    assert_eq!(s.brain.miss_elapsed_ms(), 3300);
+    s.world.settings.speed = 1.5;
+    s.send(Event::Weather(None)); // 新快照从此时起生效
+    assert_eq!(s.brain.miss_elapsed_ms(), 3300);
+    s.run(2190);
+    assert_eq!(s.brain.anim(), Anim::Miss);
+    assert_eq!(s.brain.miss_elapsed_ms(), 6585);
+    s.step();
+    assert_eq!(s.brain.anim(), Anim::Idle);
+    assert_eq!(s.brain.miss_elapsed_ms(), 0);
+    assert_eq!(s.entered(Anim::Miss), 1);
+}
+
+#[test]
+fn miss_leaves_the_perch_before_playing_and_ignores_old_window() {
+    let mut s = sim(3);
+    let id = s.add_window(Rect::new(500.0, 620.0, 700.0, 190.0));
+    s.launch(None);
+    assert!(settle(&mut s, 2000));
+    s.send(Event::Menu(MenuAction::Perch));
+    assert!(until(&mut s, |s| s.brain.on_window(), 2000));
+    s.send(Event::Menu(MenuAction::Miss));
+    assert_eq!(s.brain.anim(), Anim::Fly);
+    assert!(s.brain.is_moving() && !s.brain.on_window());
+    s.move_window(id, Rect::new(30.0, 210.0, 700.0, 190.0));
+    let moves = s.stats.moves;
+    s.send(Event::Menu(MenuAction::Miss));
+    assert_eq!(s.stats.moves, moves);
+    for _ in 0..40 {
+        s.step();
+        assert!(s.origin().y + FEET_FROM_TOP <= s.world.screen.ground());
+        if !s.brain.is_moving() { break; }
+    }
+    assert_eq!(s.brain.anim(), Anim::Miss);
+    let landing = s.origin();
+    assert_eq!(landing.y + FEET_FROM_TOP, s.world.screen.ground());
+    s.remove_window(id);
+    assert!(settle(&mut s, 7000));
+    assert_eq!(s.origin(), landing);
+    assert!(!s.brain.on_window());
+    assert_eq!((s.stats.poops, s.stats.growth_cmds, s.stats.splashes, s.stats.branch_shows), (0, 0, 0, 0));
+    asserts_clean(&s, "翻车落地");
+}
+
+#[test]
+fn miss_lands_on_current_screen_and_follows_ground_changes() {
+    let mut s = sim(4);
+    s.launch(Some(Point::new(1200.0, 250.0)));
+    assert!(settle(&mut s, 2000));
+    s.send(Event::Menu(MenuAction::Miss));
+    assert!(s.brain.is_moving());
+    s.world.screen = Screen { w: 900.0, h: 1100.0, visible: Rect::new(50.0, 30.0, 820.0, 1010.0) };
+    s.send(Event::ScreenChanged);
+    assert!(until(&mut s, |s| s.brain.anim() == Anim::Miss, 1500));
+    assert_eq!(s.origin().y + FEET_FROM_TOP, s.world.screen.ground());
+    assert!(s.origin().x <= s.world.screen.max_x());
+    s.world.screen = Sim::typical_screen();
+    s.send(Event::ScreenChanged);
+    assert_eq!(s.origin().y + FEET_FROM_TOP, s.world.screen.ground());
+    s.world.screen.visible.h -= 100.0; // Windows 任务栏改变高度，只更新 World
+    s.step();
+    assert_eq!(s.origin().y + FEET_FROM_TOP, s.world.screen.ground());
+    assert_eq!(s.entered(Anim::Miss), 1);
+    asserts_clean(&s, "换屏");
+}
+
+#[test]
+fn miss_respects_restored_growth_and_can_switch_to_a_failed_perch_query() {
+    let mut s = sim(9);
+    let saved = kf_core::growth::GrowthState::new(99, 3, Some(12345), Some(67890), 19999, 30);
+    s.brain.set_growth(saved.clone());
+    s.launch(Some(Point::new(500.0, 200.0)));
+    assert!(settle(&mut s, 2000));
+    s.send(Event::Menu(MenuAction::Miss));
+    s.run(300);
+    s.send(Event::Menu(MenuAction::Perch));
+    s.run(1000);
+    assert_eq!(s.brain.anim(), Anim::Idle);
+    assert_eq!(s.entered(Anim::Miss), 0);
+    s.send(Event::Menu(MenuAction::Miss));
+    assert!(until(&mut s, |s| s.brain.anim() == Anim::Miss, 1500));
+    assert!(settle(&mut s, 7000));
+    assert_eq!(s.brain.growth(), &saved);
+    assert_eq!(s.stats.growth_cmds, 0);
+    asserts_clean(&s, "旧存档");
+}
+
+#[test]
+fn miss_can_be_interrupted_while_landing_or_playing() {
+    let mut s = sim(5);
+    s.launch(Some(Point::new(300.0, 100.0)));
+    assert!(settle(&mut s, 2000));
+    s.send(Event::Menu(MenuAction::Miss));
+    s.run(300);
+    s.send(Event::Click);
+    assert_eq!(s.brain.anim(), Anim::Happy);
+    assert!(settle(&mut s, 1500));
+    assert_eq!(s.entered(Anim::Miss), 0);
+    assert_eq!(s.brain.growth().intimacy, 1);
+    s.send(Event::Menu(MenuAction::Miss));
+    assert!(until(&mut s, |s| s.brain.anim() == Anim::Miss, 1500));
+    s.send(Event::DragBegin);
+    s.send(Event::Menu(MenuAction::Miss));
+    assert!(s.brain.is_dragging() && !s.brain.wants_tick());
+    s.drop_at(s.origin());
+    assert!(settle(&mut s, 1500));
+    s.send(Event::Menu(MenuAction::Miss));
+    s.send(Event::Menu(MenuAction::Sing));
+    assert_eq!(s.brain.anim(), Anim::Sing);
+    assert!(settle(&mut s, 2000));
+    assert_eq!(s.entered(Anim::Miss), 2);
+    assert_eq!(s.stats.poops, 0);
+    asserts_clean(&s, "打断翻车");
+}
+
+#[test]
+fn miss_respects_lock_sleep_dnd_and_hidden_state() {
+    let mut s = sim(6);
+    s.launch(None);
+    assert!(settle(&mut s, 2000));
+    for system_sleep in [false, true] {
+        s.send(Event::Menu(MenuAction::Miss));
+        assert_eq!(s.brain.anim(), Anim::Miss);
+        s.send(Event::UserAway { system_sleep });
+        s.send(Event::Menu(MenuAction::Miss));
+        s.run(14000);
+        assert_eq!(s.brain.anim(), Anim::Sleep);
+        assert!(!s.brain.wants_tick());
+        s.send(Event::UserBack);
+        assert!(settle(&mut s, 5000));
+        assert_eq!(s.brain.anim(), Anim::Idle);
+    }
+    s.send(Event::Menu(MenuAction::Miss));
+    s.send(Event::Dnd { on: true, active: true });
+    s.send(Event::Menu(MenuAction::Miss));
+    s.run(14000);
+    assert!(!s.brain.wants_tick());
+    s.send(Event::Dnd { on: false, active: true });
+    assert_eq!(s.brain.anim(), Anim::Idle);
+    s.send(Event::Menu(MenuAction::ToggleVisibility));
+    assert!(until(&mut s, |s| !s.brain.is_on_screen(), 2000));
+    s.send(Event::Menu(MenuAction::Miss));
+    assert_eq!(s.entered(Anim::Miss), 3);
+    assert_eq!((s.stats.growth_cmds, s.stats.poops), (0, 0));
+}
+
+#[test]
 fn fishing_dives_splashes_eats_and_poops() {
     let mut s = sim(3);
     s.launch(None);
     settle(&mut s, 3000);
-    // 25% 变成觅食:多试几次把两条路都走到
+    // 分开验证觅食和捕鱼，避免依赖随机抽到另一条路线。
+    s.send(Event::Dev(DevAction::Forage));
+    assert!(settle(&mut s, 7000));
+    assert_eq!(s.entered(Anim::Forage), 1);
+    assert_eq!(s.stats.splashes, 0);
     let mut tries = 0;
     let mut meals_pooped = 0;
     let mut meals_cancelled = 0;
@@ -333,7 +544,9 @@ fn peck_bursts_and_can_crack() {
         assert!(settle(&mut s, 5000));
         tries += 1;
     }
-    assert!(s.stats.cracks > 0, "啄了 {tries} 次都没裂(概率 12%)");
+    assert_eq!(tries, 1);
+    assert!((3..=5).contains(&s.stats.cracks));
+    assert_eq!(s.entered(Anim::Peck),s.stats.cracks);
     // 关掉啄屏开关:think 不再选啄
     s.world.settings.peck_screen = false;
     let before = s.entered(Anim::Peck);
@@ -496,15 +709,77 @@ fn dnd_hides_everything_and_restores() {
 }
 
 #[test]
+fn dnd_and_absence_clear_in_either_order_without_audible_or_visible_leaks() {
+    for system_sleep in [false, true] {
+        for lock_first in [false, true] {
+            for wake_first in [false, true] {
+                let mut s = sim(18);
+                s.launch(None);
+                settle(&mut s, 3000);
+                let unmuted = s.stats.mutes_off;
+                if lock_first { s.send(Event::UserAway { system_sleep }); }
+                s.send(Event::Dnd { on: true, active: !lock_first });
+                if !lock_first { s.send(Event::UserAway { system_sleep }); }
+                assert!(s.brain.is_user_sleeping() && s.brain.is_dnd());
+                assert_eq!(s.stats.mutes_off, unmuted);
+                if wake_first {
+                    s.send(Event::UserBack);
+                    assert!(s.brain.is_dnd() && !s.brain.is_user_sleeping());
+                } else {
+                    s.send(Event::Dnd { on: false, active: false });
+                    assert!(!s.brain.is_dnd() && s.brain.is_user_sleeping());
+                }
+                let quiet = (s.stats.effects, s.stats.sounds);
+                s.run(4000);
+                assert_eq!((s.stats.effects, s.stats.sounds), quiet);
+                assert_eq!(s.stats.mutes_off, unmuted);
+                assert_eq!(s.stats.cues_dnd_exit, 0);
+                if wake_first {
+                    s.send(Event::Dnd { on: false, active: true });
+                } else {
+                    s.send(Event::UserBack);
+                }
+                assert_eq!(s.stats.cues_dnd_exit, 1);
+                assert!(until(&mut s, |s| !s.brain.is_user_sleeping(), 6000));
+                assert_eq!(s.stats.mutes_off, unmuted + 1);
+                assert!(s.brain.is_on_screen() && !s.brain.is_dnd());
+                asserts_clean(&s, "全屏与离开交错");
+            }
+        }
+    }
+}
+
+#[test]
+fn dnd_during_wake_does_not_need_another_unlock() {
+    let mut s = sim(18);
+    s.launch(None);
+    settle(&mut s, 3000);
+    let unmuted = s.stats.mutes_off;
+    s.send(Event::UserAway { system_sleep:false });
+    s.send(Event::UserBack);
+    s.send(Event::Dnd { on:true, active:true });
+    s.send(Event::ForceIdle);
+    s.run(6000);
+    assert_eq!(s.stats.mutes_off, unmuted);
+    s.send(Event::Dnd { on:false, active:true });
+    assert!(!s.brain.is_user_sleeping() && !s.brain.is_dnd());
+    assert_eq!(s.stats.cues_dnd_exit, 1);
+    assert_eq!(s.stats.mutes_off, unmuted + 1);
+}
+
+#[test]
 fn dnd_exit_while_hidden_keeps_bird_hidden() {
     let mut s = sim(19);
     s.launch(None);
     settle(&mut s, 3000);
     s.send(Event::Menu(MenuAction::ToggleVisibility));
     assert!(until(&mut s, |s| !s.brain.is_on_screen(), 3000));
+    let unmuted = s.stats.mutes_off;
     s.send(Event::Dnd { on: true, active: false });
     s.send(Event::Dnd { on: false, active: false });
     assert!(!s.brain.is_dnd());
+    assert_eq!(s.stats.cues_dnd_exit, 0);
+    assert_eq!(s.stats.mutes_off, unmuted + 1);
     assert!(!s.brain.is_on_screen(), "本来就隐藏着,勿扰退出不该把鸟拉出来");
     let m = s.stats.moves;
     s.run(30_000);
@@ -592,6 +867,60 @@ fn screen_change_clamps_bird_back() {
     assert!(s.origin().x <= 800.0 - SIZE + 0.5, "{:?}", s.origin());
     assert!(s.origin().y <= s.world.screen.ground() - FEET_FROM_TOP + 0.5);
     asserts_clean(&s, "换屏");
+}
+
+#[test]
+fn interrupted_flight_rechecks_the_work_area_on_pause_and_resume() {
+    for (pause, resume) in [
+        (Event::UserAway { system_sleep: false }, Event::UserBack),
+        (Event::UserAway { system_sleep: true }, Event::UserBack),
+        (Event::Dnd { on: true, active: true }, Event::Dnd { on: false, active: true }),
+    ] {
+        let mut s = sim(17);
+        s.launch(None);
+        assert!(settle(&mut s, 3000));
+        s.send(Event::Menu(MenuAction::Fish));
+        s.run(160);
+        assert!(s.brain.is_moving());
+        s.world.screen = Screen { w: 800., h: 600., visible: Rect::new(0., 25., 800., 530.) };
+        assert!(s.origin().x > s.world.screen.max_x());
+        s.send(Event::ScreenChanged);
+        s.send(pause);
+        s.run(1600);
+        assert!(!s.brain.is_moving());
+        assert!(s.origin().x <= s.world.screen.max_x());
+        // 暂停期间再改一次，系统来不及发 ScreenChanged 就解锁。
+        s.world.screen = Screen { w: 640., h: 480., visible: Rect::new(0., 20., 640., 420.) };
+        s.send(resume);
+        assert!(s.origin().x <= s.world.screen.max_x());
+        assert!(s.origin().y <= s.world.screen.ground() - FEET_FROM_TOP);
+        s.run(5000);
+        assert!(s.brain.is_on_screen() && !s.brain.is_user_sleeping());
+        asserts_clean(&s, "飞行途中换屏后暂停");
+    }
+}
+
+#[test]
+fn pause_does_not_bring_back_a_hidden_or_visiting_bird() {
+    for depart in [Event::Menu(MenuAction::ToggleVisibility), Event::LanDepart] {
+        let mut s = sim(18);
+        s.launch(None);
+        assert!(settle(&mut s, 3000));
+        s.send(depart.clone());
+        assert!(until(&mut s, |s| !s.brain.is_on_screen(), 3000));
+        let pos = s.origin();
+        let teleports = s.stats.teleports;
+        s.world.screen = Screen { w: 800., h: 600., visible: Rect::new(0., 25., 800., 530.) };
+        s.send(Event::UserAway { system_sleep: true });
+        s.send(Event::UserBack);
+        s.send(Event::Dnd { on: true, active: false });
+        s.send(Event::Dnd { on: false, active: false });
+        assert!(!s.brain.is_on_screen());
+        assert_eq!(s.origin(), pos);
+        assert_eq!(s.stats.teleports, teleports);
+        s.run(6000);
+        assert_eq!(s.brain.is_on_screen(), depart == Event::LanDepart);
+    }
 }
 
 #[test]
@@ -958,4 +1287,291 @@ fn settings_defaults_match_the_old_behaviour() {
     let d = Settings::default();
     assert_eq!((d.activity, d.speed, d.peck_screen, d.lan_enabled, d.lan_duet), (0.5, 1.0, true, false, true));
     assert_eq!(clamp_val(5.0, 0.0, 1.0), 1.0);
+}
+
+#[test]
+fn review_click_before_resume() {
+    let mut s = sim(21);
+    s.launch(None);
+    assert!(settle(&mut s, 3000));
+    s.send(Event::UserAway { system_sleep: true });
+    s.send(Event::Click);
+    s.send(Event::UserBack);
+    s.run(60_000);
+    assert!(s.brain.wants_tick() && s.stats.cues_resume_frames > 0);
+}
+
+#[test]
+fn review_lock_mid_drag() {
+    let mut s = sim(20);
+    s.launch(None);
+    assert!(settle(&mut s, 3000));
+    s.send(Event::DragBegin);
+    s.send(Event::UserAway {
+        system_sleep: false,
+    });
+    s.send(Event::UserBack);
+    s.run(60_000);
+    assert!(!s.brain.is_user_sleeping() && !s.brain.is_dragging());
+}
+
+#[test]
+fn review_second_summon() {
+    let mut s = sim(7);
+    s.launch(None);
+    assert!(settle(&mut s, 3000));
+    s.set_cursor(Point::new(155.0, 190.0));
+    let start = s.origin();
+    s.send(Event::Menu(MenuAction::CallOver));
+    s.run(475);
+    let mid = s.origin();
+    s.send(Event::Menu(MenuAction::CallOver));
+    let next = s.origin();
+    assert!((mid.x - start.x).abs() > 100.0, "必须先确认鸟飞出了起点");
+    assert!((mid.x - next.x).abs() < 1.0 && (mid.y - next.y).abs() < 1.0);
+}
+
+#[test]
+fn review_duet_off_does_not_answer() {
+    let mut s = sim(15);
+    s.launch(None);
+    assert!(settle(&mut s, 3000));
+    s.world.settings.lan_enabled = true;
+    s.world.settings.lan_duet = false;
+    let (sounds, notes) = (s.stats.sounds, s.stats.notes);
+    s.send(Event::LanPeep);
+    assert_eq!((s.stats.sounds - sounds, s.stats.notes - notes), (0, 0));
+}
+
+#[test]
+fn review_walk_inside_window() {
+    // 种子 3 的第一个移动动作会走约 188 点，左右都留足空间。
+    let mut s = sim(3);
+    s.launch(None);
+    assert!(settle(&mut s, 3000));
+    let id = s.add_window(Rect::new(100.0, 310.0, 1200.0, 400.0));
+    s.send(Event::DragBegin);
+    let origin = Point::new(600.0, 310.0 - FEET_FROM_TOP);
+    s.send(Event::DragMove { origin });
+    s.drop_at(origin);
+    assert!(s.brain.on_window());
+    assert!(until(&mut s, |s| s.brain.anim() == Anim::Walk && s.brain.is_moving(), 30_000));
+    assert!(until(&mut s, |s| !s.brain.is_moving(), 4000));
+    let end = s.origin();
+    assert!((end.x - origin.x).abs() > 20.0 && s.brain.on_window());
+    s.move_window(id, Rect::new(130.0, 310.0, 1200.0, 400.0));
+    assert!(until(&mut s, |s| (s.origin().x - end.x - 30.0).abs() < 0.5, 500));
+}
+
+#[test]
+fn v21_weather_bands_fit_and_leave_room_for_naps() {
+    use kf_core::{rhythm::think_bands, weather::factors};
+    for hour in 0..24 {
+        for a in 0..=100 {
+            for kind in WeatherKind::ALL {
+                for (hot,cold) in [(false,false),(true,false),(false,true)] {
+                    let b = think_bands(a as f64/100.0, hour, Some(factors(kind, hot, cold)));
+                    let total = b.walk_end as f64 + b.widths.iter().sum::<f64>()*b.k + b.sleep_share;
+                    assert!((total-100.0).abs()<1e-8 && b.sleep_share>=6.0-1e-8,
+                        "hour {hour}, activity {a}, {kind:?} hot={hot} cold={cold}, {b:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn v21_full_meter_spends_only_points_received() {
+    let mut g=kf_core::growth::GrowthState::new(99,0,None,None,1,0);
+    assert_eq!(g.add(5,false,1),1);
+    assert_eq!(g.add(5,false,1),0);
+    assert_eq!(g.day_gain,1);
+}
+
+#[test]
+fn v21_late_input_and_peers_never_wake_locked_pet() {
+    for sleep in [false,true] {
+        for event in [Event::LanFish {name:"翠".into()}, Event::LanDepart, Event::LanPeep,
+                      Event::LanVisit {name:"翡".into(),theme:"fluff".into()},
+                      Event::VisitorSettled {token:1,tagged:true}, Event::VisitorSettled {token:1,tagged:false},
+                      Event::Click, Event::DragBegin, Event::Menu(MenuAction::Sing)] {
+            let mut s=sim(41);
+            s.launch(None);
+            assert!(settle(&mut s,3000));
+            s.world.settings.lan_duet=true;
+            s.send(Event::DragBegin);
+            s.send(Event::UserAway{system_sleep:sleep});
+            let points=s.brain.growth().intimacy;
+            s.brain.event(event,s.now,&s.world);
+            assert_eq!(s.brain.pending_len(),0);
+            s.drop_at(s.origin());
+            assert!(s.brain.is_user_sleeping() && !s.brain.is_dragging());
+            assert_eq!(points,s.brain.growth().intimacy);
+            s.send(Event::UserBack);
+            s.send(Event::Click);
+            assert!(!s.brain.is_user_sleeping());
+        }
+    }
+}
+
+#[test]
+fn v21_clock_cannot_rewind_or_overflow() {
+    let mut s=sim(8);
+    s.launch(None);
+    assert!(settle(&mut s,3000));
+    s.send(Event::Menu(MenuAction::Miss));
+    s.run(2000);
+    let elapsed=s.brain.miss_elapsed_ms();
+    s.brain.tick(-1,&s.world);
+    assert_eq!(elapsed,s.brain.miss_elapsed_ms());
+    s.brain.event(Event::Menu(MenuAction::CallOver),i64::MAX-1,&s.world);
+    s.brain.tick(i64::MAX,&s.world);
+}
+
+#[test]
+fn fishing_reaches_water_before_liftoff_and_respects_interruptions() {
+    for speed in [0.5_f64, 1.0, 1.5] {
+        for (i, origin_x) in [0.0, 1280.0].into_iter().enumerate() {
+            for interrupt in [false, true] {
+                let mut s = Sim::new(213, Sim::typical_screen(), 8);
+                let floor = s.world.screen.ground();
+                s.world.settings.speed = speed;
+                s.launch(Some(Point::new(origin_x, floor - FEET_FROM_TOP)));
+                assert!(settle(&mut s, 3200));
+                s.send(Event::Menu(MenuAction::Fish));
+                assert!(until(&mut s, |s| s.brain.anim() == Anim::Dive && !s.brain.is_moving(), 5000));
+                let reached = s.now;
+                let tip_x = s.origin().x + if i == 0 { 120.0 } else { 40.0 };
+                assert_eq!(s.brain.facing_right(), i == 0);
+                assert!((floor - (s.origin().y + 122.0) - 19.0).abs() < 0.01);
+                assert!(tip_x >= 78.0 && tip_x <= s.world.screen.w - 78.0);
+                assert_eq!(s.stats.splashes, 0);
+                if interrupt {
+                    s.send(Event::Click);
+                    assert_eq!(s.brain.anim(), Anim::Happy);
+                    s.run(250);
+                    assert_eq!(s.stats.splashes, 0);
+                    assert_eq!(s.entered(Anim::FlyFish), 0);
+                } else {
+                    assert!(until(&mut s, |s| s.brain.anim() == Anim::FlyFish, 160));
+                    assert!(((s.now - reached) as f64 - 60.0 / speed).abs() < 9.0);
+                    assert_eq!(s.stats.splashes, 1);
+                    assert!(until(&mut s, |s| s.brain.anim() == Anim::Eat, 2100));
+                    assert_eq!(s.brain.growth().intimacy, 1);
+                }
+                asserts_clean(&s, "pond contact");
+            }
+        }
+    }
+}
+
+#[test]
+fn v21_manual_fishing_always_dives() {
+    for seed in 1..=48 {
+        let mut s=sim(seed);
+        s.launch(None);
+        assert!(settle(&mut s,3000));
+        s.send(Event::Menu(MenuAction::Fish));
+        assert!(until(&mut s, |s| s.brain.anim()==Anim::Dive, 6000), "seed {seed}");
+    }
+}
+
+#[test]
+fn v21_changed_speed_preserves_eating_progress() {
+    let mut s=sim(48);
+    s.launch(None);
+    assert!(settle(&mut s,3000));
+    s.send(Event::LanFish{name:"来客".into()});
+    s.run(600);
+    s.world.settings.speed=0.5;
+    s.run(1000);
+    assert_eq!(s.brain.anim(),Anim::Eat);
+    s.run(850);
+    assert_eq!(s.brain.anim(),Anim::Happy);
+}
+
+#[test]
+fn disabling_weather_forgets_alerts_before_changing_city() {
+    let mut s = sim(213);
+    s.launch(None);
+    settle(&mut s, 3500);
+    s.send(weather(WeatherKind::RainHeavy, &[42]));
+    assert!(until(&mut s, |s| s.brain.anim()==Anim::Hide, 3000));
+    assert!(settle(&mut s, 12000));
+    let n = s.stats.droplets;
+    s.send(Event::Weather(None));
+    s.send(weather(WeatherKind::Sunny, &[]));
+    assert_eq!(s.stats.droplets, n);
+    assert!(s.log.iter().all(|(_,t)| !t.contains("alertClear")));
+}
+
+#[test]
+fn all_menu_scenes_work_at_each_speed_and_yield_to_dnd() {
+    use MenuAction::*;
+    for speed in [0.5, 1., 1.5] {
+        for action in [SceneSun, SceneRain, SceneShake, SceneSnow, SceneForage, ScenePuff, SceneSleep, SceneVisitor, ScenePoop] {
+            let mut s = sim(400 + action as u64);
+            s.world.settings.speed = speed;
+            s.launch(None);
+            assert!(settle(&mut s, 5000));
+            s.send(Event::Dnd {on:true,active:true});
+            let prev = s.stats.clone();
+            s.send(Event::Menu(action));
+            assert_eq!(s.stats, prev,"leak while hidden {action:?}");
+            s.send(Event::Dnd {on:false,active:true});
+            settle(&mut s, 5000);
+            let before=s.stats.clone();
+            let bond=s.brain.growth().intimacy;
+            s.send(Event::Menu(action));
+            let ok=until(&mut s, |s| match action {
+                SceneSun=>s.stats.suns>before.suns,
+                SceneRain=>s.stats.rains>before.rains,
+                SceneShake=>s.stats.droplets>before.droplets,
+                SceneSnow=>s.stats.snows==before.snows+1 && s.brain.anim()==Anim::Shiver,
+                SceneForage=>s.brain.anim()==Anim::Forage,
+                ScenePuff=>s.brain.anim()==Anim::Puff,
+                SceneSleep=>s.stats.zzs>before.zzs,
+                SceneVisitor=>s.stats.visitor_passes>before.visitor_passes,
+                ScenePoop=>s.stats.poops>before.poops,
+                _=>false,
+            },6000);
+            assert!(ok,"missing {action:?} at {speed}");
+            assert!(settle(&mut s,22_000),"unfinished {action:?} at {speed}");
+            assert_eq!(s.brain.growth().intimacy,bond,"unexpected bond gain");
+            asserts_clean(&s,"scenes");
+        }
+    }
+}
+
+#[test]
+fn scene_snow_does_not_replace_weather_or_consume_the_first_snow_egg() {
+    let mut s=sim(2131);
+    s.launch(None);
+    assert!(settle(&mut s, 3000));
+    s.send(weather(WeatherKind::Sunny, &[]));
+    s.send(Event::Menu(MenuAction::SceneSnow));
+    assert_eq!(s.stats.snows,1);
+    assert!(settle(&mut s,4500));
+    s.send(weather(WeatherKind::SnowLight, &[]));
+    assert_eq!(s.brain.anim(),Anim::Watch);
+    s.send(Event::Menu(MenuAction::SceneSnow));
+    assert_eq!(s.stats.snows,2);
+}
+
+#[test]
+fn duet_keeps_host_near_guest_but_accepts_deliberate_actions() {
+    for seed in 1..=48 {
+        let mut s = sim(seed);
+        s.world.settings.activity = 1.0;
+        s.launch(None);
+        assert!(settle(&mut s, 3500));
+        s.visitor_settle_ms = 3200;
+        let before = s.origin();
+        s.send(Event::LanVisit { name: "访客".into(), theme: "fluff".into() });
+        s.run(3900);
+        assert_eq!(s.origin(), before, "host left before duet on seed {seed}");
+        assert!(s.stats.notes > 0);
+        s.send(Event::Menu(MenuAction::ScenePuff));
+        assert_eq!(s.brain.anim(), Anim::Puff);
+    }
 }

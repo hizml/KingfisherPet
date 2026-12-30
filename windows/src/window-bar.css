@@ -1,0 +1,31 @@
+#windowBar {
+  --caption-height:40px;
+  position:sticky;inset-block-start:0;z-index:30;
+  display:flex;align-items:stretch;justify-content:space-between;
+  height:var(--caption-height);min-height:var(--caption-height);
+  width:100%;flex:none;padding:0;margin:0;
+  background:linear-gradient(95deg,#fff9ed 0%,#fdf9eb 43%,#eaf3e7 100%);
+  color:var(--ink,#123f49);font:600 13px/1 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",sans-serif;
+  user-select:none;touch-action:none;
+}
+#windowBar .win-drag {display:flex;align-items:center;min-width:0;flex:1;padding-inline:16px 8px;gap:7px;cursor:default}
+#windowBar .win-drag>* {pointer-events:none}
+#windowBar .win-name {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;letter-spacing:.01em}
+#windowBar .win-leaf {height:24px;width:24px;flex:none;overflow:visible}
+#windowBar .win-controls {display:flex;align-items:stretch;flex:none}
+#windowBar .win-controls button {
+  display:grid;place-items:center;
+  min-width:0;width:45px;min-height:0;height:100%;padding:0;margin:0;
+  border:none;color:inherit;background:none;box-shadow:none;transform:none;
+  border-radius:0;cursor:default;transition:background-color .13s,color .13s;
+}
+#windowBar .win-controls svg {width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round}
+#windowBar .win-controls button:hover {background:#1676731b}
+#windowBar .win-controls button:active {background:#16767330}
+#windowBar button.win-close:hover {color:white;background:#c34535}
+#windowBar button.win-close:active {color:white;background:#a12a20}
+#windowBar button:focus-visible {outline:2px solid var(--jade,#087f79);outline-offset:-4px}
+@media (forced-colors:active) {
+  #windowBar {border-bottom:1px solid ButtonText}
+  #windowBar .win-controls button:hover {outline:2px solid Highlight;outline-offset:-2px}
+}

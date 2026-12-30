@@ -48,7 +48,7 @@ pub fn cap_effective(n: i64, day_gain: i64) -> i64 {
     if n <= 0 {
         return 0;
     }
-    n.min((DAILY_CAP - day_gain).max(0))
+    n.min((DAILY_CAP - day_gain.max(0)).max(0))
 }
 
 /// 喂鱼冷却判定(true = 可喂)。时钟回拨(`now` 早于 `last`)不进冷却——否则回拨多久锁多久。
@@ -151,7 +151,7 @@ impl GrowthState {
                 self.day = today;
                 self.day_gain = 0;
             }
-            let e = cap_effective(n, self.day_gain);
+            let e = cap_effective(n.min(100_i64.saturating_sub(before)), self.day_gain);
             self.day_gain += e;
             e
         };

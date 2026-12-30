@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """渲染冒烟的两个小零件(tools/render_smoke.sh 调用;也可以手动跑)。
 
-  serve <端口> <dist 目录>   带桩的静态服务器:根目录是 dist,但三页(主窗渲染器 / 两个舞台)的 <head> 里
+  serve <端口> <dist 目录>   带桩的静态服务器:根目录是 dist,在被测页面的 <head> 里
                              注入 tools/render_smoke_stub.js——headless Chrome 里没有 Tauri,桩让页面以为自己在
   check <页面>               读 <pre id="kf-report"> 里的那一行 JSON(标准输入),逐项判定;有一项不过就退出码 1
 
@@ -18,14 +18,18 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 STUB = HERE / "render_smoke_stub.js"
 STUB_URL = "/__kf_stub.js"
-# 这三页离开 Tauri 一步都走不了(一上来就 invoke / listen),要桩;其余页面维持"不在 Tauri 里也要能画出来"
-STUBBED = {"/index.html", "/poop.html", "/crack.html"}
+# Settings and update run in local preview. The other pages get mocked IPC.
+STUBBED = {"/index.html", "/poop.html", "/crack.html", "/panel.html", "/settings.html", "/update.html"}
 
 
-def serve(port: int, dist: Path) -> None:
+def serve(port: int, dist: Path, port_file=None) -> None:
     class Handler(SimpleHTTPRequestHandler):
         def __init__(self, *a, **kw):
             super().__init__(*a, directory=str(dist), **kw)
+
+        def end_headers(self):
+            self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'")
+            super().end_headers()
 
         def log_message(self, *_a):
             pass
@@ -52,6 +56,8 @@ def serve(port: int, dist: Path) -> None:
             return super().do_GET()
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    if port_file:
+        Path(port_file).write_text(str(server.server_address[1]), encoding="ascii")
     server.serve_forever()
 
 
@@ -63,6 +69,9 @@ def check(page: str) -> int:
         print(f"::error::渲染冒烟:{page} 的报告不是 JSON(截断了?):{raw[:200]}")
         return 1
     bad = 0
+    if not r.get("checks"):
+        print("::error::渲染冒烟:缺少测试结果")
+        return 1
     if r.get("page") != page:
         print(f"::error::渲染冒烟:报告是 {r.get('page')!r} 的,不是 {page!r}")
         bad += 1
@@ -82,8 +91,8 @@ def check(page: str) -> int:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) == 4 and argv[1] == "serve":
-        serve(int(argv[2]), Path(argv[3]).resolve())
+    if len(argv) in (4, 5) and argv[1] == "serve":
+        serve(int(argv[2]), Path(argv[3]).resolve(), argv[4] if len(argv) == 5 else None)
         return 0
     if len(argv) == 3 and argv[1] == "check":
         return check(argv[2])

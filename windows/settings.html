@@ -1,296 +1,715 @@
-<!DOCTYPE html>
-<html lang="zh">
+<!doctype html>
+<html lang="zh-CN">
 <head>
-  <meta charset="UTF-8" />
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>翡 · 设置</title>
-  <style>
-    body { background: #f4f5f7; margin: 0; padding: 14px 16px; font: 13px system-ui, "Segoe UI", sans-serif;
-           background: #f6f6f6; color: #222; user-select: none; }
-    .row { margin: 10px 0 14px; }
-    .lbl { display: flex; justify-content: space-between; margin-bottom: 4px; }
-    input[type=range] { width: 100%; }
-    .themes { display: flex; gap: 6px; flex-wrap: wrap; }
-    .themes button { padding: 4px 10px; font-size: 12px; cursor: pointer;
-      border: 1px solid #bbb; border-radius: 6px; background: #fff; }
-    .themes button.on { background: #0e7c86; color: #fff; border-color: #0e7c86; }
-    label.chk { display: flex; gap: 6px; align-items: center; cursor: pointer; }
-    .wx .note { font-size: 11px; color: #777; margin: 4px 0 8px; }
-    [hidden] { display: none !important; }   /* display:flex 会压过 hidden 属性(老板实测 Key 框常显的根因) */
-    .wx .wxrow { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
-    .wx .wxrow .k { width: 58px; flex: none; color: #555; }
-    .wx .wxrow input, .wx .wxrow select { flex: 1; padding: 3px 6px; border: 1px solid #bbb;
-      border-radius: 6px; font: inherit; background: #fff; min-width: 0; }
-    .wx .wxstat { font-size: 11px; color: #777; margin-top: 6px; }
-  </style>
+  <link rel="stylesheet" href="/src/river.css">
+  <link rel="stylesheet" href="/src/settings.css">
+<link rel="stylesheet" href="/src/appearance.css">
 </head>
 <body>
-  <div class="row">
-    <div class="lbl"><span>活跃度 Activity</span><span id="actV">0.5</span></div>
-    <input id="act" type="range" min="0" max="1" step="0.05" value="0.5" />
+  <header id="windowBar"></header>
+  <div id="saveError" role="alert" hidden>
+    <span id="errorText"></span>
+    <button id="retry" data-en="Retry">重试</button>
   </div>
-  <div class="row">
-    <div class="lbl"><span>动画速度 Speed</span><span id="spdV">1.0</span></div>
-    <input id="spd" type="range" min="0.5" max="1.5" step="0.05" value="1.0" />
-  </div>
-  <div class="row">
-    <label class="chk"><input id="snd" type="checkbox" checked /><span>啾鸣声 Chirp</span></label>
-  </div>
-  <div class="row">
-    <label class="chk"><input id="peck" type="checkbox" checked /><span>啄屏幕 Peck Screen</span></label>
-  </div>
-  <div class="row wx">
-    <div class="lbl"><span>天气联动 Weather</span></div>
-    <label class="chk"><input id="wxOn" type="checkbox" /><span id="wxOnL">启用天气联动</span></label>
-    <div class="note" id="wxNote">开启后将请求所选天气源查询天气(约 30 分钟一次);城市必填,留空默认北京;填短名(如 北京/顺义,勿带"市/区"后缀)。</div>
-    <div class="wxrow"><span class="k" id="cityK">城市</span><input id="wxCity" type="text" placeholder="如:北京 / 顺义;留空 = 北京" /></div>
-    <div class="wxrow"><span class="k" id="provK">数据源</span>
-      <select id="wxProv">
-        <option value="open-meteo">Open-Meteo(免费,无需 Key)</option>
-        <option value="qweather">和风天气(需 API Key)</option>
-      </select>
+  <main>
+    <div class="landscape" data-page="daily">
+      <div class="caption">
+        <h1 id="pageTitle">小毛团的日常</h1>
+        <p id="pageLine">想让翡更爱动，还是安静一点？</p>
+      </div>
+      <div class="perch" aria-hidden="true">
+        <img class="branch" src="/Sprites/fluff/branch.png" alt="">
+        <img class="visitor" src="/Sprites/fluff/visitor_idle_0.png" alt="">
+        <img id="pose" src="/Sprites/fluff/idle_2.png" alt="">
+        <img class="song" src="/Sprites/fluff/note.png" alt="">
+      </div>
     </div>
-    <div class="wxrow qw-only" hidden><span class="k">API Key</span><input id="wxKey" type="password" /><button id="wxKeyTest" style="flex:none;padding:3px 10px;border:1px solid #0e7c86;color:#0e7c86;border-radius:6px;background:#fff;cursor:pointer;">测试</button></div>
-    <div class="wxrow qw-only" hidden><span class="k">API Host</span><input id="wxHost" type="text" placeholder="devapi.qweather.com 或 专属 xxx.qweatherapi.com" /></div>
-    <div class="wxstat" id="wxStat">状态:未开启</div>
-  </div>
-  <div class="wx">
-    <div class="wxh">🐦 局域网小鸟 LAN Birds</div>
-    <label class="chk"><input id="lanOn" type="checkbox" /><span id="lanOnL">发现同一网络里的翡(对唱/串门/送鱼)</span></label>
-    <label class="chk"><input id="lanDuet" type="checkbox" /><span id="lanDuetL">参与对唱(听见邻居唱就应和;关=只唱给自己听)</span></label>
-    <div class="wxstat" id="lanName"></div>
-    <div class="wxstat" id="lanNote"></div>
-    <div class="wxstat" id="lanPeers">邻居:—</div>
-  </div>
-  <div class="row">
-    <div class="lbl"><span>主题 Theme</span></div>
-    <div class="themes" id="themes"></div>
-  </div>
-  <div class="row">
-    <div class="lbl"><span>语言 Language</span></div>
-    <div class="themes" id="langs"></div>
-  </div>
+    <div class="navigation">
+      <nav class="tabrow" role="tablist" aria-label="设置">
+        <button id="dailyTab" role="tab" aria-controls="daily" aria-selected="true" data-pose="idle_2">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 21c5-8 10-11 13-14M6 17C3 7 12 2 22 2l-1 5-4 3h3c-3 6-8 9-14 7Z"/><path class="ink-tip" d="m10 14 4-4"/></svg>
+          <span data-en="Daily life">日常</span>
+        </button>
+        <button id="weatherTab" role="tab" aria-controls="weather" aria-selected="false" tabindex="-1" data-pose="sun_4">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 20h10a3 3 0 1 0-1-6 4.5 4.5 0 0 0-9-.2 3.1 3.1 0 1 0 0 6.2Z"/><path class="ink-tip" d="M6 12a4 4 0 1 1 6-5M8.5 1v2M1 9h2m0-6 1.5 1.5M15 3l-1.5 1.5"/></svg>
+          <span data-en="Weather">天气</span>
+        </button>
+        <button id="neighborsTab" role="tab" aria-controls="neighbors" aria-selected="false" tabindex="-1" data-pose="sing_4">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 18C5 16 2 6 8 6c3 0 4 2 4 6 0 5-5 8-10 6ZM12 12c0-5 2-8 5-8 5 0 2 10 5 12-5 1-8 0-10-4ZM4 16l3-3m14 1-3-3"/><path class="ink-tip" d="M9 9h.2m6-1h.2"/></svg>
+          <span data-en="Neighbors">邻居</span>
+        </button>
+      </nav>
+    </div>
+    <fieldset id="preferences" disabled>
+      <section id="daily" role="tabpanel" aria-labelledby="dailyTab">
+        <div class="sheet scales">
+          <label class="scale" for="act">
+            <span class="label">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18c1-1 2-3 2-7C5 7 7 4 12 4c4 0 6 3 6 7 0 5-4 8-10 8l-5-1Z"/><path d="M14.2 8h.2M4 16l5-1 3-4M9 19l-1 2m5-3 1 2"/><path class="ink-tip" d="m18 9 4 2-4 1"/></svg>
+              <span data-en="Activity">活跃度</span>
+            </span>
+            <output id="actV" for="act">50%</output>
+            <input id="act" type="range" min="0" max="1" step="0.05" value="0.5">
+          </label>
+          <label class="scale" for="spd">
+            <span class="label">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h9a3 3 0 1 0-3-3M2 12h16a3 3 0 1 0-3-3M6 16h7a3 3 0 1 1-3 3"/><path class="ink-tip" d="M2 16h1"/></svg>
+              <span data-en="Animation speed">动画速度</span>
+            </span>
+            <output id="spdV" for="spd">1.00×</output>
+            <input id="spd" type="range" min="0.5" max="1.5" step="0.05" value="1.0">
+          </label>
+        </div>
+        <div class="sheet">
+          <div class="row">
+            <label for="snd" class="copy">
+              <span data-en="Chirps and sounds">鸣叫和动作音效</span>
+              <small id="sndStatus" role="status">播放音乐时会自动安静。</small>
+            </label>
+            <button id="audition"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 8v4m4-7v10m4-13v16m4-12v8m4-6v4"/></svg><span data-en="Listen">试听</span></button>
+            <input id="snd" type="checkbox" role="switch" checked>
+          </div>
+          <label class="row" for="peck">
+            <span class="copy"><span data-en="Peck the screen">主动啄屏幕</span>
+              <small data-en="You can still ask Fei to peck from the menu.">关闭后，仍能从菜单叫它啄一下。</small>
+            </span>
+            <input id="peck" type="checkbox" role="switch" checked>
+          </label>
+          <div class="row language">
+            <span id="langLabel" data-en="Language">界面语言</span>
+            <div class="choices" id="langs" role="group" aria-labelledby="langLabel">
+              <button data-l="system" data-en="System">跟随系统</button>
+              <button data-l="zh" lang="zh-CN">中文</button>
+              <button data-l="en" lang="en">English</button>
+            </div>
+          </div>
+        </div>
+        <p class="foot">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 16C7 10 10 9 14 6M6 12C5 6 11 3 18 3c0 7-6 11-12 9Z"/></svg>
+          <span id="saveHint" data-en="Changes are saved automatically.">更改会自动保存</span>
+        </p>
+      </section>
+      <section id="weather" role="tabpanel" aria-labelledby="weatherTab" hidden>
+        <div class="sheet">
+          <label class="row" for="wxOn">
+            <span class="copy"><span id="wxOnL" data-en="Follow the weather">跟着天气活动</span>
+              <small id="wxNote" data-en="Check the selected provider every 30 minutes.">开启后每 30 分钟向所选天气源查询一次。</small>
+            </span>
+            <input id="wxOn" type="checkbox" role="switch">
+          </label>
+        </div>
+        <div class="sheet fields">
+          <div class="wxrow">
+            <label for="wxCity" id="cityK" data-en="City">城市</label>
+            <input id="wxCity" type="text" spellcheck="false" autocomplete="off" aria-describedby="cityHint">
+          </div>
+          <div class="wxrow">
+            <span id="provK" data-en="Provider">数据源</span>
+            <div id="wxProviders" class="choices" role="group" aria-labelledby="provK">
+              <button data-provider="open-meteo">Open-Meteo</button>
+              <button data-provider="qweather" data-en="QWeather">和风天气</button>
+            </div>
+            <select id="wxProv" aria-labelledby="provK" hidden>
+              <option value="open-meteo">Open-Meteo</option>
+              <option value="qweather" data-en="QWeather">和风天气</option>
+            </select>
+          </div>
+          <div class="wxrow qw-only" hidden>
+            <label for="wxKey">API Key</label>
+            <input id="wxKey" type="password" spellcheck="false" autocomplete="off" aria-describedby="wxStat">
+            <button id="wxKeyTest" data-en="Test">测试</button>
+          </div>
+          <div class="wxrow qw-only" hidden>
+            <label for="wxHost">API Host</label>
+            <input id="wxHost" type="text" placeholder="devapi.qweather.com" spellcheck="false" autocomplete="off">
+          </div>
+        </div>
+        <div class="message" id="wxStat" role="status"></div>
+        <p class="hint" id="cityHint" data-en="Enter a city or district. Leave blank to use Beijing.">填写城市或区县简称，如北京或顺义。留空时使用北京。</p>
+      </section>
+      <section id="neighbors" role="tabpanel" aria-labelledby="neighborsTab" hidden>
+        <div class="sheet">
+          <label class="row" for="lanOn">
+            <span class="copy">
+              <span id="lanOnL" data-en="Discover nearby birds">发现附近的翠鸟</span>
+              <small data-en="Share Fei’s name on a trusted local network.">只在信任的局域网内分享翡的代号。</small>
+            </span>
+            <input id="lanOn" type="checkbox" role="switch">
+          </label>
+          <label class="row" for="lanDuet">
+            <span class="copy">
+              <span id="lanDuetL" data-en="Sing duets">参与对唱</span>
+              <small data-en="Sing back when a neighbor calls.">听到邻居唱歌时应和一声。</small>
+            </span>
+            <input id="lanDuet" type="checkbox" role="switch" checked>
+          </label>
+        </div>
+        <div class="message identity">
+          <strong id="lanName"></strong>
+          <p id="lanNote" data-en="Both birds need to approve each other to visit or share fish. If nobody appears, check your private network’s firewall and router isolation settings.">互相允许后，翡就能串门和送鱼。若找不到邻居，请检查 Windows 防火墙的专用网络权限和路由器的隔离设置。</p>
+        </div>
+        <div id="lanPeers" aria-live="polite"></div>
+      </section>
+    </fieldset>
+  </main>
   <script type="module">
     import { invoke } from "@tauri-apps/api/core";
     import { listen } from "@tauri-apps/api/event";
-    // 设置窗只是一张表单:真值全在 Rust(settings.json),打开时拉一份(settings_get),
-    // 改一项就交一项(settings_set / lan_config)。页面自己不留任何状态——
-    // 以前靠两个 WebView 的 localStorage 互推,关窗丢勾、换窗不对,全是那么来的。
-    const act = document.getElementById("act"), spd = document.getElementById("spd"),
-          snd = document.getElementById("snd"), peck = document.getElementById("peck"),
-          actV = document.getElementById("actV"),
-          spdV = document.getElementById("spdV"), themesEl = document.getElementById("themes"),
-          langsEl = document.getElementById("langs");
-    const NAMES = [["flat","扁平"],["clay","粘土"],["pixel","像素"],["neon","霓虹"],["ink","水墨"],["watercolor","水彩"]];
-    const LANGS = [["system","跟随系统"],["zh","中文"],["en","English"]];
-    let curTheme = "flat", curLang = "system", zh = true;
+    import { getCurrentWindow } from "@tauri-apps/api/window";
+    import { mountWindowBar } from "/src/window-bar.ts";
 
-    const paintTheme = () => { for (const b of themesEl.children) b.classList.toggle("on", b.dataset.t === curTheme); };
-    const paintLang = () => { for (const b of langsEl.children) b.classList.toggle("on", b.dataset.l === curLang); };
-    const zhUI = () => zh;
-    for (const [id, name] of NAMES) {
-      const b = document.createElement("button");
-      b.textContent = name; b.dataset.t = id;
-      b.onclick = () => set("theme", id);
-      themesEl.appendChild(b);
+    const $ = id => document.getElementById(id);
+    const tabs = [...document.querySelectorAll(".tabrow button")];
+    const main = document.querySelector("main");
+    const art = document.querySelector(".landscape");
+    const [act, spd, snd, peck, wxOn, wxCity, wxProv, wxKey, wxHost, wxStat, lanOn, lanDuet, lanPeers] =
+      ["act","spd","snd","peck","wxOn","wxCity","wxProv","wxKey","wxHost","wxStat","lanOn","lanDuet","lanPeers"].map($);
+    const localPreview = !window.__TAURI_INTERNALS__ && !window.isTauri &&
+      ["localhost","127.0.0.1","[::1]"].includes(location.hostname);
+    let zh = navigator.language.toLowerCase().startsWith("zh"), language = "system";
+    let initialized = false, sleeping = false, revision = 0;
+    let openTicket = 0, reportedTicket = 0, wakePending = null;
+    function controlsReady() {
+      if (!native || !openTicket || openTicket === reportedTicket || $("preferences").disabled) return;
+      const ticket = reportedTicket = openTicket;
+      void invoke("settings_ready",{ticket}).catch(() => {
+        if (ticket === reportedTicket) reportedTicket = 0;
+      });
     }
-    // 语言(自启已回托盘直达,设置窗只留语言)
-    for (const [id, name] of LANGS) {
-      const b = document.createElement("button");
-      b.textContent = name; b.dataset.l = id;
-      b.onclick = () => set("lang", id);
-      langsEl.appendChild(b);
+    const native = window.__TAURI_INTERNALS__ ? getCurrentWindow() : null;
+    const tr = (a,b) => zh ? a : b;
+    const title = () => tr("翡 · 设置","Fei · Settings");
+    const bar = mountWindowBar({kind:"settings", zh, title:title(), onClose:closeSettings});
+    const preview = new Audio(import.meta.env.BASE_URL + "peep_0.wav");
+    preview.preload = "none";
+
+    // Keep one error message outside the scrollable form. A failed write can
+    // be retried directly, even from the end of a long neighbor list.
+    const failed = new Map();
+    const errorCopy = {
+      load:["暂时无法读取设置。","Couldn’t load settings."],
+      save:["更改尚未保存。","Changes haven’t been saved."],
+      lan:["暂时无法读取邻居名单。","Couldn’t load neighbors."],
+      close:["暂时无法关闭窗口。","Couldn’t close this window."]
+    };
+    function showError() {
+      const current = failed.values().next().value;
+      $("saveError").hidden = !current;
+      $("errorText").textContent = current ? tr(...errorCopy[current.type]) : "";
     }
-
-    // 滑杆:标签即时,提交 250ms 节流(每 tick 都交会触发 Rust 重建托盘菜单,拖一路重建一路,白烧)
-    let actT = 0, spdT = 0;
-    act.oninput = () => { actV.textContent = Number(act.value).toFixed(2); clearTimeout(actT); actT = setTimeout(() => set("activity", act.value), 250); };
-    spd.oninput = () => { spdV.textContent = Number(spd.value).toFixed(2); clearTimeout(spdT); spdT = setTimeout(() => set("speed", spd.value), 250); };
-    snd.onchange = () => set("sound", String(snd.checked));
-    peck.onchange = () => set("peck", String(peck.checked));
-
-    // ── 天气联动(v1.5.0):默认关,开启才发首个请求;改了就交,Rust 那边重启天气服务 ──
-    const wxOn = document.getElementById("wxOn"), wxCity = document.getElementById("wxCity"),
-          wxProv = document.getElementById("wxProv"), wxKey = document.getElementById("wxKey"),
-          wxHost = document.getElementById("wxHost"), wxStat = document.getElementById("wxStat");
-    const paintWxStat = (st) => {
-      if (!zhUI()) { wxStat.textContent = "Status: " + (st === "ok" ? "ok" : st === "unavailable" ? "unavailable (degraded silently)" : "off"); return; }
-      wxStat.textContent = "状态:" + (st === "ok" ? "正常" : st === "unavailable" ? "天气源不可用(已静默降级,不干预行为)" : "未开启");
-    };
-    // v1.7.2 设置窗完整中英适配(老板:切语言所有内容都要适配;此前天气/LAN 区中文硬编码)
-    // 注意声明顺序:applyLang 会用到下面还没赋值的控件变量——全部用 const 先声明完,初始化调用一律放脚本末尾
-    // (v1.7.16 / v1.7.17 两次 TDZ 事故:初始化调用插在声明之前,整个脚本静默死掉)
-    const lanOn = document.getElementById("lanOn"),
-          lanName = document.getElementById("lanName"),
-          lanPeers = document.getElementById("lanPeers"),
-          lanDuet = document.getElementById("lanDuet");
-    const applyLang = () => {
-      const T = (e, z, en) => { if (e) e.textContent = zh ? z : en; };
-      T(document.getElementById("wxOnL"), "启用天气联动", "Enable weather integration");
-      document.getElementById("wxNote").textContent = zh
-        ? '开启后将请求所选天气源查询天气(约 30 分钟一次);城市必填,留空默认北京;填短名(如 北京/顺义,勿带"市/区"后缀)。'
-        : "When on, the selected provider is queried every ~30 min; city is required and defaults to Beijing; use short names (no suffix).";
-      T(document.getElementById("cityK"), "城市", "City");
-      wxCity.placeholder = zh ? "如:北京 / 顺义;留空 = 北京" : "e.g. Beijing; empty = Beijing";
-      T(document.getElementById("provK"), "数据源", "Provider");
-      wxProv.options[0].textContent = zh ? "Open-Meteo(免费,无需 Key)" : "Open-Meteo (free, no key)";
-      wxProv.options[1].textContent = zh ? "和风天气(需 API Key)" : "QWeather (API key required)";
-      T(document.getElementById("lanOnL"), "发现同一网络里的翡(对唱/串门/送鱼)", "Discover other KingfisherPets on this network");
-      T(document.getElementById("lanDuetL"), "参与对唱(听见邻居唱就应和;关=只唱给自己听)", "Join the duet (answer neighbors' songs; off = sing alone)");
-      document.getElementById("lanNote").textContent = zh
-        ? '需同一路由器且未开「AP 隔离/客户端隔离」;Windows 首次启动若弹防火墙询问请点「允许」(专用网络),拦了就互相发现不了。公司/公共 WiFi 可能发现不到邻居。广播仅代号与主题,不含 IP/主机名。'
-        : "Needs the same router without AP/client isolation; allow the app through Windows Firewall when prompted (private network), or peers cannot find each other. Corporate/public Wi-Fi may block discovery. Broadcasts codename + theme only, never IP/hostname.";
-      paintWxStat(lastStatus);
-      renderPeers();
-    };
-    const paintQW = () => {
-      const qw = wxProv.value === "qweather";
-      for (const el of document.querySelectorAll(".qw-only")) el.hidden = !qw;
-    };
-    let lastStatus = "off";
-    const fillWeather = (w) => {
-      if (!w) return;
-      wxOn.checked = !!w.on;
-      wxCity.value = w.city || "北京";
-      wxProv.value = w.provider === "qweather" ? "qweather" : "open-meteo";
-      wxKey.value = w.key || "";
-      wxHost.value = w.host || "devapi.qweather.com";
-      paintQW();   // 按真 provider 显隐 Key/Host 行(老板实锤:选和风再开窗输入框消失)
-      lastStatus = w.status || (w.on ? "ok" : "off");
-      paintWxStat(lastStatus);
-    };
-    // 粘贴净化(实时):Key/Host 不得含空白/换行(控制台复制常带尾部换行)
-    const cleanWX = () => {
-      for (const el of [wxKey, wxHost]) {
-        const c = el.value.replace(/\s+/g, "").replace(/^https?:\/\//, "");
-        if (c !== el.value) { const p = el.selectionStart; el.value = c; try { el.setSelectionRange(p, p); } catch (e) { /* */ } }
-      }
-    };
-    wxKey.oninput = wxHost.oninput = () => { cleanWX(); };
-    wxOn.onchange = () => set("weather_on", String(wxOn.checked));
-    wxProv.onchange = () => { paintQW(); set("weather_provider", wxProv.value); };
-    // 文本框:失焦/回车才提交(逐键提交 = 服务反复重启、请求轰炸)
-    const commitOnDone = (el, key) => {
-      el.onchange = () => set(key, el.value.trim());
-      el.onkeydown = (ev) => { if (ev.key === "Enter") el.blur(); };
-    };
-    commitOnDone(wxCity, "weather_city");
-    commitOnDone(wxKey, "weather_key");
-    commitOnDone(wxHost, "weather_host");
-    // API Key 测试(老板要求):打和风 geo 探一口,通不通状态行直说
-    document.getElementById("wxKeyTest").onclick = async () => {
-      // 粘贴净化(与 Rust 天气服务同口径):剥空白/换行+协议前缀(老板实测:粘贴带脏字符→不通)
-      const key = wxKey.value.replace(/\s+/g, "");
-      const host0 = wxHost.value.replace(/\s+/g, "").replace(/^https?:\/\//, "");
-      const host = host0 || "devapi.qweather.com";
-      wxStat.textContent = zhUI() ? "状态:测试中…" : "Status: testing…";
+    function problem(key, type, retry) {
+      failed.set(key, {type,retry});
+      showError();
+    }
+    function clearProblem(key) {
+      if (failed.delete(key)) showError();
+    }
+    $("retry").onclick = async () => {
+      $("retry").disabled = true;
       try {
-        // 协议自适应:新版专属 Host(*.qweatherapi.com)=X-QW-Api-Key Header+/geo/v2;
-        // 老版=query key+/v2(老板实测:新 Key 走老协议必 404/401)
-        const isNew = host.toLowerCase().endsWith(".qweatherapi.com");
-        const path = isNew ? "/geo/v2/city/lookup" : "/v2/city/lookup";
-        const url0 = `https://${host}${path}?location=beijing&number=1`;
-        const r = isNew
-          ? await fetch(url0, { signal: AbortSignal.timeout(10000), headers: { "X-QW-Api-Key": key } })
-          : await fetch(`${url0}&key=${encodeURIComponent(key)}`, { signal: AbortSignal.timeout(10000) });
-        const j = await r.json().catch(() => ({}));
-        const ok = r.ok && Array.isArray(j.location) && j.location.length > 0;
-        const errDetail = j.error && j.error.status ? ` type=${j.error.status}` : (j.code ? ` code ${j.code}` : "");
-        wxStat.textContent = ok
-          ? (zhUI() ? `状态:Key 有效(${host})` : `Status: key works (${host})`)
-          : (zhUI() ? `状态:Key 无效(HTTP ${r.status}${errDetail})` : `Status: key rejected (HTTP ${r.status}${errDetail})`);
-        // 测试通过 → 把这份 Key/Host 交上去重刷天气(对齐 Mac「测试通过即重刷」;
-        // v1.7.13 老板实锤:成功只改文案,状态要等下个周期才翻身)
-        if (ok) {
-          await set("weather_key", key);
-          await set("weather_host", host);
-          wxStat.textContent = zhUI() ? `状态:Key 有效(${host})` : `Status: key works (${host})`;   // set 不会动状态行,这里保住测试结果
+        for (const {retry} of [...failed.values()]) await retry();
+      } finally { $("retry").disabled = false; }
+    };
+
+    function showPage() {
+      const pairs = {
+        daily: [tr("小毛团的日常","A day with Fei"), tr("想让翡更爱动，还是安静一点？","Set the pace and listen to Fei.")],
+        weather: [tr("河边的天气","By the river"), tr("晴天晒肚皮，雨天躲进树荫里。","Sunbathing or hiding from rain.")],
+        neighbors: [tr("附近的翠鸟","Nearby birds"), tr("一起唱歌，偶尔送条鱼。","Sing and share a fish.")]
+      };
+      [$("pageTitle").textContent, $("pageLine").textContent] = pairs[art.dataset.page];
+    }
+    function showTab(active) {
+      for (const tab of tabs) {
+        const on = tab === active;
+        tab.setAttribute("aria-selected", String(on));
+        tab.tabIndex = on ? 0 : -1;
+        $(tab.getAttribute("aria-controls")).hidden = !on;
+      }
+      art.dataset.page = active.getAttribute("aria-controls");
+      $("pose").src = import.meta.env.BASE_URL + "Sprites/fluff/" + active.dataset.pose + ".png";
+      showPage();
+      main.scrollTop = 0;
+      if (art.dataset.page === "neighbors" && initialized) void refreshPeers();
+    }
+    tabs.forEach((tab,i) => {
+      tab.onclick = () => showTab(tab);
+      tab.onkeydown = e => {
+        const n = {ArrowLeft:i+tabs.length-1, ArrowRight:i+1, Home:0, End:tabs.length-1}[e.key];
+        if (n === undefined) return;
+        e.preventDefault();
+        const next = tabs[n%tabs.length];
+        next.focus({preventScroll:true});
+        showTab(next);
+      };
+    });
+
+    function paintLanguage() {
+      document.documentElement.lang = tr("zh-CN","en");
+      document.title = title();
+      document.querySelector(".tabrow").setAttribute("aria-label", title());
+      bar.update(zh, title());
+      if (native) void native.setTitle(title()).catch(()=>{});
+      for (const el of document.querySelectorAll("[data-en]")) {
+        el.dataset.zh ??= el.textContent;
+        el.textContent = tr(el.dataset.zh, el.dataset.en);
+      }
+      for (const b of $("langs").children) b.setAttribute("aria-pressed", String(b.dataset.l === language));
+      wxCity.placeholder = tr("北京","Beijing");
+      wxKey.placeholder = tr("和风天气控制台的密钥","QWeather API key");
+      showPage();
+      showError();
+      paintRange(act);
+      paintRange(spd);
+      audioHint();
+      weatherHint();
+      drawPeers();
+    }
+    for (const b of $("langs").children) b.onclick = () => void save("lang",b.dataset.l);
+
+    // Rust owns the data. Serialize writes, and only update controls associated
+    // with the result. Dragging a slider must not overwrite an unfinished edit.
+    let writes = Promise.resolve();
+    const pending = new Map();
+    const dirtyText = new Set();
+    const saving = new Map();
+    const hasUnsaved = () => [...failed.values()].some(e => e.type === "save");
+    function enqueue(key, retry, work) {
+      const rev = ++revision;
+      saving.set(key,rev);
+      clearProblem(key);
+      const item = writes.then(work).then(() => {
+        if (saving.get(key) === rev) saving.delete(key);
+        return true;
+      }, () => {
+        if (saving.get(key) === rev) {
+          saving.delete(key);
+          problem(key,"save",retry);
         }
-      } catch (e) {
-        wxStat.textContent = zhUI() ? `状态:测试失败(网络/Host 不通)` : "Status: test failed (network/host)";
-      }
-    };
-    // ── 局域网小鸟(v1.7.0):配置与启停都在 Rust;邻居名单支持允许/拒绝(配对=隐私红线)──
-    lanOn.onchange = () => lanConfig({ on: lanOn.checked });
-    // 对唱开关(v1.7.23 老板令):关=不应答邻居对唱+自己的鸣唱不广播;点鸟/本地唱不受影响
-    lanDuet.onchange = () => set("lan_duet", String(lanDuet.checked));
-    const lanConfig = async (change) => {
+        return false;
+      });
+      writes = item;
+      return item;
+    }
+    function save(key, rawValue) {
+      const value = String(rawValue);
+      return enqueue(key, () => save(key,value), async () => {
+        const saved = localPreview ? null : await invoke("settings_set",{key,value});
+        if (!localPreview && !saved) throw Error("No settings response");
+        if (key === "lang") {
+          language = saved?.lang ?? value;
+          zh = saved?.zh ?? (value === "system" ? navigator.language.toLowerCase().startsWith("zh") : value === "zh");
+          paintLanguage();
+        }
+        if (key.startsWith("weather_")) {
+          const w = saved?.weather;
+          if (key === "weather_city" && document.activeElement !== wxCity && wxCity.value === value)
+            wxCity.value = w?.city || value || "北京";
+          if (key === "weather_host" && document.activeElement !== wxHost && wxHost.value === value)
+            wxHost.value = w?.host || value || "devapi.qweather.com";
+          summary = w?.summary || "";
+          status = w?.status || (wxOn.checked ? "pending" : "off");
+          weatherHint();
+        }
+      });
+    }
+    function paintRange(input) {
+      const value = Number(input.value);
+      const progress = (value - Number(input.min)) / (Number(input.max) - Number(input.min));
+      input.style.setProperty("--level", (progress * 100) + "%");
+      const word = value < .34 ? tr("安静","Quiet") : value > .66 ? tr("活泼","Lively") : tr("适中","Balanced");
+      const text = input === act ? word + " · " + Math.round(value*100) + "%" : value.toFixed(2) + "×";
+      $(input.id+"V").textContent = text;
+      input.setAttribute("aria-valuetext", text);
+    }
+    function bindRange(input, key) {
+      const flush = () => {
+        if (!pending.has(input)) return;
+        clearTimeout(pending.get(input));
+        pending.delete(input);
+        void save(key,input.value);
+      };
+      input.oninput = () => {
+        ++revision;
+        paintRange(input);
+        clearTimeout(pending.get(input));
+        pending.set(input,setTimeout(flush,240));
+      };
+      input.onchange = input.onblur = flush;
+    }
+    bindRange(act,"activity");
+    bindRange(spd,"speed");
+
+    let hintTimer = 0;
+    function audioHint() {
+      $("audition").classList.remove("playing");
+      $("sndStatus").textContent = snd.checked
+        ? tr("播放音乐时会自动安静。","Quiet while other audio plays.")
+        : tr("已静音，仍可单独试听。","Muted. You can still listen here.");
+    }
+    async function audition() {
+      clearTimeout(hintTimer);
       try {
-        const cfg = await call("lan_config", { on: change.on ?? null, allow: change.allow ?? null, deny: change.deny ?? null,
-                                                 unallow: change.unallow ?? null, undeny: change.undeny ?? null });
-        lanOn.checked = !!cfg.on;
-        renderPeers();
-      } catch (e) { console.warn("lan_config", e); }
+        preview.currentTime = 0;
+        await preview.play();
+        if (sleeping) return;
+        $("audition").classList.add("playing");
+        $("sndStatus").textContent = tr("啾！正在试听。","Playing a chirp.");
+        hintTimer = setTimeout(audioHint,1450);
+      } catch (err) {
+        if (err.name !== "AbortError") $("sndStatus").textContent =
+          tr("没听到声音？请检查音频输出。","Check your audio output.");
+      }
+    }
+    $("audition").onclick = audition;
+    snd.onchange = () => {
+      if (snd.checked) void audition();
+      else { preview.pause(); audioHint(); }
+      void save("sound",snd.checked);
     };
-    /// 名单管理(v1.7.20,老板令):在线邻居 + 已允许/已拒绝(含离线的)统一列出;
-    /// 状态=我允许?(✅) 对方允许我?(🤝) 已拒绝(⛔);动作=允许/拒绝/移除
-    const renderPeers = async () => {
-      if (!lanPeers) return;
-      let cfg = { allowed: [], denied: [], inbound: [], name: "", on: false }, peers = [];
-      try { cfg = await call("lan_config", { on: null, allow: null, deny: null, unallow: null, undeny: null }); } catch { /* */ }
-      try { peers = await call("lan_peers"); } catch { peers = []; }
-      lanOn.checked = !!cfg.on;
-      lanName.textContent = cfg.name ? ((zh ? "我的代号:" : "My name: ") + cfg.name) : (zh ? "我的代号:…" : "My name: …");
-      const allowed = cfg.allowed || [], denied = cfg.denied || [], inbound = cfg.inbound || [];
-      const roster = [...new Set([...peers, ...allowed, ...denied])];
-      lanPeers.innerHTML = "";
-      if (!roster.length) { lanPeers.textContent = zh ? "邻居:暂无(开着会自动发现同一网络里的翡)" : "Neighbors: none (auto-discovered on this LAN)"; return; }
-      for (const n of roster) {
-        const row = document.createElement("div");
-        row.style.cssText = "display:flex;align-items:center;gap:6px;margin:3px 0;flex-wrap:wrap;";
-        const isOn = peers.includes(n);
-        const iAllowed = allowed.includes(n), iDenied = denied.includes(n), theyAllowed = inbound.includes(n);
-        const tag = document.createElement("span");
-        tag.textContent = n + (isOn ? "" : (zh ? "(离线)" : " (offline)"));
-        tag.style.cssText = "font-size:12px;min-width:90px;";
-        row.appendChild(tag);
-        const chip = (txt, color) => { const c = document.createElement("span"); c.textContent = txt; c.style.cssText = `font-size:11px;color:${color};`; row.appendChild(c); };
-        if (iDenied) chip(zh ? "⛔已拒绝" : "denied", "#b33");
-        else if (iAllowed && theyAllowed) chip(zh ? "🤝双向已配对" : "mutual", "#0e7c86");
-        else if (iAllowed) chip(zh ? "✅已允许·等对方确认" : "allowed·awaiting", "#996b00");
-        else if (theyAllowed) chip(zh ? "🤝对方已允许你" : "they allowed you", "#996b00");
-        else chip(zh ? "❓未配对" : "unknown", "#777");
-        const mkBtn = (txt, primary, change) => {
-          const b = document.createElement("button");
-          b.textContent = txt;
-          b.style.cssText = "margin-left:auto;padding:1px 8px;border-radius:6px;border:1px solid " + (primary ? "#0e7c86" : "#999") + ";background:#fff;cursor:pointer;font-size:11px;color:" + (primary ? "#0e7c86" : "#555") + ";";
-          b.onclick = () => { void lanConfig(change); };
-          row.appendChild(b);
-        };
-        if (!iAllowed && !iDenied) mkBtn(zh ? "允许" : "Allow", true, { allow: n });
-        else if (iDenied) mkBtn(zh ? "解除拒绝" : "Undeny", false, { undeny: n });
-        else mkBtn(zh ? "移除" : "Remove", false, { unallow: n });
-        if (!iDenied) mkBtn(zh ? "拒绝" : "Deny", false, { deny: n });
-        lanPeers.appendChild(row);
+    peck.onchange = () => void save("peck",peck.checked);
+
+    // Independent weather and key-test statuses. Late service events should
+    // not erase a test result or make an outdated key look valid.
+    let summary = "", status = "off", testResult = null, probeController = null;
+    function weatherHint() {
+      const hints = {
+        pending:["正在查询天气…","Checking weather…"],
+        ok:["天气联动正常","Weather is connected."],
+        unavailable:["暂时连不上天气源，翡会照常活动。","Weather unavailable. Fei will follow the usual routine."],
+        off:["天气联动已关闭","Weather is off."]
+      };
+      const state = wxOn.checked ? (status === "off" ? "pending" : status) : "off";
+      const missing = wxOn.checked && wxProv.value === "qweather" && !wxKey.value;
+      wxStat.dataset.state = testResult?.state || state;
+      wxStat.textContent = testResult ? tr(...testResult.text) : missing
+        ? tr("和风天气需要 API Key。","Enter an API key to use QWeather.")
+        : state === "ok" && summary ? summary : tr(...(hints[state] || hints.off));
+    }
+    function showResult(state, a, b) {
+      testResult = {state,text:[a,b]};
+      weatherHint();
+      if (!wxStat.closest("[hidden]")) wxStat.scrollIntoView({block:"nearest"});
+    }
+    function invalidateProbe() {
+      probeController?.abort();
+      probeController = null;
+      $("wxKeyTest").disabled = false;
+      testResult = null;
+      weatherHint();
+    }
+    function paintProvider() {
+      for (const el of document.querySelectorAll(".qw-only")) el.hidden = wxProv.value !== "qweather";
+      for (const b of $("wxProviders").children) b.setAttribute("aria-pressed", String(b.dataset.provider === wxProv.value));
+    }
+    for (const b of $("wxProviders").children) b.onclick = () => {
+      if (wxProv.value === b.dataset.provider) return;
+      wxProv.value = b.dataset.provider;
+      wxProv.dispatchEvent(new Event("change",{bubbles:true}));
+    };
+    wxProv.onchange = () => {
+      invalidateProbe();
+      paintProvider();
+      void save("weather_provider",wxProv.value);
+    };
+    wxOn.onchange = () => {
+      invalidateProbe();
+      void save("weather_on",wxOn.checked);
+    };
+    function clean(field) {
+      const normalize = s => field === wxHost ? s.trim().replace(/^https?:\/\//i,"") : s.replace(/\s+/g,"");
+      const value = normalize(field.value);
+      if (value !== field.value) {
+        const pos = normalize(field.value.slice(0,field.selectionStart)).length;
+        field.value = value;
+        field.setSelectionRange(pos,pos);
+      }
+    }
+    for (const [input,key] of [[wxCity,"weather_city"],[wxKey,"weather_key"],[wxHost,"weather_host"]]) {
+      input.oninput = () => {
+        ++revision;
+        dirtyText.add(input);
+        if (input !== wxCity) clean(input);
+        invalidateProbe();
+      };
+      input.onchange = () => {
+        dirtyText.delete(input);
+        if (input !== wxCity) clean(input);
+        input.value = input.value.trim();
+        void save(key,input.value);
+      };
+      input.onkeydown = e => { if (!e.isComposing && e.key === "Enter") input.blur(); };
+    }
+    $("wxKeyTest").onclick = async () => {
+      invalidateProbe();
+      clean(wxKey);
+      clean(wxHost);
+      const key = wxKey.value;
+      const host = (wxHost.value || "devapi.qweather.com").toLowerCase();
+      if (!key) {
+        wxKey.focus();
+        return showResult("error","请先填写和风天气的 API Key。","Enter your QWeather API key first.");
+      }
+      // Use exactly the host policy used by kf_core::weather::qweather_host.
+      const valid = host.length <= 253 && /\.qweather(?:api)?\.com$/.test(host) &&
+        host.split(".").every(s=>/^[a-z0-9-]{1,63}$/.test(s) && !s.startsWith("-") && !s.endsWith("-"));
+      if (!valid) {
+        wxHost.focus();
+        return showResult("error","请输入和风天气控制台分配的 API Host。","Enter the API host assigned by QWeather.");
+      }
+      const controller = new AbortController();
+      probeController = controller;
+      const timeout = setTimeout(()=>controller.abort(),10000);
+      $("wxKeyTest").disabled = true;
+      showResult("pending","正在测试密钥…","Testing the key…");
+      try {
+        const modern = host.endsWith(".qweatherapi.com");
+        const path = modern ? "/geo/v2/city/lookup" : "/v2/city/lookup";
+        const url = new URL("https://"+(modern ? host : "geoapi.qweather.com")+path+"?location=beijing&number=1");
+        const headers = {};
+        if (modern) headers["X-QW-Api-Key"] = key;
+        else url.searchParams.set("key",key);
+        const r = await fetch(url,{signal:controller.signal, headers, redirect:"error", cache:"no-store"});
+        const j = await r.json().catch(()=>({}));
+        if (controller !== probeController) return;
+        if (!(r.ok && Number(j.code) === 200 && Array.isArray(j.location) && j.location.length)) {
+          return showResult("error","密钥未通过测试（HTTP "+r.status+"）。","Key test failed (HTTP "+r.status+").");
+        }
+        const keySaved = await save("weather_key",key);
+        if (controller !== probeController) return;
+        const hostSaved = keySaved && await save("weather_host",host);
+        if (controller !== probeController) return;
+        if (!hostSaved) return showResult("error","密钥有效，但尚未保存。","Valid key. Changes haven’t been saved.");
+        showResult("ok","密钥有效，已保存（HTTP "+r.status+"）。","Key verified and saved (HTTP "+r.status+").");
+      } catch {
+        if (controller === probeController)
+          showResult("error","测试失败，请检查网络或 API Host。","Check your connection and API host.");
+      } finally {
+        clearTimeout(timeout);
+        if (controller === probeController) {
+          $("wxKeyTest").disabled = false;
+          probeController = null;
+        }
       }
     };
-    // ── 状态:打开时拉一份真值;之后谁改了(托盘 / 另一窗)Rust 会广播,跟着刷 ──
-    const paint = (v) => {
-      if (!v) return;
-      zh = !!v.zh;
-      act.value = v.activity; actV.textContent = Number(v.activity).toFixed(2);
-      spd.value = v.speed; spdV.textContent = Number(v.speed).toFixed(2);
-      snd.checked = !!v.sound;
-      peck.checked = !!v.peck;
-      lanDuet.checked = !!v.lan_duet;
-      curTheme = v.theme; curLang = v.lang || "system";
-      paintTheme(); paintLang();
-      fillWeather(v.weather);
-      applyLang();
-    };
-    // 命令一律包在 Promise 里再 catch:不在 Tauri 里打开(渲染冒烟)时 invoke 是同步抛的,直接 .catch 接不住
-    const call = (cmd, args) => Promise.resolve().then(() => invoke(cmd, args));
-    const set = async (key, value) => {
-      try { paint(await call("settings_set", { key, value })); }   // 返回改完的真值
-      catch (e) { console.warn("settings_set", key, e); }
-    };
-    // 托盘切了主题 / 语言,或邻居名单变了(事件是 Rust 广播的)。listen 在非 Tauri 下同步抛,包一层
-    const on = (name, fn) => { try { listen(name, fn).catch(() => {}); } catch { /* */ } };
-    on("theme", async () => paint(await call("settings_get").catch(() => null)));
-    on("lang", async () => paint(await call("settings_get").catch(() => null)));
-    on("lan-peers-changed", () => { void renderPeers(); });
-    on("wx-state", (e) => { lastStatus = e.payload?.status || lastStatus; paintWxStat(lastStatus); });
-    paint(await call("settings_get").catch(() => null));   // 初始化(放最后:上面全声明完了)
-  </script>
+
+    let cfg = {on:false,name:"",allowed:[],denied:[],inbound:[]};
+    let online = [], rosterVersion = 0;
+    const empty = {on:null,allow:null,deny:null,unallow:null,undeny:null};
+    function drawPeers() {
+      lanOn.checked = !!cfg.on;
+      $("lanName").textContent = tr("我的代号 · ","My name · ") + (cfg.name || tr("开启后生成","Assigned on first use"));
+      const allowed = cfg.allowed || [], denied = cfg.denied || [], inbound = cfg.inbound || [];
+      const roster = [...new Set([...online,...allowed,...denied])];
+      lanPeers.replaceChildren();
+      if (!roster.length) {
+        lanPeers.textContent = cfg.on ? tr("还没有发现邻居。","No neighbors found yet.") :
+          tr("局域网发现已关闭。","Local discovery is off.");
+        return;
+      }
+      for (const name of roster) {
+        const yes = allowed.includes(name), no = denied.includes(name), mutual = inbound.includes(name);
+        const row = document.createElement("div");
+        row.className = "peer sheet";
+        const who = document.createElement("span");
+        who.className = "copy";
+        who.textContent = name;
+        const detail = document.createElement("small");
+        const tag = no ? tr("已拒绝","Blocked") : yes && mutual ? tr("已配对","Paired")
+          : yes ? tr("等对方确认","Awaiting confirmation") : mutual ? tr("对方已允许","Neighbor approved")
+          : tr("未配对","Unpaired");
+        detail.textContent = (online.includes(name) ? tr("在线","Online") : tr("离线","Offline")) + " · " + tag;
+        who.append(detail);
+        row.append(who);
+        const button = (label,action) => {
+          const b = document.createElement("button");
+          b.dataset.action = action;
+          b.textContent = label;
+          b.onclick = () => void changeLan({[action]:name});
+          row.append(b);
+        };
+        if (no) button(tr("解除拒绝","Unblock"),"undeny");
+        else {
+          if (yes) button(tr("移除","Remove"),"unallow");
+          else button(tr("允许","Allow"),"allow");
+          button(tr("拒绝","Deny"),"deny");
+        }
+        lanPeers.append(row);
+      }
+    }
+    async function refreshPeers(saved) {
+      if (sleeping) return;
+      const id = ++rosterVersion;
+      if (localPreview) { drawPeers(); return; }
+      try {
+        const current = saved || await invoke("lan_config",empty);
+        const list = await invoke("lan_peers");
+        if (id !== rosterVersion) return;
+        cfg = current;
+        online = list;
+        drawPeers();
+        clearProblem("peers");
+      } catch {
+        if (id === rosterVersion) problem("peers","lan",() => refreshPeers());
+      }
+    }
+    function changeLan(change) {
+      ++rosterVersion;
+      const key = "on" in change ? "lan:on" : "lan:peer:" + Object.values(change)[0];
+      return enqueue(key,() => changeLan(change),async () => {
+        if (localPreview) { cfg = {...cfg,...change}; drawPeers(); return; }
+        const result = await invoke("lan_config",{...empty,...change});
+        cfg = result;
+        await refreshPeers(result);
+      });
+    }
+    lanOn.onchange = () => void changeLan({on:lanOn.checked});
+    lanDuet.onchange = () => void save("lan_duet",lanDuet.checked);
+
+    async function loadSettings() {
+      const id = revision;
+      try {
+        const v = localPreview ? {
+          activity:.5, speed:1, sound:true, peck:true, lan_duet:true, lang:"system", zh,
+          weather:{on:false, city:"北京", provider:"open-meteo", key:"", host:"devapi.qweather.com"}
+        } : await invoke("settings_get");
+        if (sleeping || (v.openTicket && v.openTicket < openTicket) ||
+          (initialized && (id !== revision || dirtyText.size || hasUnsaved() || main.contains(document.activeElement) &&
+          document.activeElement instanceof HTMLInputElement && document.activeElement.matches('[type="text"],[type="password"]')))) return;
+        act.value = v.activity;
+        spd.value = v.speed;
+        snd.checked = !!v.sound;
+        peck.checked = !!v.peck;
+        lanDuet.checked = !!v.lan_duet;
+        language = v.lang || "system";
+        zh = !!v.zh;
+        const w = v.weather || {};
+        wxOn.checked = !!w.on;
+        wxCity.value = w.city || "北京";
+        wxProv.value = w.provider === "qweather" ? "qweather" : "open-meteo";
+        wxKey.value = w.key || "";
+        wxHost.value = w.host || "devapi.qweather.com";
+        summary = w.summary || "";
+        status = w.status || (w.on ? "pending" : "off");
+        paintProvider();
+        paintLanguage();
+        initialized = true;
+        $("preferences").disabled = false;
+        openTicket = v.openTicket || openTicket;
+        controlsReady();
+        clearProblem("load");
+        if (art.dataset.page === "neighbors") void refreshPeers();
+      } catch {
+        problem("load","load",loadSettings);
+      }
+    }
+    function flush() {
+      const input = document.activeElement;
+      if ([wxCity,wxKey,wxHost].includes(input)) input.blur();
+      for (const control of [...dirtyText, ...pending.keys()]) control.onchange();
+    }
+    let quitAttempt = 0, cancelledThrough = 0;
+    async function drainChanges() {
+      sleeping = true;
+      ++rosterVersion;
+      flush();
+      $("preferences").disabled = true;
+      clearTimeout(hintTimer);
+      preview.pause();
+      invalidateProbe();
+      // A retry can enqueue a second operation behind an outstanding write.
+      // Never mark a hidden page disposable until the entire queue has drained.
+      while (true) {
+        const last = writes;
+        await last;
+        if (writes === last) break;
+      }
+    }
+    async function closeSettings() {
+      if (sleeping || quitAttempt) return;
+      await drainChanges();
+      if (quitAttempt) return;
+      if (!sleeping || hasUnsaved() || !native) {
+        sleeping = false;
+        $("preferences").disabled = !initialized;
+        if (hasUnsaved()) $("retry").focus();
+        return;
+      }
+      try {
+        await invoke("settings_hide",{ticket:openTicket});
+        clearProblem("close");
+      } catch {
+        sleeping = false;
+        $("preferences").disabled = !initialized;
+        problem("close","close",closeSettings);
+      }
+    }
+    async function prepareQuit(request) {
+      if (request <= cancelledThrough || request <= quitAttempt) return;
+      quitAttempt = request;
+      await drainChanges();
+      // A timeout prompt may have been declined while a disk write was stuck.
+      if (request !== quitAttempt) return;
+      const saved = !hasUnsaved() && !pending.size && !dirtyText.size;
+      await invoke("settings_quit_result",{request,saved}).catch(()=>{});
+    }
+    function cancelQuit(request) {
+      cancelledThrough = Math.max(cancelledThrough, request);
+      if (request !== quitAttempt) return;
+      quitAttempt = 0;
+      sleeping = false;
+      $("preferences").disabled = !initialized;
+      if (hasUnsaved()) $("retry").focus();
+    }
+    function wake(ticket = 0) {
+      if (quitAttempt || (ticket && ticket < openTicket)) return;
+      if (ticket) openTicket = ticket;
+      sleeping = false;
+      $("preferences").disabled = !initialized;
+      if (wakePending) return;
+      wakePending = writes.then(async () => {
+        if (sleeping) return;
+        if (!hasUnsaved() && !pending.size && !dirtyText.size && !probeController) await loadSettings();
+        if (!sleeping && initialized) controlsReady();
+      }).finally(() => { wakePending = null; });
+    }
+    window.addEventListener("blur",flush);
+    if (native) {
+      void native.onCloseRequested(event => {
+        event.preventDefault();
+        void bar.close();
+      }).catch(()=>{});
+      void native.onFocusChanged(({payload}) => {
+        if (payload && (sleeping || initialized)) wake();
+      }).catch(()=>{});
+    }
+    if (!localPreview) {
+      const on = (name,fn) => { Promise.resolve().then(()=>listen(name,fn)).catch(()=>{}); };
+      on("settings-open",({payload}) => wake(payload));
+      on("settings-quit",({payload}) => void prepareQuit(payload));
+      on("settings-quit-cancel",({payload}) => cancelQuit(payload));
+      on("settings",({payload}) => {
+        if (!saving.has("sound") && !failed.has("sound") &&
+            typeof payload?.sound === "boolean" && snd.checked !== payload.sound) {
+          snd.checked = payload.sound;
+          if (!snd.checked) preview.pause();
+          audioHint();
+        }
+      });
+      on("lan-peers-changed",() => {
+        if (!sleeping && art.dataset.page === "neighbors") void refreshPeers();
+      });
+      on("weather-summary",({payload}) => { summary=payload || ""; weatherHint(); });
+      on("wx-state",({payload}) => {
+        status = payload?.status || status;
+        weatherHint();
+      });
+    }
+    showTab(tabs.find(t => t.getAttribute("aria-controls") === location.hash.slice(1)) || tabs[0]);
+    void loadSettings();
   </script>
 </body>
 </html>

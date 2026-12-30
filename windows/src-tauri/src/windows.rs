@@ -11,6 +11,25 @@
 /// 菜单关了仍以"可见"窗口存在 → 枚举把它当最顶合格窗 → 鸟停托盘区角落。
 #[cfg(windows)]
 unsafe fn shell_junk_or_cloaked(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    excluded_window(hwnd, false)
+}
+
+#[cfg(any(windows,test))]
+fn exclude_styles(tool: bool, topmost: bool, checking_playback: bool) -> bool {
+    tool || (topmost && !checking_playback)
+}
+
+#[test]
+fn topmost_players_remain_candidates_for_fullscreen_but_never_for_perches() {
+    assert!(exclude_styles(false,true,false));
+    assert!(!exclude_styles(false,true,true));
+    assert!(exclude_styles(true,true,true));
+    assert!(exclude_styles(true,false,true));
+    assert!(!exclude_styles(false,false,false));
+}
+
+#[cfg(windows)]
+unsafe fn excluded_window(hwnd: windows::Win32::Foundation::HWND, checking_playback: bool) -> bool {
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST};
     const BAD: [&str; 9] = [
@@ -25,8 +44,10 @@ unsafe fn shell_junk_or_cloaked(hwnd: windows::Win32::Foundation::HWND) -> bool 
     // 工具窗 + 置顶窗:系统弹层/托盘宿主是 TOOLWINDOW;悬浮/系统常驻层是 TOPMOST——
     // macOS 只认 layer-0 普通窗口,两者对齐(幽灵停靠疑凶多为置顶系统窗)
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if (ex & WS_EX_TOOLWINDOW.0 as isize) != 0 { return true; }
-    if (ex & WS_EX_TOPMOST.0 as isize) != 0 { return true; }
+    // In fullscreen playback mode players can use an always-on-top surface.
+    // Keep ordinary tooltips and overlays excluded for both purposes.
+    if exclude_styles(ex & WS_EX_TOOLWINDOW.0 as isize != 0,
+                      ex & WS_EX_TOPMOST.0 as isize != 0, checking_playback) { return true; }
     // DWM 隐身(UWP 挂起等:窗口在、IsWindowVisible 真、视觉上不在)
     let mut cloaked: u32 = 0;
     if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED,
@@ -192,6 +213,16 @@ pub fn surfaces_below(_x: f64) -> Vec<(f64, f64, f64, isize)> {
     Vec::new()
 }
 
+/// 主窗恢复要与 w.hide() 成对。仅 SWP_SHOWWINDOW 会让 tao 仍记作隐藏，
+/// 下次 hide() 因标记没变而跳过，改穿透样式时也会把刚恢复的鸟藏掉。
+/// main 在 tauri.conf.json 设为不可聚焦，再用原生调用同步层级及实际可见性。
+pub fn show_bird(w: &tauri::WebviewWindow) {
+    if let Err(e) = w.show() {
+        crate::kflog::kflog(&format!("main: show failed: {e}"));
+    }
+    show_no_activate(w);
+}
+
 /// 显示窗口但不激活(SetWindowPos SHOWWINDOW|NOACTIVATE),防 show() 抢前台焦点。
 #[cfg(windows)]
 pub fn show_no_activate(w: &tauri::WebviewWindow) {
@@ -203,6 +234,61 @@ pub fn show_no_activate(w: &tauri::WebviewWindow) {
                 SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
         }
     }
+}
+
+/// tao 0.35 默认窗口类带 CS_OWNDC，Win32 不允许这种类使用 WS_EX_LAYERED。
+/// 只为两个穿透舞台注册本进程的独立窗口类。沿用 tao 的初始化过程和窗口过程，
+/// 不修改主窗、弹窗或已注册的类。必须在建窗的 UI 线程上调用。
+#[cfg(windows)]
+pub fn stage_class(main: &tauri::WebviewWindow) -> Result<&'static str, String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HINSTANCE;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetClassInfoExW, GetWindowLongPtrW, RegisterClassExW,
+        CS_CLASSDC, CS_OWNDC, GWLP_HINSTANCE, WNDCLASSEXW,
+    };
+    const NAME: &str = "KingfisherPet.Effects";
+    static REGISTERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if REGISTERED.get().is_some() { return Ok(NAME); }
+    let h = main.hwnd().map_err(|e| e.to_string())?;
+    let mut source = [0u16; 256];
+    let name: Vec<u16> = NAME.encode_utf16().chain([0]).collect();
+    unsafe {
+        if GetClassNameW(h, &mut source) <= 0 { return Err(windows::core::Error::from_win32().to_string()); }
+        let instance = HINSTANCE(GetWindowLongPtrW(h, GWLP_HINSTANCE) as _);
+        let mut class = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, ..Default::default() };
+        GetClassInfoExW(Some(instance), PCWSTR(source.as_ptr()), &mut class).map_err(|e| e.to_string())?;
+        class.style &= !(CS_CLASSDC | CS_OWNDC);
+        class.lpszClassName = PCWSTR(name.as_ptr());
+        if RegisterClassExW(&class) == 0 { return Err(windows::core::Error::from_win32().to_string()); }
+    }
+    let _ = REGISTERED.set(());
+    Ok(NAME)
+}
+
+#[cfg(windows)]
+pub fn stage_style(w: &tauri::WebviewWindow) -> String {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassLongPtrW, GetWindowLongPtrW, GCL_STYLE, GWL_EXSTYLE};
+    let h = match w.hwnd() {
+        Ok(h) => h,
+        // 动态 WebView2 建窗失败时 Tauri 仍可能只返回逻辑窗口。和读回样式失败分开排查。
+        Err(e) => return format!("missing-hwnd {e:?}"),
+    };
+    unsafe {
+        format!("class={:#x} ex={:#x} through={}", GetClassLongPtrW(h, GCL_STYLE),
+            GetWindowLongPtrW(h, GWL_EXSTYLE), click_through_on(h.0 as isize))
+    }
+}
+
+/// 窗口此刻是不是真的点击穿透。tao 的 `set_ignore_cursor_events` 把穿透落在 WS_EX_TRANSPARENT | WS_EX_LAYERED
+/// 两位上,读回来两位都在才算数——那条设置路从别的线程调只是把消息投给主线程、返回值恒为 Ok,
+/// 舞台窗归位之前只能靠这个确认(全屏置顶窗不穿透 = 吞掉整屏点击)
+#[cfg(windows)]
+pub fn click_through_on(hwnd_val: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT};
+    let want = WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0;
+    unsafe { (GetWindowLongPtrW(HWND(hwnd_val as _), GWL_EXSTYLE) as u32 & want) == want }
 }
 
 #[cfg(not(windows))]
@@ -420,7 +506,7 @@ pub fn fullscreen_app_present(bird_hwnd_val: isize) -> bool {
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(fg, Some(&mut pid));
         if pid == GetCurrentProcessId() { return false; }
-        if shell_junk_or_cloaked(fg) { return false; }
+        if excluded_window(fg,true) { return false; }
         let Some(r) = visible_rect(fg) else { return false; };
         let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
         if fg_mon.is_invalid() { return false; }
@@ -438,18 +524,59 @@ pub fn fullscreen_app_present(bird_hwnd_val: isize) -> bool {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(fg_mon, &mut mi).as_bool() { return false; }
         let m = mi.rcMonitor;
-        r.left == m.left && r.top == m.top && r.right == m.right && r.bottom == m.bottom
+        same_display_bounds([r.left,r.top,r.right,r.bottom],[m.left,m.top,m.right,m.bottom])
     }
 }
 
 #[cfg(not(windows))]
 pub fn fullscreen_app_present(_bird_hwnd_val: isize) -> bool { false }
 
-/// 系统有没有在放声音(WASAPI 默认输出设备峰值;>0 即有应用在出声)。
-/// 勿扰之一:听歌/看片时鸟不叫。
+// WebView2 renders sound in a descendant process. Do not mute our own
+// soundtrack, and bound traversal in case Windows has already reused a PID.
+#[cfg(any(windows, test))]
+fn own_channel(mut pid: u32, root: u32, parents: &std::collections::HashMap<u32,u32>) -> bool {
+    for _ in 0..32 {
+        if pid == root { return true; }
+        if pid == 0 { break; }
+        let Some(parent) = parents.get(&pid) else { break };
+        pid = *parent;
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn audio_excludes_only_our_windows_and_webview_children() {
+    let p = std::collections::HashMap::from([(2,1), (3,2), (4,1), (5,6), (6,5)]);
+    assert!(own_channel(2,2,&p));
+    assert!(own_channel(3,2,&p));
+    for pid in [0,1,4,5,6,7] { assert!(!own_channel(pid,2,&p)); }
+}
+
+#[cfg(windows)]
+fn process_parents() -> Option<std::collections::HashMap<u32, u32>> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    let mut map = std::collections::HashMap::new();
+    unsafe {
+        let handle = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut item = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default()
+        };
+        let mut ok = Process32FirstW(handle,&mut item);
+        while ok.is_ok() {
+            map.insert(item.th32ProcessID, item.th32ParentProcessID);
+            ok = Process32NextW(handle,&mut item);
+        }
+        let _ = CloseHandle(handle);
+    }
+    (!map.is_empty()).then_some(map)
+}
+
+/// Inspect individual sessions. An unavailable meter should never silence Fei.
 #[cfg(windows)]
 pub fn audio_active() -> bool {
-    use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eRender, eConsole};
+    use windows::Win32::Media::Audio::{IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator, eRender, eConsole, IAudioSessionControl2};
     use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
     use windows::core::Interface;
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
@@ -459,8 +586,21 @@ pub fn audio_active() -> bool {
         let result = (|| -> Option<f32> {
             let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
             let dev = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
-            let meter: IAudioMeterInformation = dev.cast().ok()?;
-            meter.GetPeakValue().ok()
+            let manager = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).ok()?;
+            let sessions = manager.GetSessionEnumerator().ok()?;
+            let mut parents = None;
+            for i in 0..sessions.GetCount().ok()? {
+                let Ok(session) = sessions.GetSession(i) else { continue };
+                let Ok(meter) = session.cast::<IAudioMeterInformation>() else { continue };
+                let Ok(peak) = meter.GetPeakValue() else { continue };
+                if peak <= 0.001 { continue; }
+                let Ok(control) = session.cast::<IAudioSessionControl2>() else { continue };
+                let Ok(pid) = control.GetProcessId() else { continue };
+                if pid == std::process::id() { continue; }
+                let tree = parents.get_or_insert_with(process_parents).as_ref()?;
+                if !own_channel(pid, std::process::id(), tree) { return Some(peak); }
+            }
+            Some(0.)
         })();
         if need_uninit { CoUninitialize(); }
         result.unwrap_or(0.0) > 0.001
@@ -469,6 +609,26 @@ pub fn audio_active() -> bool {
 
 #[cfg(not(windows))]
 pub fn audio_active() -> bool { false }
+
+/// 拖动跨屏以光标所在显示器为准。旧 HWND 仍在上一个屏幕，不能用它的 DPI。
+#[cfg(windows)]
+pub fn drag_area((x, y): (f64, f64)) -> Option<(crate::shell::geom::PRect, f64)> {
+    use crate::shell::geom::PRect;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x: x as i32, y: y as i32 }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if mon.is_invalid() || !GetMonitorInfoW(mon, &mut mi).as_bool() { return None; }
+        let w = mi.rcWork;
+        let mut dx = 0;
+        let mut dy = 0;
+        GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).ok()?;
+        Some((PRect::new(w.left as f64, w.top as f64, (w.right - w.left) as f64, (w.bottom - w.top) as f64),
+            dx as f64 / 96.0))
+    }
+}
 
 /// 鸟窗的平台事实:所在显示器的整屏与工作区、窗口的可见矩形、缩放、全局光标。全是物理像素。
 /// 壳每一拍取一次;脑的 `World` 由它翻出来。
@@ -512,4 +672,72 @@ pub fn monitors() -> Vec<(crate::shell::geom::PRect, crate::shell::geom::PRect, 
              PRect::new(wl as f64, wt as f64, (wr - wl) as f64, (wb - wt) as f64), dpi)
         })
         .collect()
+}
+
+#[cfg(any(windows,test))]
+fn same_display_bounds(window: [i32;4], display: [i32;4]) -> bool {
+    // Fractional scaling and DWM frame rounding can shift a boundary by one pixel.
+    display[2] > display[0] && display[3] > display[1] &&
+        window.into_iter().zip(display).all(|(a,b)|a.abs_diff(b)<=1)
+}
+
+#[cfg(any(windows,test))]
+fn conference_client(name:&str)->bool {
+    matches!(name.to_ascii_lowercase().as_str(),
+        "zoom.exe"|"ms-teams.exe"|"teams.exe"|"wemeetapp.exe"|"wemeet.exe"|
+        "voovmeeting.exe"|"webex.exe"|"webexmta.exe"|"feishu.exe"|"lark.exe"|"dingtalk.exe")
+}
+
+#[test]
+fn meetings_and_mixed_dpi_fullscreen_are_conservative() {
+    assert!(conference_client("WeMeetApp.exe"));
+    assert!(!conference_client("myzoom.exe") && !conference_client("chrome.exe"));
+    let left=[-3840,-200,0,1960];
+    assert!(same_display_bounds([-3839,-201,0,1960],left));
+    assert!(!same_display_bounds([-3840,-200,0,1900],left));
+    assert!(!same_display_bounds([0,0,1920,1080],left));
+}
+
+/// Only session state and a local executable name. No capture client, recording,
+/// endpoint volume change, titles or names in logs. Unknown clients fail open.
+#[cfg(windows)]
+pub fn meeting_active() -> bool {
+    use windows::Win32::Media::Audio::{IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
+        eCapture, eCommunications, AudioSessionStateActive, IAudioSessionControl2};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::core::Interface;
+    unsafe {
+        let init=CoInitializeEx(None,COINIT_MULTITHREADED);
+        let result=(|| -> Option<bool> {
+            let devs:IMMDeviceEnumerator=CoCreateInstance(&MMDeviceEnumerator,None,CLSCTX_ALL).ok()?;
+            let dev=devs.GetDefaultAudioEndpoint(eCapture,eCommunications).ok()?;
+            let manager=dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL,None).ok()?;
+            let sessions=manager.GetSessionEnumerator().ok()?;
+            let mut clients=Vec::new();
+            for i in 0..sessions.GetCount().ok()? {
+                let Ok(session)=sessions.GetSession(i) else {continue};
+                if session.GetState().ok()!=Some(AudioSessionStateActive) {continue;}
+                let Ok(control)=session.cast::<IAudioSessionControl2>() else {continue};
+                if let Ok(pid)=control.GetProcessId(){ if pid!=0 {clients.push(pid);} }
+            }
+            if clients.is_empty(){return Some(false)}
+            let h=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0).ok()?;
+            let mut item=PROCESSENTRY32W{dwSize:std::mem::size_of::<PROCESSENTRY32W>() as u32,..Default::default()};
+            let mut ok=Process32FirstW(h,&mut item);
+            let mut found=false;
+            while ok.is_ok() {
+                if clients.contains(&item.th32ProcessID) {
+                    let name=item.szExeFile.split(|c|*c==0).next().unwrap_or_default();
+                    if conference_client(&String::from_utf16_lossy(name)) {found=true;break;}
+                }
+                ok=Process32NextW(h,&mut item);
+            }
+            let _=CloseHandle(h);
+            Some(found)
+        })();
+        if init.is_ok(){CoUninitialize();}
+        result.unwrap_or(false)
+    }
 }

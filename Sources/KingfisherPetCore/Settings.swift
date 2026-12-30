@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-/// 全局设置单例:活跃度 / 动画速度 / 声音 / 主题。
+/// 全局设置单例:活跃度 / 动画速度 / 声音 / 天气和邻居。
 /// 持久化到 UserDefaults;变化时通知所有监听者(用 NotificationCenter,因为监听者分散)。
 final public class Settings {
 
@@ -43,11 +43,8 @@ final public class Settings {
         get { Defaults.bool(forKey: K.lanDuet, default: true) }
         set { set(K.lanDuet, newValue) }
     }
-    /// 主题 id(对应 SpriteLibrary.themes)
-    var theme: String {
-        get { Defaults.string(forKey: K.theme, default: "flat") }
-        set { set(K.theme, newValue) }
-    }
+    /// The single look is no longer a user preference. Older keys are inert.
+    package let theme = "fluff"
 
     // MARK: - 天气联动(v1.5.0;默认关 = 明示纪律:开启才发首个网络请求)
     var weatherEnabled: Bool {
@@ -88,18 +85,18 @@ final public class Settings {
         set(key, Self.clamp(value, lo: lo, hi: hi, fallback: fallback))
     }
     private func set(_ key: String, _ value: Double) {
-        UserDefaults.standard.set(value, forKey: key)
+        PetRun.defaults.set(value, forKey: key)
         notify(key: key)
     }
     private func set(_ key: String, _ value: Bool) {
         // 评审 A19:同值不写不通知——设置窗失焦即提交,重复提交会触发天气服务重启(无谓网络请求)
-        guard UserDefaults.standard.bool(forKey: key) != value || UserDefaults.standard.object(forKey: key) == nil else { return }
-        UserDefaults.standard.set(value, forKey: key)
+        guard PetRun.defaults.bool(forKey: key) != value || PetRun.defaults.object(forKey: key) == nil else { return }
+        PetRun.defaults.set(value, forKey: key)
         notify(key: key)
     }
     private func set(_ key: String, _ value: String) {
-        guard UserDefaults.standard.string(forKey: key) != value else { return }
-        UserDefaults.standard.set(value, forKey: key)
+        guard PetRun.defaults.string(forKey: key) != value else { return }
+        PetRun.defaults.set(value, forKey: key)
         notify(key: key)
     }
     private func notify(key: String) {
@@ -114,7 +111,6 @@ final public class Settings {
         static let peckScreen = "kingfisher.settings.peckScreen"
         static let lanBirds = "kingfisher.settings.lanBirds"
         static let lanDuet = "kingfisher.settings.lanDuet"
-        static let theme    = "kingfisher.settings.theme"
         static let weatherEnabled = "kingfisher.settings.weatherEnabled"
         static let weatherCity    = "kingfisher.settings.weatherCity"
         static let weatherProvider = "kingfisher.settings.weatherProvider"
@@ -123,15 +119,15 @@ final public class Settings {
     }
     private enum Defaults {
         static func double(forKey key: String, default def: Double) -> Double {
-            let d = UserDefaults.standard
+            let d = PetRun.defaults
             return d.object(forKey: key) != nil ? d.double(forKey: key) : def
         }
         static func bool(forKey key: String, default def: Bool) -> Bool {
-            let d = UserDefaults.standard
+            let d = PetRun.defaults
             return d.object(forKey: key) != nil ? d.bool(forKey: key) : def
         }
         static func string(forKey key: String, default def: String) -> String {
-            UserDefaults.standard.string(forKey: key) ?? def
+            PetRun.defaults.string(forKey: key) ?? def
         }
     }
 }
@@ -139,7 +135,6 @@ final public class Settings {
 // MARK: - 设置窗口
 
 /// 独立设置窗口(NSWindow + 纯 AppKit 控件,实时生效)。
-/// 活跃度/速度滑块、声音开关、主题下拉、天气联动区。
 /// 单行格式器(老板:输入框竟然能换行,不对):换行符在进入字段那一刻即被剥掉。
 /// macOS 原生缺陷=回车敲不进但粘贴带得进;返回 false+替换串=字段编辑器采用净化串。
 final class NoNewlineFormatter: Formatter {
@@ -163,395 +158,335 @@ final class NoNewlineFormatter: Formatter {
     }
 }
 
-final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
+final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
+    private typealias R = RiverStyle
+    private let width: CGFloat = 520
     private var window: NSWindow?
-    /// 观察者只注册一次:换数据源会复用控制器重建窗口,重复 add 会收到重复回调
-    private var observersInstalled = false
+    private var page = 0
+    private var scroll: NSScrollView?
     private weak var activitySlider: NSSlider?
     private weak var activityLabel: NSTextField?
     private weak var speedSlider: NSSlider?
     private weak var speedLabel: NSTextField?
-    private weak var soundButton: NSButton?
-    private weak var peckButton: NSButton?
-    private weak var themePopup: NSPopUpButton?
-    // 天气区(v1.5.0)
-    private weak var weatherButton: NSButton?
-    private weak var lanButton: NSButton?
-    private var lanRosterNames: [String] = []   // 设置窗名单行与按钮 tag 的映射
+    private weak var soundButton: PanelButton?
+    private weak var peckButton: PanelButton?
+    private weak var weatherButton: PanelButton?
     private weak var weatherStatusLabel: NSTextField?
+    private weak var lanButton: PanelButton?
+    private weak var duetButton: PanelButton?
+    private var lanRosterNames: [String] = []
+    private var testingID: UUID?
+    private var observersInstalled = false
+
+    var previewView: NSView? { window?.contentView }
+
+    @discardableResult
+    func previewPage(_ index: Int) -> Bool {
+        guard PetRun.isIsolated, (0...2).contains(index) else { return false }
+        page = index
+        if window == nil { buildWindow() } else { drawPage() }
+        return previewView != nil
+    }
 
     func show() {
-        if window == nil { buildWindow() }
-        window?.center()
+        if window == nil {
+            buildWindow()
+        } else if window?.isVisible != true {
+            // The LAN roster and the last weather check may have changed while closed.
+            drawPage()
+        }
+        let opening = window?.isVisible != true
+        if opening { window?.center() }
         window?.makeKeyAndOrderFront(nil)
-        // 设置窗口需要 app 能成为 key(我们是 accessory policy,临时激活一下)
+        if opening { window?.makeFirstResponder(nil) }
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    /// 语言切换时外部调:关掉窗口,下次 show 按新语言重建。
-    /// orderOut 后补 close(评审 🟢:只 orderOut 不 close,每次重建泄漏一个僵尸
-    /// NSWindow 及其整棵 contentView——与 Effect/Poop 的"close 真释放"纪律一致)
     func closeWindow() {
-        window?.orderOut(nil)
+        window?.makeFirstResponder(nil)
         window?.close()
+        scroll = nil
         window = nil
     }
 
+    func windowWillClose(_ notification: Notification) {
+        testingID = nil
+        window?.makeFirstResponder(nil)
+    }
+
     private func buildWindow() {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 308),
-                         styleMask: [.titled, .closable],
+        let available = NSScreen.main?.visibleFrame.height ?? 680
+        let h = min(538, max(280, available - 36))
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: h),
+                         styleMask: [.titled, .closable, .fullSizeContentView],
                          backing: .buffered, defer: false)
         w.title = Language.t("settings.title")
-        w.titlebarAppearsTransparent = false
-        w.isReleasedWhenClosed = false
+        R.configure(w)
         w.delegate = self
-        w.isMovableByWindowBackground = true
-        let s = Settings.shared
-
-        // 根视图:垂直 stack
-        // 宽高钉死与窗口 contentRect 一致:实测 w.contentView!.bounds 曾返回
-        // 640×560(2×backing 尺寸),按它布局导致内容 600 宽、横向可拖(v1.4.51 宽度问题)
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 308))
-        root.autoresizingMask = [.width]
-
-        let margin: CGFloat = 20
-        var y = root.bounds.height - margin
-
-        // 主题
-        y -= 18
-        let themeTitle = label(Language.t("settings.theme"))
-        place(themeTitle, root, top: &y, margin: margin)
-        y -= 26
-        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
-        for (id, name) in SpriteLibrary.themes {
-            popup.addItem(withTitle: name)
-            popup.lastItem?.representedObject = id
-            if id == s.theme { popup.select(popup.lastItem) }
-        }
-        popup.target = self
-        popup.action = #selector(themeChanged(_:))
-        popup.frame = NSRect(x: margin, y: y, width: root.bounds.width - margin * 2, height: 26)
-        popup.autoresizingMask = [.width]
-        root.addSubview(popup)
-        themePopup = popup
-        y -= 22
-
-        // 分隔
-        y = separator(root, top: y, margin: margin)
-
-        // 活跃度
-        y -= 18
-        place(label(Language.t("settings.activity")), root, top: &y, margin: margin)
-        y -= 4
-        let actRow = NSView(frame: NSRect(x: margin, y: y - 22, width: root.bounds.width - margin * 2, height: 22))
-        let actSlider = NSSlider(value: Double(s.activity), minValue: 0, maxValue: 1,
-                                 target: self, action: #selector(activityChanged(_:)))
-        actSlider.setAccessibilityLabel("活跃度")
-        actSlider.frame = NSRect(x: 0, y: 0, width: actRow.bounds.width - 70, height: 22)
-        actSlider.autoresizingMask = [.width]
-        let actLabel = label(activityText(s.activity))
-        actLabel.alignment = .right
-        actLabel.frame = NSRect(x: actRow.bounds.width - 60, y: 2, width: 60, height: 18)
-        actLabel.autoresizingMask = [.minXMargin]
-        actRow.addSubview(actSlider)
-        actRow.addSubview(actLabel)
-        actRow.autoresizingMask = [.width]
-        root.addSubview(actRow)
-        activitySlider = actSlider
-        activityLabel = actLabel
-        y -= 28
-
-        // 动画速度
-        y -= 14
-        place(label(Language.t("settings.speed")), root, top: &y, margin: margin)
-        y -= 4
-        let spdRow = NSView(frame: NSRect(x: margin, y: y - 22, width: root.bounds.width - margin * 2, height: 22))
-        let spdSlider = NSSlider(value: Double(s.speed), minValue: 0.5, maxValue: 1.5,
-                                 target: self, action: #selector(speedChanged(_:)))
-        spdSlider.setAccessibilityLabel("动画速度")
-        spdSlider.frame = NSRect(x: 0, y: 0, width: spdRow.bounds.width - 70, height: 22)
-        spdSlider.autoresizingMask = [.width]
-        let spdLabel = label(String(format: "%.1f×", s.speed))
-        spdLabel.alignment = .right
-        spdLabel.frame = NSRect(x: spdRow.bounds.width - 60, y: 2, width: 60, height: 18)
-        spdLabel.autoresizingMask = [.minXMargin]
-        spdRow.addSubview(spdSlider)
-        spdRow.addSubview(spdLabel)
-        spdRow.autoresizingMask = [.width]
-        root.addSubview(spdRow)
-        speedSlider = spdSlider
-        speedLabel = spdLabel
-        y -= 28
-
-        // 分隔
-        y = separator(root, top: y, margin: margin)
-
-        // 声音
-        y -= 22
-        let sndBtn = NSButton(checkboxWithTitle: Language.t("settings.sound"),
-                              target: self, action: #selector(soundToggled(_:)))
-        sndBtn.state = s.soundOn ? .on : .off
-        sndBtn.frame = NSRect(x: margin, y: y, width: root.bounds.width - margin * 2, height: 22)
-        sndBtn.autoresizingMask = [.width]
-        root.addSubview(sndBtn)
-        soundButton = sndBtn
-
-        // 啄屏幕开关(自发行为;关掉后不再自己啄裂屏幕,免得频繁"修复屏幕")
-        y -= 22
-        let peckBtn = NSButton(checkboxWithTitle: Language.t("settings.peck"),
-                               target: self, action: #selector(peckToggled(_:)))
-        peckBtn.state = s.peckScreen ? .on : .off
-        peckBtn.frame = NSRect(x: margin, y: y, width: root.bounds.width - margin * 2, height: 22)
-        peckBtn.autoresizingMask = [.width]
-        root.addSubview(peckBtn)
-        peckButton = peckBtn
-
-        // ── 天气联动区(v1.5.0;默认关,开启才发首个请求——文案明示网络行为)──
-        y = separator(root, top: y, margin: margin)
-        y -= 20
-        place(label(Language.t("settings.weather")), root, top: &y, margin: margin)
-        y -= 24
-        let wxBtn = NSButton(checkboxWithTitle: Language.t("settings.weather.enable"),
-                             target: self, action: #selector(weatherToggled(_:)))
-        wxBtn.state = s.weatherEnabled ? .on : .off
-        wxBtn.frame = NSRect(x: margin, y: y, width: root.bounds.width - margin * 2, height: 22)
-        wxBtn.autoresizingMask = [.width]
-        root.addSubview(wxBtn)
-        weatherButton = wxBtn
-        // 明示文案(小字两行)
-        y -= 30
-        let note = NSTextField(wrappingLabelWithString: Language.t("settings.weather.note"))
-        note.font = NSFont.systemFont(ofSize: 11)
-        note.textColor = .secondaryLabelColor
-        note.frame = NSRect(x: margin, y: y - 4, width: root.bounds.width - margin * 2, height: 30)
-        note.autoresizingMask = [.width]
-        root.addSubview(note)
-        // 城市
-        y -= 28
-        // 标签列宽:按天气四行标签实际最宽动态取(「和风 API Key」≈71pt、en「QWeather API Key」≈100pt)。
-        // 之前钉死 56:输入框左缘正好压在 Key/Host 标签文字上(截图实测的"文字遮挡")
-        let wxTitleKeys = ["settings.weather.city", "settings.weather.provider",
-                           "settings.weather.key", "settings.weather.host"]
-        let maxTW = wxTitleKeys.map {
-            (Language.t($0) as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12)]).width
-        }.max() ?? 56
-        let labelCol = min(124, max(56, ceil(maxTW) + 12))
-        let cityTitle = label(Language.t("settings.weather.city"))
-        cityTitle.font = NSFont.systemFont(ofSize: 12)
-        cityTitle.sizeToFit()
-        cityTitle.frame.origin = NSPoint(x: margin, y: y)
-        root.addSubview(cityTitle)
-        let cityField = NSTextField()
-        cityField.placeholderString = Language.t("settings.weather.cityPlaceholder")
-        cityField.stringValue = s.weatherCity
-        cityField.delegate = self
-        cityField.font = NSFont.systemFont(ofSize: 12)
-        cityField.frame = NSRect(x: margin + labelCol, y: y - 2, width: root.bounds.width - margin * 2 - labelCol, height: 24)
-        cityField.autoresizingMask = [.width]
-        cityField.formatter = NoNewlineFormatter()   // 单行纪律:换行进不了字段
-        for f in [cityField] { f.usesSingleLineMode = true; f.cell?.truncatesLastVisibleLine = true }
-        cityField.identifier = NSUserInterfaceItemIdentifier("wx.city")
-        root.addSubview(cityField)
-        // 数据源(选和风时下方多出 Key/Host 两行:重建窗口换布局,比动态增删行稳)
-        y -= 30
-        let provTitle = label(Language.t("settings.weather.provider"))
-        provTitle.font = NSFont.systemFont(ofSize: 12)
-        provTitle.sizeToFit()
-        provTitle.frame.origin = NSPoint(x: margin, y: y)
-        root.addSubview(provTitle)
-        let provPopup = NSPopUpButton(frame: NSRect(x: margin + labelCol, y: y - 4,
-                                                    width: root.bounds.width - margin * 2 - labelCol, height: 26),
-                                      pullsDown: false)
-        provPopup.addItem(withTitle: "Open-Meteo")
-        provPopup.lastItem?.representedObject = "open-meteo"
-        provPopup.addItem(withTitle: "和风天气")
-        provPopup.lastItem?.representedObject = "qweather"
-        for it in provPopup.itemArray where (it.representedObject as? String) == s.weatherProvider {
-            provPopup.select(it)
-        }
-        provPopup.target = self
-        provPopup.action = #selector(weatherProviderChanged(_:))
-        provPopup.autoresizingMask = [.width]
-        root.addSubview(provPopup)
-        // 和风专属两行:Key(密码框)+ Host
-        if s.weatherProvider == "qweather" {
-            y -= 32
-            let keyTitle = label(Language.t("settings.weather.key"))
-            keyTitle.font = NSFont.systemFont(ofSize: 12)
-            keyTitle.sizeToFit()
-            keyTitle.frame.origin = NSPoint(x: margin, y: y)
-            root.addSubview(keyTitle)
-            let keyField = NSSecureTextField()
-            keyField.stringValue = s.weatherKey
-            keyField.delegate = self
-            keyField.font = NSFont.systemFont(ofSize: 12)
-            keyField.frame = NSRect(x: margin + labelCol, y: y - 2, width: root.bounds.width - margin * 2 - labelCol, height: 24)
-            keyField.autoresizingMask = [.width]
-            keyField.formatter = NoNewlineFormatter()
-            keyField.usesSingleLineMode = true; keyField.cell?.truncatesLastVisibleLine = true
-            keyField.identifier = NSUserInterfaceItemIdentifier("wx.key")
-            root.addSubview(keyField)
-            // 测试 Key(老板要求):和风 geo 探一口,通不通状态行直说
-            let testBtn = NSButton(title: Language.t("settings.weather.testKey"), target: self,
-                                   action: #selector(testApiKey(_:)))
-            testBtn.bezelStyle = .rounded
-            testBtn.font = .systemFont(ofSize: 11)
-            testBtn.frame = NSRect(x: root.bounds.width - margin - 56, y: y - 3, width: 56, height: 22)
-            root.addSubview(testBtn)
-            keyField.frame.size.width -= 62   // 给按钮腾位
-            y -= 32
-            let hostTitle = label(Language.t("settings.weather.host"))
-            hostTitle.font = NSFont.systemFont(ofSize: 12)
-            hostTitle.sizeToFit()
-            hostTitle.frame.origin = NSPoint(x: margin, y: y)
-            root.addSubview(hostTitle)
-            let hostField = NSTextField()
-            hostField.placeholderString = "devapi.qweather.com"
-            hostField.stringValue = s.weatherHost
-            hostField.delegate = self
-            hostField.font = NSFont.systemFont(ofSize: 12)
-            hostField.frame = NSRect(x: margin + labelCol, y: y - 2, width: root.bounds.width - margin * 2 - labelCol, height: 24)
-            hostField.autoresizingMask = [.width]
-            hostField.formatter = NoNewlineFormatter()
-            hostField.usesSingleLineMode = true; hostField.cell?.truncatesLastVisibleLine = true
-            hostField.identifier = NSUserInterfaceItemIdentifier("wx.host")
-            root.addSubview(hostField)
-        }
-        // 状态行(状态可见纪律:失败/正常/关闭都在这标)。
-        // 宽度钉满可用区:此前按内容 sizeToFit,天气状态异步变化时 stringValue
-        // 直接塞进旧窄 frame → 文字被裁(切数据源后状态变长必现);钉宽+截尾省略号
-        y -= 26
-        let status = NSTextField(labelWithString: weatherStatusText())
-        status.font = NSFont.systemFont(ofSize: 11)
-        status.textColor = .secondaryLabelColor
-        status.lineBreakMode = .byTruncatingTail
-        status.frame = NSRect(x: margin, y: y,
-                              width: root.bounds.width - margin * 2, height: 16)
-        root.addSubview(status)
-        weatherStatusLabel = status
-
-        // ── 局域网小鸟区(v1.7.0 串门批;默认关,开启才广播自己——明示纪律)──
-        y = separator(root, top: y, margin: margin)
-        y -= 20
-        place(label("🐦 " + Language.t("settings.lan")), root, top: &y, margin: margin)
-        y -= 24
-        let lanBtn = NSButton(checkboxWithTitle: Language.t("settings.lan.enable"),
-                              target: self, action: #selector(lanToggled(_:)))
-        lanBtn.state = s.lanBirds ? .on : .off
-        lanBtn.frame = NSRect(x: margin, y: y, width: root.bounds.width - margin * 2, height: 22)
-        lanBtn.autoresizingMask = [.width]
-        root.addSubview(lanBtn)
-        lanButton = lanBtn
-        // 对唱开关(v1.7.23 老板令):关=不应答邻居+自己的鸣唱不广播
-        y -= 24
-        let duetBtn = NSButton(checkboxWithTitle: Language.t("settings.lan.duet"),
-                               target: self, action: #selector(duetToggled(_:)))
-        duetBtn.state = s.lanDuet ? .on : .off
-        duetBtn.frame = NSRect(x: margin, y: y, width: root.bounds.width - margin * 2, height: 22)
-        duetBtn.autoresizingMask = [.width]
-        root.addSubview(duetBtn)
-        // 说明两行:昵称(随机代号,广播内容仅此+主题名)+ AP 隔离提示(老板拍板:设置里提示一句)
-        y -= 34
-        let lanNote = NSTextField(wrappingLabelWithString:
-            String(format: Language.t("settings.lan.note"), UserDefaults.standard.string(forKey: "kingfisher.lan.name") ?? "翠鸟-0000"))
-        lanNote.font = NSFont.systemFont(ofSize: 11)
-        lanNote.textColor = .secondaryLabelColor
-        lanNote.preferredMaxLayoutWidth = root.bounds.width - margin * 2
-        lanNote.lineBreakMode = .byCharWrapping
-        lanNote.frame = NSRect(x: margin, y: y - 14, width: root.bounds.width - margin * 2, height: 44)
-        root.addSubview(lanNote)
-
-        // ── 邻居名单管理(v1.7.20,老板令):在线+已允许/已拒绝(含离线)统一列出,
-        //    每行 状态+允许/拒绝/移除;此前 Mac 只有首次弹窗一次机会,事后无入口
-        if s.lanBirds {
-            y -= 30
-            let rosterTitle = label(Language.t("lan.manage"))
-            rosterTitle.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-            rosterTitle.sizeToFit()
-            rosterTitle.frame.origin = NSPoint(x: margin, y: y)
-            root.addSubview(rosterTitle)
-            let lan = LanBirds.shared
-            let online = Set(lan.onlineNames)
-            let rosterNames = Array(Set(lan.allowed + lan.denied + lan.onlineNames)).sorted()
-            lanRosterNames = rosterNames   // 行按钮 tag → 名字(重建即重灌)
-            let roster = rosterNames.prefix(8)
-            if roster.isEmpty {
-                y -= 20
-                let noneL = label(Language.t("lan.none"))
-                noneL.font = NSFont.systemFont(ofSize: 11)
-                noneL.textColor = .secondaryLabelColor
-                noneL.sizeToFit()
-                noneL.frame.origin = NSPoint(x: margin, y: y)
-                root.addSubview(noneL)
-            }
-            for (nameIdx, name) in roster.enumerated() {
-                y -= 24
-                let iA = lan.allowed.contains(name), iD = lan.denied.contains(name), iB = lan.inbound.contains(name)
-                let state = iD ? Language.t("lan.stateDenied")
-                    : (iA && iB ? Language.t("lan.stateDual")
-                    : (iA ? Language.t("lan.stateHalf")
-                    : (iB ? Language.t("lan.stateInbound") : Language.t("lan.stateUnknown"))))
-                let rowL = label(name + (online.contains(name) ? "" : Language.t("lan.offline")) + " · " + state)
-                rowL.font = NSFont.systemFont(ofSize: 11)
-                rowL.sizeToFit()
-                rowL.frame.origin = NSPoint(x: margin, y: y)
-                root.addSubview(rowL)
-                var bx = root.bounds.width - margin
-                let mkBtn: (String, String) -> Void = { title, kind in
-                    let b = NSButton(title: title, target: self, action: #selector(self.lanRowAction(_:)))
-                    b.font = NSFont.systemFont(ofSize: 10)
-                    b.bezelStyle = .rounded
-                    b.identifier = NSUserInterfaceItemIdentifier(kind)
-                    b.tag = nameIdx   // NSButton 无 representedObject:索引进名单数组
-                    b.sizeToFit()
-                    b.frame.size.width += 10; b.frame.size.height = 18
-                    bx -= b.frame.width + 4
-                    b.frame.origin = NSPoint(x: bx, y: y - 1)
-                    root.addSubview(b)
-                }
-                if iA || iD { mkBtn(Language.t("lan.remove"), "remove") }   // 移除=清允许+解除拒绝
-                if !iA && !iD { mkBtn(Language.t("lan.allow"), "allow") }
-                if !iD { mkBtn(Language.t("lan.denyBtn"), "deny") } else { mkBtn(Language.t("lan.undeny"), "remove") }
-            }
-        }
-
-        // Y 轴滚动(几何全部钉常量,不从 contentView.bounds 取值——它实测返回过
-        // 640×560 的 2× 假值,前两轮滚动全毁在它手里):
-        // ①内容高度按真实布局收口;②frame 变高后平移全部子视图(坐标系不会自动重映射);
-        // ③只开纵向滚动,内容宽钉 320;④非 flipped document 默认显示底部,显式滚回顶部。
-        // v1.5.0:窗口高度自适应内容(天气区进设置窗后内容 500+,固定 308 会把新功能
-        // 藏在折叠线下);内容超过 760 才回落到滚动。
-        let baseH: CGFloat = 308
-        // +18 底部余量:原式内容超高时状态行底边恰好压在 documentView 的 y=0 上,
-        // 一点呼吸空间没有(截图实测:状态行「状态:天气…」贴底被裁)
-        let contentH = max((baseH - margin) - y + margin + 18, baseH)
-        let viewH = min(contentH, 760)
-        let grow = contentH - baseH
-        if grow != 0 { for sv in root.subviews { sv.frame.origin.y += grow } }
-        root.frame = NSRect(x: 0, y: 0, width: 320, height: contentH)
-        let scroll = NSScrollView()
-        scroll.frame = NSRect(x: 0, y: 0, width: 320, height: viewH)
-        scroll.hasVerticalScroller = viewH < contentH
-        scroll.hasHorizontalScroller = false
-        scroll.scrollerStyle = .overlay
-        scroll.drawsBackground = false
-        scroll.documentView = root
-        scroll.autoresizingMask = [.width, .height]
-        w.contentView = scroll
-        w.setContentSize(NSSize(width: 320, height: viewH))
-        if viewH < contentH { scroll.contentView.scroll(NSPoint(x: 0, y: max(0, contentH - viewH))) }   // 初始置顶
-        kfLog("settings 几何: root=\(Int(root.bounds.width))x\(Int(root.bounds.height)) view=320x\(Int(viewH)) 最后控件top=\(Int(y + grow))")
         window = w
-
-        // 监听外部变化(如菜单改了声音),同步控件(只装一次:重建窗口不复装)
+        let root = RiverView(frame: NSRect(x: 0, y: 0, width: width, height: h))
+        root.fill = R.cream
+        w.contentView = root
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 192, width: width, height: h-192))
+        scroll.drawsBackground = false
+        scroll.scrollerKnobStyle = .dark
+        scroll.scrollerStyle = .overlay
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+        root.addSubview(scroll)
+        self.scroll = scroll
+        drawPage()
         if !observersInstalled {
-            observersInstalled = true
             NotificationCenter.default.addObserver(self, selector: #selector(externalChange(_:)),
                                                    name: Settings.didChangeNotification, object: nil)
-            // 天气快照/状态更新 → 刷新状态行(状态可见)
             NotificationCenter.default.addObserver(self, selector: #selector(weatherStatusChanged),
                                                    name: WeatherService.didUpdate, object: nil)
+            observersInstalled = true
+        }
+    }
+
+    private func drawPage() {
+        guard let root = window?.contentView as? RiverView, let scroll else { return }
+        for item in root.subviews where item !== scroll { item.removeFromSuperview() }
+        let labels = [R.text("日常", "Daily life"), R.text("天气", "Weather"), R.text("邻居", "Neighbors")]
+        let titles = [R.text("小毛团的日常", "A day with Fei"),
+                      R.text("河边的天气", "Weather by the river"),
+                      R.text("附近的翠鸟", "Nearby kingfishers")]
+        let detail = [R.text("想让它更爱动，还是安静一点？", "Set the pace and listen to Fei."),
+                      R.text("晴天晒肚皮，雨天躲进树荫里。", "Basking in the sun or hiding from rain."),
+                      R.text("一起对唱、串门，偶尔送条鱼。", "Sing, visit and share a fish.")]
+        let image = ["idle_1", "sun_4", "idle_6"][page]
+        root.addSubview(RiverHeader(width: width, height: 137, bird: image, title: titles[page], detail: detail[page],
+                                    caption: Language.t("settings.title"), pair: page == 2))
+        let tabs = root.box(NSRect(x: 22, y: 146, width: width - 44, height: 38), R.color(0xE9F0E6), radius: 13, stroke: nil)
+        for (i, title) in labels.enumerated() {
+            let itemWidth = (tabs.bounds.width-6)/3
+            let button = PanelButton(title, frame: NSRect(x: 3+CGFloat(i)*itemWidth, y: 3, width: itemWidth, height: 32),
+                                     style: page == i ? .selectedTab : .tab, target: self, action: #selector(selectPage(_:)))
+            button.tag = i
+            button.setAccessibilityValue(i == page)
+            tabs.addSubview(button)
+        }
+        let doc = RiverView(frame: NSRect(x: 0, y: 0, width: width, height: 346))
+        doc.fill = R.cream
+        switch page {
+        case 1: weatherPage(doc)
+        case 2: neighborsPage(doc)
+        default: everydayPage(doc)
+        }
+        scroll.hasVerticalScroller = doc.frame.height > scroll.frame.height
+        scroll.documentView = doc
+        scroll.contentView.scroll(to: .zero)
+        scroll.reflectScrolledClipView(scroll.contentView)
+        window?.recalculateKeyViewLoop()
+    }
+
+    @objc private func selectPage(_ b: NSButton) {
+        guard b.tag != page else { return }
+        guard window?.makeFirstResponder(nil) != false else { return }
+        testingID = nil
+        page = b.tag
+        drawPage()
+    }
+
+    private func toggle(_ root: RiverView, y: CGFloat, title: String, body: String,
+                        on: Bool, action: Selector, reserve: CGFloat = 0) -> PanelButton {
+        let w = root.bounds.width
+        R.label(title, in: root, rect: NSRect(x: 18, y: y+12, width: w-105-reserve, height: 21), size: 14, weight: .semibold)
+        R.label(body, in: root, rect: NSRect(x: 18, y: y+35, width: w-95-reserve, height: 21), size: 12, color: R.muted)
+        let b = PanelButton(title, frame: NSRect(x: w-60, y: y+20, width: 41, height: 24),
+                            style: .toggle, target: self, action: action)
+        b.state = on ? .on : .off
+        b.setAccessibilityHelp(body)
+        root.addSubview(b)
+        return b
+    }
+
+    private func everydayPage(_ doc: RiverView) {
+        let s = Settings.shared
+        let body = doc.box(NSRect(x: 22, y: 4, width: width-44, height: 151))
+        for i in 0...1 {
+            let y = CGFloat(i)*74+2
+            let title = Language.t(i == 0 ? "settings.activity" : "settings.speed")
+            let value = i == 0 ? activityText(s.activity) : speedText(s.speed)
+            R.label(title, in: body, rect: NSRect(x: 18, y: y+12, width: 278, height: 21), size: 14, weight: .semibold)
+            let label = R.label(value, in: body, rect: NSRect(x: 270, y: y+13, width: 186, height: 20),
+                                size: 13, weight: .semibold, color: R.moss, align: .right)
+            let slider = NSSlider(frame: NSRect(x: 16, y: y+34, width: width-76, height: 27))
+            slider.cell = RiverSliderCell()
+            slider.minValue = i==0 ? 0 : 0.5
+            slider.maxValue = i==0 ? 1 : 1.5
+            slider.doubleValue = i==0 ? s.activity : s.speed
+            slider.isContinuous = true
+            slider.setAccessibilityLabel(title)
+            slider.target = self
+            slider.action = i == 0 ? #selector(activityChanged(_:)) : #selector(speedChanged(_:))
+            body.addSubview(slider)
+            if i == 0 {
+                activitySlider = slider
+                activityLabel = label
+            } else {
+                speedSlider = slider
+                speedLabel = label
+            }
+        }
+        body.divider(18, 75, 440)
+        let switches = doc.box(NSRect(x: 22, y: 166, width: width-44, height: 133))
+        soundButton = toggle(switches, y: 1, title: R.text("鸣叫和动作音效", "Chirps and sounds"),
+                             body: R.text("听听鸟鸣、拍翅和水花声。", "Chirps, wingbeats and splashes."),
+                             on: s.soundOn, action: #selector(soundToggled(_:)), reserve: 97)
+        let preview = PanelButton(R.text("试听", "Preview"), frame: NSRect(x: 323, y: 18, width: 78, height: 30),
+                                  style: .secondary, target: self, action: #selector(testSound))
+        preview.toolTip = R.text("开启声音，听一声鸟鸣", "Enable sound and play a chirp")
+        switches.addSubview(preview)
+        switches.divider(18, 66, 440)
+        peckButton = toggle(switches, y: 67, title: R.text("主动啄屏幕", "Peck the screen"),
+                            body: R.text("关掉后，仍能从菜单叫它啄一下。", "You can still ask Fei to peck from the menu."),
+                            on: s.peckScreen, action: #selector(peckToggled(_:)))
+        footer(doc, R.text("更改会自动保存", "Changes are saved automatically."), y: 312)
+    }
+
+    private func field(_ view: RiverView, y: CGFloat, key: String, title: String,
+                       value: String, placeholder: String, secure: Bool = false) {
+        R.label(title, in: view, rect: NSRect(x: 18, y: y+7, width: 120, height: 22), weight: .medium)
+        let box = view.box(NSRect(x: 145, y: y, width: secure ? 227 : 311, height: 32),
+                           .white, radius: 8, stroke: R.reed)
+        let f = secure ? NSSecureTextField() : NSTextField()
+        f.frame = NSRect(x: 9, y: 7, width: box.frame.width-18, height: 20)
+        f.isBezeled = false
+        f.drawsBackground = false
+        f.font = R.type(13)
+        f.textColor = R.ink
+        f.stringValue = value
+        f.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [
+            .font: R.type(13), .foregroundColor: R.muted
+        ])
+        f.delegate = self
+        f.formatter = NoNewlineFormatter()
+        f.usesSingleLineMode = true
+        f.cell?.truncatesLastVisibleLine = true
+        f.identifier = NSUserInterfaceItemIdentifier(key)
+        f.setAccessibilityLabel(title)
+        box.addSubview(f)
+    }
+
+    private func weatherPage(_ doc: RiverView) {
+        let s = Settings.shared
+        let q = s.weatherProvider == "qweather"
+        let optionsHeight: CGFloat = q ? 192 : 103
+        let group = doc.box(NSRect(x: 22, y: 4, width: 476, height: 67))
+        weatherButton = toggle(group, y: 1, title: Language.t("settings.weather.enable"),
+                               body: R.text("开启后，每 30 分钟向所选天气源查询一次。", "Check the selected provider every 30 minutes."),
+                               on: s.weatherEnabled, action: #selector(weatherToggled(_:)))
+        let options = doc.box(NSRect(x: 22, y: 82, width: 476, height: optionsHeight))
+        field(options, y: 13, key: "wx.city", title: Language.t("settings.weather.city"),
+              value: s.weatherCity, placeholder: R.text("北京", "Beijing"))
+        let title = Language.t("settings.weather.provider")
+        R.label(title, in: options, rect: NSRect(x: 18, y: 63, width: 120, height: 22), weight: .medium)
+        let tabs = options.box(NSRect(x: 145, y: 56, width: 311, height: 33), R.color(0xE9F0E6), radius: 10, stroke: nil)
+        for (i, text) in ["Open-Meteo", R.text("和风天气", "QWeather")].enumerated() {
+            let b = PanelButton(text, frame: NSRect(x: 3 + CGFloat(i)*153, y: 3, width: 152, height: 27),
+                                style: q == (i == 1) ? .selectedTab : .tab,
+                                target: self, action: #selector(weatherProviderChanged(_:)))
+            b.setAccessibilityValue(q == (i == 1))
+            b.tag = i
+            tabs.addSubview(b)
+        }
+        if q {
+            field(options, y: 101, key: "wx.key", title: Language.t("settings.weather.key"),
+                  value: s.weatherKey, placeholder: "API Key", secure: true)
+            let test = PanelButton(Language.t("settings.weather.testKey"),
+                                   frame: NSRect(x: 381, y: 101, width: 75, height: 32),
+                                   style: .secondary, target: self, action: #selector(testApiKey(_:)))
+            test.isEnabled = PetRun.canUseServices
+            options.addSubview(test)
+            field(options, y: 145, key: "wx.host", title: Language.t("settings.weather.host"),
+                  value: s.weatherHost, placeholder: "devapi.qweather.com")
+        }
+        let top = 92 + optionsHeight
+        let statusBox = doc.box(NSRect(x: 22, y: top, width: 476, height: 48), R.mint, radius: 11, stroke: nil)
+        let status = R.label(weatherStatusText(), in: statusBox, rect: NSRect(x: 13, y: 8, width: 450, height: 34),
+                             size: 12, weight: .medium, color: R.moss, wrap: true)
+        status.toolTip = status.stringValue
+        weatherStatusLabel = status
+        footer(doc, R.text("用城市或区县的简称，例如北京或顺义。留空会使用北京。", "Use a short city name. Empty fields default to Beijing."), y: top+59)
+        doc.frame.size.height = max(346, top+94)
+    }
+
+    private func footer(_ doc: NSView, _ text: String, y: CGFloat) {
+        R.label(text, in: doc, rect: NSRect(x: 22, y: y, width: width-44, height: 22),
+                size: 12, color: R.muted, align: .center)
+    }
+
+    private func neighborsPage(_ doc: RiverView) {
+        let s = Settings.shared
+        let group = doc.box(NSRect(x: 22, y: 4, width: 476, height: 133))
+        lanButton = toggle(group, y: 1, title: R.text("发现附近的翠鸟", "Discover nearby birds"),
+                           body: R.text("在同一局域网内串门、送鱼。", "Visit and send fish on your local network."),
+                           on: s.lanBirds, action: #selector(lanToggled(_:)))
+        group.divider(18, 66, 440)
+        duetButton = toggle(group, y: 67, title: R.text("参与对唱", "Sing duets"),
+                            body: R.text("听到邻居唱歌时应和一声。", "Respond when a neighbor starts singing."),
+                            on: s.lanDuet, action: #selector(duetToggled(_:)))
+        duetButton?.isEnabled = s.lanBirds
+        let nickname = PetRun.defaults.string(forKey: "kingfisher.lan.name") ?? R.text("开启后生成", "assigned on first use")
+        let idBox = doc.box(NSRect(x: 22, y: 149, width: 476, height: 94), R.mint, radius: 13, stroke: nil)
+        R.label(R.text("我的代号  ·  ", "My name  ·  ") + nickname, in: idBox,
+                rect: NSRect(x: 17, y: 13, width: 442, height: 21), size: 14, weight: .semibold, color: R.moss)
+        let notice = R.text("开启后会在局域网广播代号和外观。请连接同一路由器并关闭客户端隔离。公司或公共网络可能无法发现邻居。",
+                            "When enabled, Fei shares its nickname and appearance on the local network. Both devices need the same router without client isolation.")
+        R.label(notice, in: idBox, rect: NSRect(x: 17, y: 37, width: 442, height: 54), size: 12, color: R.muted, wrap: true)
+        if !s.lanBirds {
+            footer(doc, R.text("局域网发现已关闭", "Local discovery is off."), y: 270)
+            return
+        }
+        let lan = LanBirds.shared
+        let online = Set(lan.onlineNames)
+        lanRosterNames = Array(Set(lan.allowed + lan.denied + lan.onlineNames)).sorted()
+        R.label(Language.t("lan.manage"), in: doc, rect: NSRect(x: 24, y: 258, width: 400, height: 21),
+                size: 14, weight: .semibold)
+        if lanRosterNames.isEmpty {
+            footer(doc, R.text("还没有发现邻居", "No neighbors found yet."), y: 297)
+            return
+        }
+        var y: CGFloat = 284
+        for (i, name) in lanRosterNames.enumerated() {
+            let row = doc.box(NSRect(x: 22, y: y, width: 476, height: 59), radius: 10)
+            let allowed = lan.allowed.contains(name)
+            let denied = lan.denied.contains(name)
+            let inbound = lan.inbound.contains(name)
+            let state = denied ? R.text("已拒绝", "Blocked") : allowed && inbound ? R.text("双向配对", "Paired")
+                : allowed ? R.text("等待对方确认", "Waiting for confirmation")
+                : inbound ? R.text("对方已确认", "Neighbor approved") : R.text("未配对", "Unpaired")
+            let label = R.label(name, in: row, rect: NSRect(x: 16, y: 8, width: 260, height: 20),
+                                size: 13, weight: .semibold)
+            label.toolTip = name
+            let caption = (online.contains(name) ? R.text("在线", "Online") : R.text("离线", "Offline")) + "  ·  " + state
+            R.label(caption, in: row, rect: NSRect(x: 16, y: 30, width: 260, height: 18), size: 12, color: R.muted)
+            let actions = denied ? [("lan.undeny", "remove")] : allowed ? [("lan.denyBtn", "deny"), ("lan.remove", "remove")]
+                : [("lan.denyBtn", "deny"), ("lan.allow", "allow")]
+            for (slot, action) in actions.reversed().enumerated() {
+                let button = PanelButton(Language.t(action.0), frame: NSRect(x: 378 - CGFloat(slot)*91, y: 14, width: 85, height: 31),
+                                         style: action.1 == "allow" ? .primary : .secondary,
+                                         target: self, action: #selector(lanRowAction(_:)))
+                button.tag = i
+                button.identifier = NSUserInterfaceItemIdentifier(action.1)
+                row.addSubview(button)
+            }
+            y += 66
+        }
+        doc.frame.size.height = y+12
+    }
+
+    func neighborsChanged() {
+        guard page == 2, window?.isVisible == true else { return }
+        let oldY = scroll?.contentView.bounds.minY ?? 0
+        drawPage()
+        if let scroll, let doc = scroll.documentView {
+            let maxY = max(0, doc.frame.height - scroll.contentView.bounds.height)
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: min(oldY, maxY)))
+            scroll.reflectScrolledClipView(scroll.contentView)
         }
     }
 
@@ -560,7 +495,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         guard let tf = obj.object as? NSTextField else { return }
         let s = Settings.shared
         switch tf.identifier?.rawValue {
-        case "wx.city": s.weatherCity = tf.stringValue.trimmingCharacters(in: .whitespaces)
+        case "wx.city":
+            s.weatherCity = tf.stringValue.trimmingCharacters(in: .whitespaces)
+            tf.stringValue = s.weatherCity
         case "wx.key", "wx.host":
             // 粘贴净化:Key/Host 不含任何空白——从控制台复制常带尾部换行(输入框
             // 显示"换行"、请求带脏字符=测试不通的根因);Host 再剥协议前缀
@@ -568,24 +505,37 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
                 .replacingOccurrences(of: "https://", with: "")
                 .replacingOccurrences(of: "http://", with: "")
             if cleaned != tf.stringValue {
-                let sel = tf.currentEditor()?.selectedRange ?? NSRange(location: cleaned.count, length: 0)
                 tf.stringValue = cleaned
-                tf.currentEditor()?.selectedRange = sel
             }
-            if tf.identifier?.rawValue == "wx.key" { s.weatherKey = cleaned } else { s.weatherHost = cleaned }
+            let changed: Bool
+            if tf.identifier?.rawValue == "wx.key" {
+                changed = s.weatherKey != cleaned
+                s.weatherKey = cleaned
+            } else {
+                changed = s.weatherHost != cleaned
+                s.weatherHost = cleaned
+            }
+            if changed {
+                testingID = nil
+                weatherStatusChanged()
+            }
         default: break
         }
     }
 
     @objc private func weatherStatusChanged() {
         weatherStatusLabel?.stringValue = weatherStatusText()
+        weatherStatusLabel?.toolTip = weatherStatusLabel?.stringValue
     }
 
     private func weatherStatusText() -> String {
         switch WeatherService.shared.status {
         case .off: return String(format: Language.t("settings.weather.status"),
                                  Language.t("settings.weather.status.off"))
-        case .ok: return String(format: Language.t("settings.weather.status"),
+        case .ok:
+            if WeatherService.shared.now == nil { return R.text("正在查询天气…", "Checking weather…") }
+            if let summary = WeatherService.shared.statusMenuItem?.title, !summary.isEmpty { return summary }
+            return String(format: Language.t("settings.weather.status"),
                                 Language.t("settings.weather.status.ok"))
         case .unavailable:
             // 状态可见:带上真实原因(IP 定位失败?Key?网络?),不再让老板猜
@@ -596,10 +546,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     }
 
     // MARK: - 控件回调
-    @objc private func themeChanged(_ s: NSPopUpButton) {
-        if let id = s.selectedItem?.representedObject as? String {
-            Settings.shared.theme = id
-        }
+    @objc private func testSound() {
+        if !Settings.shared.soundOn { Settings.shared.soundOn = true }
+        else { SpriteLibrary.shared.previewSound() }
+    }
+    private func speedText(_ x: Double) -> String {
+        String(format: "%.2f×", x)
     }
     @objc private func activityChanged(_ s: NSSlider) {
         Settings.shared.activity = Double(s.doubleValue)
@@ -607,7 +559,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     }
     @objc private func speedChanged(_ s: NSSlider) {
         Settings.shared.speed = Double(s.doubleValue)
-        speedLabel?.stringValue = String(format: "%.1f×", Settings.shared.speed)
+        speedLabel?.stringValue = speedText(Settings.shared.speed)
     }
     @objc private func soundToggled(_ b: NSButton) {
         Settings.shared.soundOn = (b.state == .on)
@@ -620,15 +572,27 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     }
     /// 测试和风 Key:geo 查北京,200+有 location=有效(状态行给结论)
     @objc private func testApiKey(_ b: NSButton) {
+        guard PetRun.canUseServices, window?.makeFirstResponder(nil) != false else { return }
         let s = Settings.shared
         let key = s.weatherKey.filter { !$0.isWhitespace }
-        let host = WeatherService.sanitizedHost(s.weatherHost.isEmpty ? "devapi.qweather.com" : s.weatherHost) ?? "devapi.qweather.com"
+        guard !key.isEmpty else {
+            weatherStatusLabel?.stringValue = R.text("请先填写和风天气的 API Key。", "Enter your QWeather API key first.")
+            return
+        }
+        let savedHost = s.weatherHost
+        guard let host = WeatherService.sanitizedHost(savedHost.isEmpty ? "devapi.qweather.com" : savedHost) else {
+            weatherStatusLabel?.stringValue = R.text("请检查和风天气控制台分配的 API Host。", "Check the API host in your QWeather console.")
+            return
+        }
+        let id = UUID()
+        testingID = id
         weatherStatusLabel?.stringValue = Language.t("settings.weather.testing")
         // 协议自适应:新版专属 Host(*.qweatherapi.com)=X-QW-Api-Key Header + /geo/v2;
         // 老版(devapi 等)=query key + /v2(老板实测:新 Key 走老协议必 404/401)
         let isNew = host.lowercased().hasSuffix(".qweatherapi.com")
         let path = isNew ? "/geo/v2/city/lookup" : "/v2/city/lookup"
-        guard var comp = URLComponents(string: "https://\(host)\(path)") else { return }
+        let lookupHost = isNew ? host : "geoapi.qweather.com"
+        guard var comp = URLComponents(string: "https://\(lookupHost)\(path)") else { return }
         comp.queryItems = [URLQueryItem(name: "location", value: "beijing"), URLQueryItem(name: "number", value: "1")]
         if !isNew { comp.queryItems?.append(URLQueryItem(name: "key", value: key)) }
         guard let url = comp.url else { return }
@@ -642,13 +606,18 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
             var ok = false
             var code = ""
             if let d = data, let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
-                code = obj["code"] as? String ?? ""
-                ok = (200..<300).contains(http) && (obj["location"] as? [[String: Any]])?.isEmpty == false
+                code = obj["code"].map { String(describing: $0) } ?? ""
+                ok = code == "200" && (200..<300).contains(http) && (obj["location"] as? [[String: Any]])?.isEmpty == false
             }
             DispatchQueue.main.async {
+                guard self?.testingID == id, s.weatherProvider == "qweather",
+                      s.weatherHost == savedHost, s.weatherKey.filter({ !$0.isWhitespace }) == key else { return }
+                self?.testingID = nil
                 self?.weatherStatusLabel?.stringValue = ok
-                    ? String(format: Language.t("settings.weather.keyOK"), host)
+                    ? String(format: Language.t("settings.weather.keyOK"), http, host)
+                    : http < 0 ? Language.t("settings.weather.noResponse")
                     : String(format: Language.t("settings.weather.keyBad"), http, code)
+                self?.weatherStatusLabel?.toolTip = self?.weatherStatusLabel?.stringValue
                 if ok {
                     // 测试通过 → 立刻联动天气服务重刷(老板实锤:测试通了菜单还挂
                     // 「不可用」——测试按钮此前不触发服务,状态要等下个 30 分钟周期)
@@ -664,10 +633,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
 
     @objc private func lanToggled(_ b: NSButton) {
         Settings.shared.lanBirds = (b.state == .on)
-        // 开关变化 → 名单区显隐,重建窗口换布局(weatherProviderChanged 同款)
-        closeWindow()
-        self.window = nil
-        show()
+        drawPage()
     }
 
     /// 名单行动作:允许/拒绝/移除(移除=清允许+解除拒绝;双向通知对端由 LanBirds 发 PAIR/UNPAIR)
@@ -680,17 +646,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         case "deny": lan.denyPeer(name)
         default: lan.removePeer(name)
         }
-        closeWindow()   // 重建刷新名单显示
-        self.window = nil
-        show()
+        neighborsChanged()
     }
-    @objc private func weatherProviderChanged(_ p: NSPopUpButton) {
-        guard let id = p.selectedItem?.representedObject as? String else { return }
-        Settings.shared.weatherProvider = id
-        // 换源要增删 Key/Host 行:关掉按新布局重建(内容少,重建最稳)
-        closeWindow()
-        self.window = nil
-        show()
+    @objc private func weatherProviderChanged(_ b: NSButton) {
+        guard window?.makeFirstResponder(nil) != false else { return }
+        let value = b.tag == 1 ? "qweather" : "open-meteo"
+        guard Settings.shared.weatherProvider != value else { return }
+        testingID = nil
+        Settings.shared.weatherProvider = value
+        drawPage()
     }
 
     /// 外部改了设置:同步本窗口控件(避免 UI 与状态不同步)
@@ -708,47 +672,20 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
             weatherStatusLabel?.stringValue = weatherStatusText()
         case "kingfisher.settings.speed":
             speedSlider?.doubleValue = Double(s.speed)
-            speedLabel?.stringValue = String(format: "%.1f×", s.speed)
+            speedLabel?.stringValue = speedText(s.speed)
         case "kingfisher.settings.soundOn":
             soundButton?.state = s.soundOn ? .on : .off
-        case "kingfisher.settings.theme":
-            // 选中匹配项
-            for item in themePopup?.itemArray ?? [] {
-                if (item.representedObject as? String) == s.theme {
-                    themePopup?.select(item)
-                    break
-                }
-            }
+        case "kingfisher.settings.lanDuet":
+            duetButton?.state = s.lanDuet ? .on : .off
+        case "kingfisher.settings.lanBirds":
+            lanButton?.state = s.lanBirds ? .on : .off
         default: break
         }
     }
-
-    // MARK: - 辅助
-    private func label(_ text: String) -> NSTextField {
-        let f = NSTextField(labelWithString: text)
-        f.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-        f.textColor = .labelColor
-        return f
-    }
-    private func place(_ view: NSTextField, _ inView: NSView, top y: inout CGFloat, margin: CGFloat) {
-        view.sizeToFit()
-        var f = view.frame
-        f.origin = NSPoint(x: margin, y: y - f.height)
-        view.frame = f
-        inView.addSubview(view)
-        y -= f.height
-    }
-    private func separator(_ inView: NSView, top y: CGFloat, margin: CGFloat) -> CGFloat {
-        let line = NSBox(frame: NSRect(x: margin, y: y - 10, width: inView.bounds.width - margin * 2, height: 1))
-        line.boxType = .separator
-        line.autoresizingMask = [.width]
-        inView.addSubview(line)
-        return y - 10
-    }
     private func activityText(_ a: Double) -> String {
-        if a < 0.34 { return Language.t("settings.activity.low") }
-        if a > 0.66 { return Language.t("settings.activity.high") }
-        return Language.t("settings.activity.mid")
+        if a < 0.34 { return R.text("安静", "Quiet") }
+        if a > 0.66 { return R.text("活泼", "Lively") }
+        return R.text("适中", "Balanced")
     }
 
     deinit { NotificationCenter.default.removeObserver(self) }

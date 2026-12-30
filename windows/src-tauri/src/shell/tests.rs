@@ -135,6 +135,35 @@ fn saved_position_is_restored_only_when_feet_are_near_the_ground() {
 }
 
 #[test]
+fn a_late_legacy_position_is_applied_once_and_cannot_steal_an_interaction() {
+    let mut early = shell(fake());
+    early.launch(None);
+    run(&mut early, 240);
+    early.handle(Msg::PositionRestore((900, 890)));
+    early.handle(Msg::PositionRestore((500, 890)));
+    run(&mut early, 1360);
+    assert_eq!(early.platform().poses.last(), Some(&(900, 906)), "启动后的定时保存不能把旧档落点覆盖为默认坐标");
+
+    let mut late = hatched();
+    late.handle(Msg::PositionRestore((810, 906)));
+    assert_eq!(late.platform().moves(), vec![(810, 906)]);
+    for pos in [(5000, 906), (40, 200)] {
+        let mut s = hatched();
+        s.handle(Msg::PositionRestore(pos));
+        assert!(s.platform().moves().is_empty(), "非法旧落点 {pos:?} 不恢复");
+    }
+    let mut held = hatched();
+    held.platform().down = true;
+    held.handle(Msg::PositionRestore((800, 906)));
+    assert!(held.platform().moves().is_empty());
+    let mut touched = hatched();
+    ev(&mut touched, Event::Click);
+    run(&mut touched, 1600);
+    touched.handle(Msg::PositionRestore((800, 906)));
+    assert!(touched.platform().moves().is_empty());
+}
+
+#[test]
 fn click_chirps_blushes_and_persists_growth() {
     let mut s = hatched();
     ev(&mut s, Event::Click);
@@ -143,6 +172,87 @@ fn click_chirps_blushes_and_persists_growth() {
     assert_eq!(f.growths.last().unwrap().intimacy, 1);
     assert!(f.tray.last().unwrap().1.as_deref().unwrap_or("").contains("1/100"), "{:?}", f.tray);
     assert!(f.has("emit mute null") == false, "点击不该碰静音");
+}
+
+/// 老版本(v1.7.29)养过的鸟:80 分、孵化 3 次、今天已得 12 分(假桌面的"今天"是 2026-12-24)
+fn old_bird() -> prefs::Growth {
+    prefs::Growth { intimacy: 80, hatch_count: 3, last_feed_ms: None, last_pet_ms: None, day: 20_811, day_gain: 12 }
+}
+
+// ───────── 升级:老版本的 localStorage 迁进成长状态 ─────────
+
+#[test]
+fn growth_migrated_after_the_shell_started_reaches_the_running_brain() {
+    // 壳线程比迁移先起来:它从磁盘读到的是迁移前的空值(上面那条测试里首击 +1 就是从 0 起算的)
+    let mut s = hatched();
+    assert_eq!((s.growth().intimacy, s.growth().hatch_count), (0, 0));
+    let old = old_bird();
+    s.handle(Msg::GrowthRestore(old.clone()));
+    // 脑与壳里的副本整份都是老鸟的了;不等下一次互动就落盘,托盘状态行跟上
+    assert_eq!(*s.brain().growth(), growth_state(&old));
+    assert_eq!(s.growth(), &old);
+    assert_eq!(s.platform().growths.last(), Some(&old));
+    let title = s.platform().tray.last().and_then(|(_, t)| t.clone()).unwrap_or_default();
+    assert!(title.contains("80/100") && title.contains("已孵化×3"), "{title}");
+    // 首击:81 分、孵化仍是 3 次、每日获取量接着老鸟的账记;落盘的是 81,不是 1
+    ev(&mut s, Event::Click);
+    assert_eq!((s.growth().intimacy, s.growth().hatch_count, s.growth().day_gain), (81, 3, 13));
+    assert_eq!((s.brain().growth().intimacy, s.brain().growth().hatch_count), (81, 3));
+    assert_eq!(s.platform().growths.last().unwrap().intimacy, 81);
+}
+
+#[test]
+fn growth_migrated_before_the_shell_started_is_not_disturbed_by_the_late_restore() {
+    // 迁移比壳先落盘:壳从磁盘读到的已经是老鸟;迁移随后补发的那条消息只是把同一份再灌一遍
+    let old = old_bird();
+    let mut s = Shell::new(fake(), Brain::new(7), Some(solid_masks()), Settings::default(), old.clone());
+    s.launch(None);
+    run(&mut s, 1600);
+    assert_eq!(*s.brain().growth(), growth_state(&old));
+    s.handle(Msg::GrowthRestore(old.clone()));
+    assert_eq!(*s.brain().growth(), growth_state(&old));
+    assert_eq!(s.growth(), &old);
+    ev(&mut s, Event::Click);
+    assert_eq!((s.growth().intimacy, s.growth().hatch_count), (81, 3));
+}
+
+#[test]
+fn a_state_reload_after_the_migration_does_not_roll_growth_back() {
+    let mut s = hatched();
+    s.handle(Msg::GrowthRestore(old_bird()));
+    ev(&mut s, Event::Click);
+    assert_eq!(s.growth().intimacy, 81);
+    // 之后改设置 / 换主题(on_state_reloaded 只送这两样,成长不走那条):再点是接着 81 往前,
+    // 不是退回老鸟的 80 再 +1
+    s.handle(Msg::Theme("ink".into()));
+    s.handle(Msg::Settings(Settings { theme: "ink".into(), speed: 1.5, ..Settings::default() }));
+    s.platform().wall.0 += 61_000;   // 过了点击冷却
+    ev(&mut s, Event::Click);
+    assert_eq!((s.growth().intimacy, s.growth().hatch_count, s.growth().day_gain), (82, 3, 14));
+}
+
+#[test]
+fn migrated_cooldowns_and_daily_cap_still_bind_the_brain() {
+    // 冷却原样迁来:老鸟一分钟内刚被点过,首击只害羞不计分;过了一分钟再点才计
+    let mut s = hatched();
+    let now = s.platform().wall.0;
+    let old = prefs::Growth { last_pet_ms: Some(now - 600), ..old_bird() };
+    s.handle(Msg::GrowthRestore(old.clone()));
+    ev(&mut s, Event::Click);
+    assert_eq!((s.growth().intimacy, s.growth().hatch_count, s.growth().day_gain), (80, 3, 12));
+    s.platform().wall.0 += 61_000;
+    ev(&mut s, Event::Click);
+    assert_eq!((s.growth().intimacy, s.growth().day_gain), (81, 13));
+    // 每日上限原样迁来:今天的 30 分已经拿满,首击不计分;到了第二天从头记
+    let mut s = hatched();
+    let old = prefs::Growth { day_gain: 30, ..old_bird() };
+    s.handle(Msg::GrowthRestore(old.clone()));
+    ev(&mut s, Event::Click);
+    assert_eq!((s.growth().intimacy, s.growth().day, s.growth().day_gain), (80, 20_811, 30));
+    s.platform().wall.0 += 61_000;
+    s.platform().wall = (s.platform().wall.0 + 86_400_000, s.platform().wall.1);
+    ev(&mut s, Event::Click);
+    assert_eq!((s.growth().intimacy, s.growth().day, s.growth().day_gain), (81, 20_812, 1));
 }
 
 #[test]
@@ -159,7 +269,7 @@ fn hide_falls_off_screen_then_hides_the_window_and_stops_ticking() {
     assert!(!f.has("main 0"), "先给合成器两帧时间画蛋,不立刻藏");
     run(&mut s, 200);
     let f = s.platform();
-    assert!(f.has(r#"emit anim "egg""#), "隐藏前最后一帧换成蛋");
+    assert!(f.has("emit pre-hide null"), "隐藏前换成静态蛋，不重播破壳声");
     assert!(f.has("main 0") && f.has(r#"emit shadow {"show":false}"#));
     assert_eq!(s.next_tick(), Tick::Stop, "隐藏的鸟一个定时器都不留");
     // 再显示:瞬移回右下角、破壳
@@ -183,7 +293,7 @@ fn moves_follow_one_continuous_path_and_switch_to_60hz() {
     assert_eq!(m[0], (1730, 906), "从当前位置起步");
     assert_eq!(*m.last().unwrap(), (420, 308), "终点 = 光标下方、屏高 45% 处(事实要在事件到来时现取)");
     // 起飞前树枝先到落点
-    assert!(f.has(r#""show":true,"theme":"flat","x":500.0,"y":442.0}"#), "{:?}", f.calls);
+    assert!(f.has(r#""show":true,"theme":"fluff","x":500.0,"y":442.0}"#), "{:?}", f.calls);
     // 停稳 1 秒后记住位置
     run(&mut s, 1200);
     let f = s.platform();
@@ -224,6 +334,59 @@ fn press_and_release_without_moving_is_a_click() {
 }
 
 #[test]
+fn waking_accepts_a_new_body_click_after_a_scale_change() {
+    for system_sleep in [false, true] {
+        let mut s = hatched();
+        s.set_masks(masks::get("fluff"));
+        s.platform().facts.scale = 3.0;
+        ev(&mut s, Event::UserAway { system_sleep });
+        let (x, y) = s.platform().facts.origin;
+        s.platform().facts.scale = 2.0;
+        s.platform().facts.cursor = (x + 160.0, y + 200.0);
+        s.platform().down = true;
+        ev(&mut s, Event::UserBack);
+        run(&mut s, 80);
+        s.platform().down = false;
+        run(&mut s, 48);
+        assert!(s.brain().is_waking(), "解锁前按住的鼠标不能触发点击");
+        assert!(!s.click_through());
+        assert!(!s.platform().has("log input:"));
+        s.platform().down = true;
+        run(&mut s, 96);
+        s.platform().down = false;
+        run(&mut s, 48);
+        assert_eq!(s.brain().anim(), Anim::Happy);
+        assert_eq!(s.growth().intimacy, 1);
+        assert!(!s.brain().is_user_sleeping());
+        assert_eq!(s.platform().count_of("log input: click"), 1);
+    }
+}
+
+#[test]
+fn pointer_remains_blocked_while_away_hidden_or_in_dnd() {
+    for event in [
+        Event::UserAway { system_sleep: false },
+        Event::UserAway { system_sleep: true },
+        Event::Dnd { on: true, active: true },
+        Event::Menu(MenuAction::ToggleVisibility),
+    ] {
+        let mut s = hatched();
+        ev(&mut s, event);
+        run(&mut s, 1600);
+        let (x, y) = s.platform().facts.origin;
+        s.platform().facts.cursor = (x + 80.0, y + 100.0);
+        for down in [true, false] {
+            s.platform().down = down;
+            s.refresh_facts();
+            s.poll_input();
+            assert!(s.click_through());
+        }
+        assert_eq!(s.growth().intimacy, 0);
+        assert!(!s.platform().has("log input:"));
+    }
+}
+
+#[test]
 fn drag_follows_the_cursor_is_clamped_to_the_work_area_and_snaps_on_release() {
     let mut s = hatched();
     // 把鸟挪到屏幕右缘,好试钳制
@@ -237,6 +400,8 @@ fn drag_follows_the_cursor_is_clamped_to_the_work_area_and_snaps_on_release() {
     s.platform().facts.cursor = (2140.0, 980.0);
     run(&mut s, 100);
     assert!(s.brain().is_dragging());
+    assert_eq!(s.platform().count_of("log input: drag-start"), 1);
+    assert!(!s.platform().has("log input: click"));
     assert_eq!(s.platform().moves().last(), Some(&(1760, 900)), "{:?}", s.platform().calls);
     assert_eq!(s.next_tick(), Tick::Fast, "拖拽中 60Hz");
     // 松手:脚离任务栏顶 6 点(70 点以内)→ 吸上去,脚精确踩在任务栏顶
@@ -256,6 +421,100 @@ fn drag_follows_the_cursor_is_clamped_to_the_work_area_and_snaps_on_release() {
     assert_eq!(s.platform().moves().last(), Some(&(0, 0)), "钳到工作区左上角");
     s.platform().down = false;
     run(&mut s, 200);
+}
+
+#[test]
+fn drag_switches_displays_without_losing_the_grab_point_or_the_destination_ground() {
+    let mut s = hatched();
+    let primary = s.platform().facts;
+    let left = PRect::new(-3840., 0., 3840., 2160.);
+    let left_work = PRect::new(-3840., 0., 3840., 2040.);
+    s.platform().displays = vec![(primary.monitor, primary.work, 1.), (left, left_work, 3.)];
+    s.platform().facts.origin = (900., 300.);
+    s.platform().facts.cursor = (980., 380.);
+    run(&mut s, 64);
+    s.platform().down = true;
+    run(&mut s, 48);
+    // 第一次移动直接进副屏，80 逻辑点的抓取偏移应放大为 240 物理像素。
+    s.platform().facts.cursor = (-620., 380.);
+    run(&mut s, 48);
+    assert_eq!(s.platform().facts.origin, (-860., 140.));
+    assert!(s.platform().has("resize 480"));
+    // 移动第二次，不能沿用原先的 80 物理像素偏移。
+    s.platform().facts.cursor = (-500., 500.);
+    run(&mut s, 48);
+    assert_eq!(s.platform().facts.origin, (-740., 260.));
+    s.platform().facts.cursor = (0., 500.);
+    run(&mut s, 48);
+    assert_eq!(s.platform().facts.origin, (0., 420.));
+    assert!(s.platform().has("resize 160"));
+    // 松手时指针跨回副屏右下方，按副屏任务栏和 DPI 吸附。
+    s.platform().facts.cursor = (-1., 2130.);
+    s.platform().down = false;
+    run(&mut s, 96);
+    assert!(!s.brain().is_dragging());
+    assert_eq!(s.platform().facts.origin, (-480., 1638.));
+    assert_eq!(s.platform().facts.monitor, left);
+    assert_eq!(s.brain().anim(), Anim::Idle);
+}
+
+#[test]
+fn unplug_transient_keeps_last_valid_screen_and_narrow_shadows_have_a_center() {
+    let mut s = hatched();
+    let old = s.platform().facts;
+    let empty = PRect::new(0., 0., 0., 0.);
+    s.platform().facts.monitor = empty;
+    s.platform().facts.work = empty;
+    ev(&mut s, Event::ScreenChanged);
+    run(&mut s, 100);
+    assert_eq!(s.facts.monitor, old.monitor);
+    assert_eq!(s.facts.work, old.work);
+    assert_eq!(geom::shadow(&s.platform().facts).x, 0.);
+    let narrow = PRect::new(-120., 0., 120., 1000.);
+    let f = Facts { monitor: narrow, work: narrow, scale: 3., ..old };
+    assert_eq!(geom::shadow(&f).x, -60.);
+    s.platform().facts = Facts { monitor: PRect::new(0., 0., 1280., 720.),
+        work: PRect::new(0., 0., 1280., 680.), scale: 1.25, ..old };
+    ev(&mut s, Event::ScreenChanged);
+    run(&mut s, 100);
+    assert_eq!(s.facts.work, PRect::new(0., 0., 1280., 680.));
+    assert!(s.facts.origin.0 + 160. * 1.25 <= 1280.5);
+    assert!(s.facts.origin.1 + 134. * 1.25 <= 680.5);
+}
+
+#[test]
+fn cold_or_waking_display_recovers_without_a_second_launch_or_native_notification() {
+    let mut initial = fake();
+    let empty = PRect::new(0., 0., 0., 0.);
+    initial.facts.monitor = empty;
+    initial.facts.work = empty;
+    let mut s = shell(initial);
+    let mut waits = vec![];
+    s.wait_for_display(|p, delay| {
+        waits.push(delay);
+        if waits.len() == 7 { p.facts = fake().facts; }
+    });
+    assert_eq!(waits, [100, 200, 400, 800, 1600, 2000, 2000]);
+    s.launch(None);
+    run(&mut s, 1600);
+    assert!(s.brain().is_on_screen());
+    ev(&mut s, Event::UserAway { system_sleep: true });
+    s.platform().facts.work = empty;
+    s.platform().facts.monitor = empty;
+    ev(&mut s, Event::UserBack);
+    run(&mut s, 100);
+    s.platform().facts.monitor = PRect::new(0., 0., 1280., 720.);
+    s.platform().facts.work = PRect::new(0., 0., 1280., 680.);
+    s.platform().facts.scale = 1.25;
+    run(&mut s, 5000);
+    assert!(!s.brain().is_user_sleeping());
+    assert!(s.facts.origin.0 + 160. * 1.25 <= 1280.5);
+    assert!(s.facts.origin.1 + 134. * 1.25 <= 680.5);
+    // 再次缩小工作区，依靠每拍本来就有的快照纠正，无需等待看门狗。
+    s.platform().facts.work = PRect::new(0., 0., 950., 600.);
+    run(&mut s, 100);
+    assert!(s.facts.origin.0 + 160. * 1.25 <= 950.5);
+    assert!(s.facts.origin.1 + 134. * 1.25 <= 600.5);
 }
 
 #[test]
@@ -421,14 +680,90 @@ fn a_poop_whose_window_vanishes_redrops_to_the_next_surface() {
 }
 
 #[test]
+fn hatch_uses_one_egg_position_and_same_speed_as_the_core() {
+    for speed in [0.5, 1.5] {
+        let mut s = hatched();
+        s.handle(Msg::Settings(Settings { speed, ..Settings::default() }));
+        ev(&mut s, Event::Dev(DevAction::Hatch));
+        run(&mut s, (1400. / speed) as i64);
+        let (ex, ey) = s.egg_at.expect("egg on stage");
+        assert_eq!(s.growth().intimacy, 40);
+        assert_eq!(s.growth().hatch_count, 1);
+        s.platform().facts.origin.0 -= 200.;
+        run(&mut s, (2600. / speed) as i64);
+        assert!(s.egg_at.is_none());
+        let cues: Vec<serde_json::Value> = s.platform().calls.iter()
+            .filter_map(|c| c.strip_prefix("emit fx "))
+            .map(|raw| serde_json::from_str(raw).unwrap()).collect();
+        let egg = cues.iter().find(|e| e["kind"]=="egg").unwrap();
+        let child = cues.iter().find(|e| e["kind"]=="child").unwrap();
+        assert_eq!(egg["dur"], 2.6);
+        assert_eq!(egg["spd"], speed);
+        assert_eq!(child["ex"], ex);
+        assert_eq!(child["ey"], ey);
+        assert_eq!(child["spd"], speed);
+    }
+}
+
+#[test]
+fn interrupted_hatch_clears_egg_instead_of_leaving_an_orphan() {
+    let mut s = hatched();
+    ev(&mut s, Event::Dev(DevAction::Hatch));
+    run(&mut s, 1400);
+    assert!(s.egg_at.is_some());
+    ev(&mut s, Event::Click);
+    run(&mut s, 3000);
+    assert_eq!(s.platform().count_of(r#""kind":"egg_clear""#), 1);
+    assert!(!s.platform().has(r#""kind":"child""#));
+}
+
+#[test]
+fn after_rain_droplets_and_weather_curtains_respect_focus_mode() {
+    let mut s = hatched();
+    ev(&mut s, Event::Dev(DevAction::Shake));
+    assert_eq!(s.brain().anim(), Anim::Shake);
+    assert!(s.platform().has(r#""kind":"droplets""#));
+    ev(&mut s, Event::Dnd { on:true, active:true });
+    s.platform().calls.clear();
+    for name in ["rain", "snow"] { s.handle(Msg::Fx(name.into())); }
+    assert!(!s.platform().has("emit fx "));
+}
+
+fn visitor_token(s: &mut Shell<Fake>) -> u32 {
+    let msg = s.platform().calls.iter().rev().find(|c| c.contains(r#""kind":"visitor""#)).unwrap();
+    let data: serde_json::Value = serde_json::from_str(msg.strip_prefix("emit fx ").unwrap()).unwrap();
+    data["token"].as_u64().unwrap() as u32
+}
+
+#[test]
+fn visitor_landing_records_one_memory_for_actual_lan_only() {
+    let mut s = hatched();
+    ev(&mut s, Event::LanVisit { name: "访客".into(), theme: "fluff".into() });
+    let token = visitor_token(&mut s);
+    run(&mut s, 3200);
+    assert!(!s.platform().has("memory visit"));
+    ev(&mut s, Event::VisitorSettled { token: token + 1, tagged: true });
+    assert!(!s.platform().has("memory visit"));
+    for _ in 0..2 {
+        ev(&mut s, Event::VisitorSettled { token, tagged: true });
+    }
+    assert_eq!(s.platform().count_of("memory visit"), 1);
+    assert_eq!(s.platform().count_of(r#""kind":"notes""#), 1);
+}
+
+#[test]
 fn visitor_pass_gets_answered_when_it_settles() {
     let mut s = hatched();
     ev(&mut s, Event::Dev(DevAction::Visitor));
     let f = s.platform();
     assert!(f.has(r#""kind":"visitor""#) && f.has(r#""x":1810.0,"y":986.0"#), "访客从鸟正中起飞(跟着鸟的位置):{:?}", f.calls);
     assert!(!f.has(r#"emit anim "sing""#), "访客还没停稳,先不唱");
+    let token = visitor_token(&mut s);
     run(&mut s, 3600);
+    assert!(!s.platform().has(r#"emit anim "sing""#), "仅经过预计飞行时间不能应答");
+    ev(&mut s, Event::VisitorSettled { token, tagged: false });
     let f = s.platform();
+    assert!(!f.has("memory visit"));
     assert!(f.has(r#"emit anim "sing""#) && f.has(r#""kind":"notes""#), "停稳后对一句:{:?}", f.calls);
     // 音符从头侧出:离鸟窗左边 50、离顶 34(鸟朝左)
     assert!(f.has(r#""kind":"notes","spd":1.0,"x":1780.0,"y":940.0"#), "{:?}", f.calls);
@@ -444,8 +779,9 @@ fn settings_feed_the_brain_and_the_stage_payloads() {
     s.handle(Msg::Settings(st));
     ev(&mut s, Event::Dev(DevAction::Sun));
     run(&mut s, 100);
+    assert_eq!(s.settings.theme,"fluff");
     let f = s.platform();
-    assert!(f.has(r#""theme":"ink""#) && f.has(r#""spd":1.5"#), "{:?}", f.calls);
+    assert!(f.has(r#""spd":1.5"#), "{:?}", f.calls);
     // 1.5 倍速:日光浴 3–5 秒缩成 2–3.3 秒
     run(&mut s, 3600);
     assert_eq!(s.brain().anim(), Anim::Idle);
@@ -471,7 +807,7 @@ fn a_stalled_stage_does_not_strand_the_brain() {
     run(&mut s, 1600);
     ev(&mut s, Event::Dev(DevAction::Visitor));
     run(&mut s, 2000);
-    // 舞台没起来:当作访客已经停稳,鸟照常往下走
+    assert!(!s.platform().has(r#"emit anim "sing""#), "舞台未就绪不能模拟访客落地");
     assert_eq!(s.next_tick(), Tick::Slow);
     assert!(!s.platform().has("emit fx "), "舞台没就绪时不发舞台事件");
 }
@@ -497,6 +833,50 @@ fn a_redropped_poop_is_addressed_to_the_stage_too() {
     assert_eq!(to, vec!["poop"], "只发舞台");
     assert!(f.has(r#""to":1040.0"#) && f.has(r#""fallSec":"#), "{:?}", f.calls);
     assert_eq!(s.poop.tracked(), 0, "只重落一次");
+}
+
+#[test]
+fn stage_reload_repaints_static_footing_once_and_stays_quiet_in_dnd() {
+    let mut s = hatched();
+    s.platform().facts.origin = (910.0, 310.0);
+    run(&mut s, 500);
+    assert!(s.platform().has("emit branch"));
+    s.platform().calls.clear();
+    s.handle(Msg::StageRepaint);
+    run(&mut s, 150);
+    assert_eq!(s.platform().count_of("emit branch"), 1);
+    assert_eq!(s.platform().count_of("emit shadow"), 1);
+    assert!(!s.platform().has("emit sound"));
+    ev(&mut s, Event::Dnd { on: true, active: true });
+    s.platform().calls.clear();
+    s.handle(Msg::StageRepaint);
+    assert!(s.platform().calls.is_empty());
+    assert_eq!(s.next_tick(), Tick::Stop);
+}
+
+#[test]
+fn repair_drops_old_cracks_and_reapplies_clear_before_new_marks() {
+    let mut s = hatched();
+    s.platform().stage_ready = false;
+    s.stage_or_queue("crack", "crack-at", json!({"x": 10}));
+    s.platform().calls.clear();
+    s.handle(Msg::RepairCrack);
+    assert!(s.pending.is_empty());
+    assert!(!s.platform().has("ensure crack"));
+    s.handle(Msg::CrackReady);
+    assert_eq!(s.platform().count_of("emit crack-clear"), 2);
+    s.stage_or_queue("crack", "crack-at", json!({"x": 20}));
+    ev(&mut s, Event::Dnd { on: true, active: true });
+    assert_eq!(s.next_tick(), Tick::Stop);
+    s.platform().stage_ready = true;
+    s.handle(Msg::CrackReady);
+    assert!(!s.platform().has("emit crack-at"));
+    s.platform().calls.clear();
+    ev(&mut s, Event::Dnd { on: false, active: true });
+    s.stage_or_queue("crack", "crack-at", json!({"x": 30}));
+    s.handle(Msg::CrackReady);
+    let sent: Vec<_> = s.platform().calls.iter().filter(|c| c.starts_with("emit crack")).map(String::as_str).collect();
+    assert_eq!(sent, ["emit crack-clear null", r#"emit crack-at {"x":20}"#, r#"emit crack-at {"x":30}"#]);
 }
 
 #[test]
@@ -551,4 +931,334 @@ fn without_hit_masks_the_bird_is_always_click_through() {
     s.platform().facts.cursor = (1810.0, 986.0);
     run(&mut s, 100);
     assert!(s.click_through(), "没有掩码:光标在鸟身上也穿透");
+}
+
+#[test]
+fn fishing_pond_tracks_the_beak_at_300_percent_on_the_left_display() {
+    let mut s = hatched();
+    s.platform().facts = Facts {
+        monitor: PRect::new(-3840., 0., 3840., 2160.),
+        work: PRect::new(-3840., 0., 3840., 2016.),
+        origin: (-3150., 480.), scale: 3., cursor: (0., 0.),
+    };
+    run(&mut s, 380);
+    let branch = s.platform().calls.iter().find_map(|c| c.strip_prefix("emit branch ")).unwrap();
+    let branch: serde_json::Value = serde_json::from_str(branch).unwrap();
+    assert_eq!(branch["x"], -3150. + 80.*3.);
+    assert_eq!(branch["y"], 480. + FEET_FROM_TOP*3.);
+    assert_eq!(branch["scale"], 3.);
+    ev(&mut s, Event::Menu(MenuAction::Fish));
+    run(&mut s, 1100);
+    assert_eq!(s.brain().anim(), Anim::Hover);
+    let dx = if s.brain().facing_right() {120.} else {40.};
+    let x = s.platform().facts.origin.0 + dx*3.;
+    let y = 2016.-19.*3.;
+    assert_eq!(s.pond, Some((x, y, 3.)));
+    run(&mut s, 710);
+    assert_eq!(s.brain().anim(), Anim::Dive);
+    for _ in 0..32 {
+        if !s.brain().is_moving() { break; }
+        run(&mut s, 16);
+    }
+    assert_eq!(s.brain().anim(), Anim::Dive);
+    assert!(!s.brain().is_moving());
+    let (left, top) = s.platform().facts.origin;
+    assert!((left + dx * 3. - x).abs() <= 1.);
+    assert!((top + 122. * 3. - y).abs() <= 1.);
+    assert_eq!(s.pond, Some((x, y, 3.)));
+    run(&mut s, 100);
+    assert_eq!(s.brain().anim(), Anim::FlyFish);
+    assert_eq!(s.pond, None);
+    let events: Vec<serde_json::Value> = s.platform().calls.iter()
+        .filter_map(|c| c.strip_prefix("emit fx "))
+        .map(|raw| serde_json::from_str(raw).unwrap()).collect();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["kind"], "pond");
+    assert_eq!(events[1]["kind"], "splash");
+    for payload in events {
+        assert_eq!(payload["x"], x);
+        assert_eq!(payload["y"], y);
+        assert_eq!(payload["scale"], 3.);
+    }
+}
+
+#[test]
+fn fishing_pond_catches_up_after_handshake_and_clears_on_interruption() {
+    let mut s = hatched();
+    s.platform().stage_ready = false;
+    ev(&mut s, Event::Menu(MenuAction::Fish));
+    run(&mut s, 1800);
+    assert_eq!(s.brain().anim(), Anim::Dive);
+    assert!(s.pond.is_none());
+    s.platform().stage_ready = true;
+    run(&mut s, 60);
+    assert!(s.pond.is_some());
+    ev(&mut s, Event::UserAway { system_sleep: false });
+    assert!(s.pond.is_none());
+    assert_eq!(s.platform().count_of(r#""kind":"pond""#), 1);
+    assert_eq!(s.platform().count_of(r#""kind":"pond_clear""#), 1);
+    assert!(!s.platform().has(r#""kind":"splash""#));
+}
+
+#[test]
+fn fishing_mishap_plays_once_without_resetting_growth_or_the_selected_theme() {
+    let mut s = hatched();
+    s.handle(Msg::Settings(Settings { theme: "legacy".into(), ..Settings::default() }));
+    let growth = s.growth().clone();
+    ev(&mut s, Event::Menu(MenuAction::Miss));
+    assert_eq!(s.brain().anim(), Anim::Miss);
+    assert!(s.platform().has(r#"emit anim "miss""#));
+    run(&mut s, 3210);
+    ev(&mut s, Event::Menu(MenuAction::Miss));
+    run(&mut s, 3270);
+    assert_eq!(s.brain().anim(), Anim::Miss);
+    run(&mut s, 160);
+    assert_eq!(s.brain().anim(), Anim::Idle);
+    assert_eq!(s.settings.theme, "fluff");
+    assert_eq!(s.growth(), &growth);
+    assert_eq!(s.platform().calls.iter().filter(|c| c.contains(r#"emit anim "miss""#)).count(), 1);
+}
+
+#[test]
+fn review_relaunch_cooldown() {
+    let mut s = hatched();
+    s.platform().now = 600_000;
+    let wall = s.platform().wall;
+    ev(&mut s, Event::Menu(MenuAction::Feed));
+    let save = s.platform().growths.last().unwrap().clone();
+    assert_eq!(save.intimacy, 5);
+    let mut f = fake();
+    f.now = 0;
+    f.wall.0 = wall.0 + 10_000;
+    let mut relaunch = Shell::new(
+        f,
+        Brain::new(7),
+        Some(solid_masks()),
+        Settings::default(),
+        save,
+    );
+    relaunch.launch(None);
+    run(&mut relaunch, 1600);
+    ev(&mut relaunch, Event::Menu(MenuAction::Feed));
+    // 跨过半小时的真实时间，进程时钟不前进，仍应允许喂鱼。
+    assert_eq!(relaunch.growth().last_feed_ms, Some(wall.0));
+    assert_eq!(relaunch.growth().intimacy, 5);
+    relaunch.platform().wall.0 = wall.0 + 1_800_000;
+    ev(&mut relaunch, Event::Menu(MenuAction::Feed));
+    assert_eq!(relaunch.growth().intimacy, 10);
+}
+
+#[test]
+fn review_right_facing_hit() {
+    let mut s = hatched();
+    let mask = masks::get("fluff").unwrap();
+    s.masks = Some(mask);
+    s.platform().facts.cursor = (1919.0, 20.0);
+    ev(&mut s, Event::Menu(MenuAction::CallOver));
+    run(&mut s, 1190);
+    assert!(s.brain().facing_right());
+    assert_eq!(s.brain().anim(), Anim::Idle);
+    let (x0, y0) = s.platform().facts.origin;
+    let (mut missed, mut extra) = (0, 0);
+    for ix in 0..80 {
+        for iy in 0..80 {
+            let x = (2 * ix + 1) as f64;
+            let y = (2 * iy + 1) as f64;
+            let rendered = mask.hit_at(Anim::Idle, s.anim_elapsed_ms(s.last_now), 160.0 - x, y, false);
+            s.facts.cursor = (x0 + x, y0 + y);
+            s.poll_input();
+            let clickable = !s.click_through();
+            if rendered && !clickable {
+                missed += 1;
+            }
+            if !rendered && clickable {
+                extra += 1;
+            }
+        }
+    }
+    assert_eq!((missed, extra), (0, 0), "missed and extra cells");
+}
+#[test]
+fn review_synthetic_weather_log() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    // 拒绝 HTTP，构造本地错误。使用保留地址和虚构占位符，不发网络请求。
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .https_only(true)
+        .build()
+        .unwrap();
+    let logs = std::cell::RefCell::new(Vec::new());
+    let logger = |line: &str| logs.borrow_mut().push(line.to_owned());
+    let mut fetch = weather::http_get_json(&client, &logger);
+    assert!(fetch("http://example.invalid/now?key=DEMO_VALUE_438", &[]).is_none());
+    let lines = logs.borrow();
+    assert!(!lines.is_empty());
+    assert!(lines.iter().any(|s| s.contains("example.invalid")));
+    assert!(!lines.iter().any(|s| s.contains("DEMO_VALUE_438")));
+}
+
+#[test]
+fn sprite_phase_survives_speed_changes_and_negative_monitor_positions() {
+    let mut s = hatched();
+    let t = s.anim_elapsed_ms(s.last_now);
+    assert!(t > 0.);
+    s.handle(Msg::Settings(Settings { speed: 1.5, ..Settings::default() }));
+    assert_eq!(s.anim_elapsed_ms(s.last_now),t);
+    assert_eq!(s.anim_elapsed_ms(s.last_now + 100), t + 150.);
+    let mask = masks::get("fluff").unwrap();
+    s.masks = Some(mask);
+    for scale in [1.,1.25,1.5,1.75,2.] {
+        s.facts.scale = scale;
+        s.facts.origin = (-2218.,-124.);
+        for (x,y) in [(3.,3.), (80.,100.), (160.,80.), (0.,-1.)] {
+            s.facts.cursor = (-2218. + x*scale, -124. + y*scale);
+            s.poll_input();
+            assert_eq!(!s.click_through(),mask.hit_at(Anim::Idle,t,x,y,s.brain().facing_right()));
+        }
+    }
+}
+
+#[test]
+fn hidden_or_interrupted_visitors_do_not_sing_after_recovery() {
+    for action in [Event::Dnd{on:true,active:true}, Event::UserAway{system_sleep:true}, Event::Menu(MenuAction::ToggleVisibility)] {
+        let mut s=hatched();
+        ev(&mut s,Event::Dev(DevAction::Visitor));
+        let token = visitor_token(&mut s);
+        ev(&mut s,action);
+        assert!(s.platform().has(&format!("emit visitor-dismiss {token}")));
+        ev(&mut s, Event::VisitorSettled { token, tagged: false });
+        assert!(!s.platform().has(r#"emit anim "sing""#));
+        assert!(s.platform().has("emit visitors-clear"));
+    }
+}
+#[test]
+fn repeated_songs_emit_cues_but_repeated_mishaps_do_not_reset_the_track() {
+    let mut s=hatched();
+    for _ in 0..2 {ev(&mut s,Event::Menu(MenuAction::Sing)); run(&mut s,160);}
+    assert_eq!(s.platform().count_of("emit sound null"),2);
+    ev(&mut s,Event::Menu(MenuAction::Miss)); run(&mut s,300);
+    let elapsed=s.brain().miss_elapsed_ms();
+    assert!(elapsed>0);
+    ev(&mut s,Event::Menu(MenuAction::Miss));
+    assert_eq!(s.brain().miss_elapsed_ms(),elapsed);
+    assert_eq!(s.platform().count_of(r#"emit anim "miss""#),1);
+}
+
+#[test]
+fn repeated_one_shot_commands_restart_but_idle_keeps_the_same_phase() {
+    let mut s=hatched();
+    for anim in [Anim::Egg, Anim::Eat, Anim::Forage, Anim::Shake, Anim::Puff, Anim::Miss, Anim::Dive, Anim::FlyFish, Anim::Idle] {
+        s.execute(Command::Anim(anim));
+        s.last_now += 600;
+        assert_eq!(s.anim_elapsed_ms(s.last_now),600.);
+        s.execute(Command::Anim(anim));
+        let expected = if anim == Anim::Idle { 600. } else { 0. };
+        assert_eq!(s.anim_elapsed_ms(s.last_now), expected, "{}", anim.name());
+    }
+}
+
+#[test]
+fn feeding_twice_restarts_the_visual_take_but_does_not_award_twice() {
+    let mut s = hatched();
+    ev(&mut s,Event::Menu(MenuAction::Feed));
+    let gained = s.growth().intimacy;
+    run(&mut s,520);
+    assert_eq!(s.brain().anim(), Anim::Eat);
+    assert!(s.anim_elapsed_ms(s.last_now)>=520.);
+    ev(&mut s,Event::Menu(MenuAction::Feed));
+    assert_eq!(s.brain().anim(),Anim::Eat);
+    assert_eq!(s.growth().intimacy,gained);
+    assert_eq!(s.anim_elapsed_ms(s.last_now),0.);
+    assert_eq!(s.platform().count_of(r#"emit anim "eat""#),2);
+}
+
+#[test]
+fn short_tap_between_polls_is_delivered_once_even_with_echoes() {
+    for duration in [0, 20, 48, 96] {
+        for start in 1..=33 {
+            let mut s = hatched();
+            s.set_masks(masks::get("fluff"));
+            let (x, y) = s.platform().facts.origin;
+            s.platform().facts.cursor = (x + 80., y + 100.);
+            run(&mut s, 32);
+            let wall = s.platform().wall.0;
+            let end = start + duration;
+            let msg = Msg::SpriteTap { start_ms: wall + start, end_ms: wall + end };
+            for t in 1..=198 {
+                s.platform().wall.0 = wall + t;
+                s.platform().down = (start..end).contains(&t);
+                if t % 33 == 0 {
+                    s.platform().now += 33;
+                    s.step();
+                }
+                if t == end || t == end + 54 {
+                    s.handle(msg.clone());
+                }
+            }
+            assert_eq!(s.platform().count_of("log input: click"), 1);
+            assert_eq!(s.platform().count_of("emit sound null"), 1);
+        }
+    }
+}
+
+#[test]
+fn short_tap_respects_inactive_states_drag_and_transparent_pixels() {
+    let active = || {
+        let mut s = hatched();
+        s.set_masks(masks::get("fluff"));
+        let (x, y) = s.platform().facts.origin;
+        s.platform().facts.cursor = (x + 80., y + 100.);
+        run(&mut s, 32);
+        assert!(!s.click_through());
+        s
+    };
+    let mut s = active();
+    let now = s.platform().wall.0;
+    let msg = Msg::SpriteTap { start_ms: now - 20, end_ms: now };
+    s.platform().facts.cursor = s.platform().facts.origin;
+    s.handle(msg.clone());
+    assert!(!s.platform().has("log input:"));
+    for event in [
+        Event::UserAway { system_sleep: false }, Event::UserAway { system_sleep: true },
+        Event::Dnd { on: true, active: true }, Event::Menu(MenuAction::ToggleVisibility),
+    ] {
+        let mut s = active();
+        ev(&mut s, event);
+        s.handle(msg.clone());
+        ev(&mut s, Event::UserBack);
+        run(&mut s, 48);
+        s.handle(msg.clone());
+        assert!(!s.platform().has("log input:"));
+    }
+    let mut s = active();
+    s.platform().down = true;
+    run(&mut s, 96);
+    s.platform().facts.cursor.0 -= 12.;
+    run(&mut s, 48);
+    s.handle(msg.clone());
+    s.platform().down = false;
+    run(&mut s, 32);
+    s.handle(msg);
+    assert_eq!(s.platform().count_of("log input: drag-start"), 1);
+    assert!(!s.platform().has("log input: click"));
+}
+
+#[test]
+fn a_dropped_click_through_message_is_repaired_without_waiting_for_another_hover() {
+    let mut s = hatched();
+    s.platform().facts.cursor=(1810.,986.);
+    run(&mut s,100);
+    assert!(!s.click_through());
+    s.platform().calls.clear();
+    s.platform().actual=Some(true);
+    run(&mut s,400);
+    assert_eq!(s.platform().calls.iter().filter(|x|*x=="through 0").count(),1);
+    let calls:Vec<_>=s.platform().calls.iter().filter(|x|x.starts_with("through ")).cloned().collect();
+    assert_eq!(calls,vec!["through 1","through 0"]);
+    assert!(!s.platform().has("input: click-through restored"));
+    s.platform().actual=Some(false);
+    s.platform().calls.clear();
+    run(&mut s,900);
+    assert!(s.platform().calls.iter().any(|c|c.contains("click-through restored")));
+    assert!(!s.platform().has("through 0"));
 }

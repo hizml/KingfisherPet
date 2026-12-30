@@ -8,6 +8,7 @@
 mod kflog;
 pub mod lan;
 mod prefs;
+mod settings_window;
 mod shell;
 mod system;
 mod windows;
@@ -25,6 +26,7 @@ use tauri::{Emitter, Listener, Manager};
 
 /// 壳线程的句柄(启动之后才有)
 static SHELL: OnceLock<ShellHandle> = OnceLock::new();
+static MEDIA_MUTED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn shell() -> Option<&'static ShellHandle> {
     SHELL.get()
@@ -45,6 +47,7 @@ pub(crate) fn tell(ev: Event) {
 /// 系统在 / 不在放声音(只影响叫声)
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn tell_media(on: bool) {
+    MEDIA_MUTED.store(on, Ordering::Relaxed);
     if let Some(h) = shell() {
         h.send(Msg::Media(on));
     }
@@ -57,8 +60,6 @@ static WEATHER_TITLE: Mutex<Option<String>> = Mutex::new(None);
 static LAN_TITLE: Mutex<Option<String>> = Mutex::new(None);
 static LAN_MENU_ON: AtomicBool = AtomicBool::new(false);
 static LAN_READY: AtomicBool = AtomicBool::new(false);
-/// 串门冷却表 {邻居名: 剩余分钟}(标在托盘子菜单的邻居名后)
-static LAN_VISIT_CD: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// 菜单「检查更新」是否有新版标注(自动检查静默发现新版 → 只标菜单,点击才弹详情)
 static UPDATE_BADGE: AtomicBool = AtomicBool::new(false);
@@ -70,7 +71,10 @@ static LAST_HB: AtomicI64 = AtomicI64::new(0);
 pub fn set_tray_line(app: &tauri::AppHandle, line: TrayLine, text: Option<String>) {
     let slot = match line {
         TrayLine::Growth => &GROWTH_TITLE,
-        TrayLine::Weather => &WEATHER_TITLE,
+        TrayLine::Weather => {
+            let _=app.emit_to("settings","weather-summary",&text);
+            &WEATHER_TITLE
+        },
         TrayLine::Lan => &LAN_TITLE,
     };
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = text;
@@ -115,84 +119,92 @@ fn is_zh() -> bool {
     })
 }
 
-/// 用户选的界面语言:system / zh / en(settings.json 的 lang 键,老版本就在这个键)
-fn lang_setting() -> String {
-    prefs::legacy_get("lang").filter(|l| matches!(l.as_str(), "zh" | "en" | "system")).unwrap_or_else(|| "system".into())
+fn language(root: &serde_json::Value) -> (&'static str, bool) {
+    match root.get("lang").and_then(serde_json::Value::as_str) {
+        Some("zh") => ("zh", true),
+        Some("en") => ("en", false),
+        _ => ("system", is_zh()),
+    }
 }
 
 pub fn ui_lang_zh() -> bool {
-    match lang_setting().as_str() {
-        "zh" => true,
-        "en" => false,
-        _ => is_zh(),
-    }
+    prefs::menu_flags().0
 }
 
 // ───────── 设置 ─────────
 
-fn settings_from(state: &State) -> Settings {
+fn settings_from(state: &State, zh: bool, lan_enabled: bool) -> Settings {
     Settings {
         theme: state.ui.theme.clone(),
         activity: state.ui.activity,
         speed: state.ui.speed,
         sound: state.ui.sound,
         peck_screen: state.ui.peck,
-        lan_enabled: lan_cfg_load().on,
+        lan_enabled,
         lan_duet: state.ui.lan_duet,
-        zh: ui_lang_zh(),
+        zh,
     }
 }
 
 /// 状态换了一份(设置改了 / 老版本迁移完 / 局域网开关):整份推给壳与渲染器。
-/// `theme_changed`:主题真的换了才叫渲染器换装(换装要重载全部帧,拖滑杆时别白做)
+/// `theme_changed`:主题真的换了才叫渲染器换装(换装要重载帧表,拖滑杆时别白做)
 pub(crate) fn on_state_reloaded(app: &tauri::AppHandle, state: &State, theme_changed: bool) {
+    publish_settings(app, state, theme_changed, ui_lang_zh(), lan_cfg_load().on);
+}
+
+fn publish_settings(app: &tauri::AppHandle, state: &State, theme_changed: bool, zh: bool, lan_enabled: bool) {
     if let Some(h) = shell() {
         if theme_changed {
             h.send(Msg::Theme(state.ui.theme.clone()));   // 连命中掩码一起换
         }
-        h.send(Msg::Settings(settings_from(state)));
+        h.send(Msg::Settings(settings_from(state, zh, lan_enabled)));
     }
     if theme_changed {
         let _ = app.emit("theme", state.ui.theme.clone());
     }
-    let _ = app.emit_to("main", "settings", serde_json::json!({ "speed": state.ui.speed, "sound": state.ui.sound }));
+    let _ = app.emit("settings", serde_json::json!({ "speed": state.ui.speed, "sound": state.ui.sound }));
     refresh_menu(app);
 }
 
 /// 设置窗打开时拉的一份真值(以前靠两个 WebView 的 localStorage 互推,总是对不上)
 #[tauri::command]
-fn settings_get() -> serde_json::Value {
-    let state = prefs::load();
+async fn settings_get() -> Result<serde_json::Value, String> {
+    let (state, root) = prefs::settings_snapshot().map_err(|e| format!("settings read failed ({:?})",e.kind()))?;
+    Ok(settings_json(&state, language(&root)))
+}
+
+fn settings_json(state: &State, (lang, zh): (&str, bool)) -> serde_json::Value {
     let w = &state.weather;
+    let status = shell::weathersvc::status_text();
     serde_json::json!({
         "theme": state.ui.theme,
+        "previous_theme": state.previous_theme,
         "activity": state.ui.activity,
         "speed": state.ui.speed,
         "sound": state.ui.sound,
         "peck": state.ui.peck,
         "lan_duet": state.ui.lan_duet,
-        "lang": lang_setting(),
-        "zh": ui_lang_zh(),
+        "lang": lang,
+        "zh": zh,
+        "openTicket": settings_window::ticket(),
         "weather": {
+            "summary": WEATHER_TITLE.lock().unwrap_or_else(|e|e.into_inner()).clone(),
             "on": w.on, "city": w.city, "provider": w.provider, "key": w.key, "host": w.host,
-            "status": shell::weathersvc::status_text(),
+            "status": if w.on && status == "off" {"pending"} else {status},
         },
     })
 }
 
 /// 改一项设置(键与值都是字符串,沿用设置窗以前的事件载荷格式)。返回改完的真值。
 #[tauri::command]
-fn settings_set(app: tauri::AppHandle, key: String, value: String) -> serde_json::Value {
-    apply_setting(&app, &key, &value);
-    settings_get()
+async fn settings_set(app: tauri::AppHandle, key: String, value: String) -> Result<serde_json::Value, String> {
+    apply_setting(&app, &key, &value)
 }
 
 /// 设置命令与托盘菜单共用的本体
-fn apply_setting(app: &tauri::AppHandle, key: &str, value: &str) {
-    let before = prefs::load().ui.theme;
-    prefs::update(|s, root| {
+fn apply_setting(app: &tauri::AppHandle, key: &str, value: &str) -> Result<serde_json::Value, String> {
+    let (state, root) = prefs::try_update(|s, root| {
         match key {
-            "theme" => s.ui.theme = value.to_string(),
             "activity" => {
                 if let Ok(v) = value.parse::<f64>() {
                     s.ui.activity = v;
@@ -215,22 +227,20 @@ fn apply_setting(app: &tauri::AppHandle, key: &str, value: &str) {
             _ => {}
         }
         // 脏值在 prefs::update 里统一钳回合法范围(NaN / 越界 / 不认识的主题名回默认)
-    });
-    let state = prefs::load();
+    }).map_err(|e| format!("settings write failed ({:?})", e.kind()))?;
+    let lang = language(&root);
     if key == "lang" {
         let _ = app.emit("lang", value.to_string());
         crate::kflog::kflog(&format!("lang → {value}"));
     }
-    on_state_reloaded(app, &state, key == "theme" && state.ui.theme != before);
+    // The same committed snapshot contains the LAN and language flags.
+    // Applying a slider value must not reread settings.json or generate a token.
+    let lan_on = lan_cfg_from_root(&root).is_ok_and(|c| c.on);
+    publish_settings(app, &state, false, lang.1, lan_on);
     if key.starts_with("weather_") {
-        shell::weathersvc::settings_changed();
+        shell::weathersvc::invalidate(app);
     }
-}
-
-/// 弹窗问一句界面语言(zh / en / system),文案跟着它走
-#[tauri::command]
-fn ui_lang() -> String {
-    lang_setting()
+    Ok(settings_json(&state, lang))
 }
 
 /// 更新检查的结果
@@ -294,19 +304,40 @@ fn from_release_json(text: &str, current: &str) -> UpdateCheck {
     UpdateCheck { latest: tag, current: current.to_string(), has_new }
 }
 
+/// Only a rendered visitor on the transparent effects stage can answer its own flight.
+#[tauri::command]
+fn visitor_landed(window: tauri::WebviewWindow, token: u32, tagged: bool) {
+    if window.label() == "poop" && token != 0 {
+        tell(Event::VisitorSettled { token, tagged });
+    }
+}
+
+#[tauri::command]
+fn sprite_tap(window: tauri::WebviewWindow, start_ms: i64, end_ms: i64) {
+    if window.label() == "main" {
+        if let Some(h) = shell() {
+            h.send(Msg::SpriteTap { start_ms, end_ms });
+        }
+    }
+}
+
 /// 渲染器启动时问一句:现在该画什么(状态在 Rust,页面重载后要能对上)
 #[tauri::command]
 fn renderer_state() -> serde_json::Value {
     let s = snapshot();
-    let state = prefs::load();
+    let (state, zh) = prefs::menu_snapshot();
     serde_json::json!({
         "anim": if s.anim.is_empty() { "egg".to_string() } else { s.anim.clone() },
+        "miss_elapsed_ms": s.miss_elapsed_ms,
+        "anim_elapsed_ms": s.anim_elapsed_ms,
+        "media": MEDIA_MUTED.load(Ordering::Relaxed),
         "facing_right": s.facing_right,
         "sleeping": s.sleeping,
+        "dnd": s.dnd,
         "theme": state.ui.theme,
         "speed": state.ui.speed,
         "sound": state.ui.sound,
-        "zh": ui_lang_zh(),
+        "zh": zh,
     })
 }
 
@@ -434,7 +465,7 @@ fn open_url(_url: String) {}
 
 /// LAN 配置唯一权威(v1.7.5 老板实锤:localStorage 随设置窗关闭丢失,勾不保)。
 /// on/name/allowed/denied 全在这里;开关即启停服务。
-#[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Default, PartialEq)]
 pub(crate) struct LanCfg {
     on: bool,
     name: String,
@@ -451,8 +482,32 @@ pub(crate) struct LanCfg {
     tokens: HashMap<String, String>,
 }
 
-pub(crate) fn lan_cfg_load() -> LanCfg {
-    let mut c: LanCfg = prefs::legacy_get("lan_cfg").and_then(|v| serde_json::from_str::<LanCfg>(&v).ok()).unwrap_or_default();
+// Both the webview and network reader can change one serialized LAN record.
+// Keep read/modify/save together. Never call sockets, UI or STATE while locked.
+static LAN_CFG_LOCK: Mutex<()> = Mutex::new(());
+
+fn lan_cfg_from_root(root: &serde_json::Value) -> std::io::Result<LanCfg> {
+    match root.get("lan_cfg") {
+        None => Ok(LanCfg::default()),
+        Some(serde_json::Value::String(raw)) => Ok(serde_json::from_str(raw)?),
+        Some(_) => Err(std::io::ErrorKind::InvalidData.into()),
+    }
+}
+
+#[test]
+fn bad_lan_settings_must_not_be_silently_replaced_with_defaults() {
+    let mut root = serde_json::json!({});
+    assert!(!lan_cfg_from_root(&root).unwrap().on);
+    root["lan_cfg"] = serde_json::json!("{");
+    assert!(lan_cfg_from_root(&root).is_err());
+    let cfg = LanCfg { on: true, ..Default::default() };
+    root["lan_cfg"] = serde_json::json!(serde_json::to_string(&cfg).unwrap());
+    assert!(lan_cfg_from_root(&root).unwrap() == cfg);
+}
+
+fn lan_cfg_load_locked() -> std::io::Result<LanCfg> {
+    let (_, root) = prefs::settings_snapshot()?;
+    let mut c = lan_cfg_from_root(&root)?;
     if c.my_token.is_empty() {
         // 机器令牌首载生成(std-only 熵:纳秒×pid 混沌;威胁模型=挡随机冒名,非密码学)
         let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x9e3779b9);
@@ -462,9 +517,27 @@ pub(crate) fn lan_cfg_load() -> LanCfg {
             h = (h ^ b as u64).wrapping_mul(0x100000001b3);
         }
         c.my_token = format!("{h:016x}");
-        lan_cfg_save(&c);
+        lan_cfg_save(&c)?;
     }
-    c
+    Ok(c)
+}
+
+fn read_lan_cfg() -> std::io::Result<LanCfg> {
+    let _guard = LAN_CFG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    lan_cfg_load_locked()
+}
+
+pub(crate) fn lan_cfg_load() -> LanCfg {
+    read_lan_cfg().unwrap_or_default()
+}
+
+fn update_lan_cfg<R>(edit: impl FnOnce(&mut LanCfg) -> R) -> std::io::Result<(LanCfg, R)> {
+    let _guard = LAN_CFG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = lan_cfg_load_locked()?;
+    let before = cfg.clone();
+    let result = edit(&mut cfg);
+    if cfg != before { lan_cfg_save(&cfg)?; }
+    Ok((cfg, result))
 }
 
 /// 令牌落账(first-wins):已存且不同=false(疑似假冒,调用方丢弃);未存/一致=true
@@ -472,16 +545,13 @@ pub(crate) fn lan_token_remember(name: &str, token: &str) -> bool {
     if token.is_empty() {
         return false;
     }
-    let mut c = lan_cfg_load();
-    match c.tokens.get(name) {
-        Some(t) if t != token => false,
-        Some(_) => true,
+    update_lan_cfg(|c| match c.tokens.get(name) {
+        Some(stored) => stored == token,
         None => {
             c.tokens.insert(name.to_string(), token.to_string());
-            lan_cfg_save(&c);
             true
         }
-    }
+    }).is_ok_and(|(_, remembered)| remembered)
 }
 
 /// 对外暴露给 lan.rs:取已存令牌(校验动作用)
@@ -489,8 +559,10 @@ pub(crate) fn lan_token_of(name: &str) -> Option<String> {
     lan_cfg_load().tokens.get(name).cloned()
 }
 
-fn lan_cfg_save(c: &LanCfg) {
-    prefs::legacy_set("lan_cfg", &serde_json::to_string(c).unwrap_or_default());
+fn lan_cfg_save(c: &LanCfg) -> std::io::Result<()> {
+    let serialized = serde_json::to_string(c)?;
+    prefs::try_update(|_, root| shell::prefs::legacy_set(root, "lan_cfg", &serialized))?;
+    Ok(())
 }
 
 fn now_ms() -> i64 {
@@ -499,46 +571,38 @@ fn now_ms() -> i64 {
 
 /// 设置窗:读 / 改局域网配置(开关、允许、拒绝、移除)。返回改完的配置。
 #[tauri::command]
-fn lan_config(app: tauri::AppHandle, on: Option<bool>, allow: Option<String>, deny: Option<String>,
-              unallow: Option<String>, undeny: Option<String>) -> LanCfg {
-    let mut c = lan_cfg_load();
-    let mut power_changed = false;
-    if let Some(v) = on {
-        if c.on != v {
-            c.on = v;
-            power_changed = true;
+async fn lan_config(app: tauri::AppHandle, on: Option<bool>, allow: Option<String>, deny: Option<String>,
+              unallow: Option<String>, undeny: Option<String>) -> Result<LanCfg, String> {
+    let failed = |e: std::io::Error| format!("LAN settings unavailable ({:?})", e.kind());
+    if on.is_none() && allow.is_none() && deny.is_none() && unallow.is_none() && undeny.is_none() {
+        return read_lan_cfg().map_err(failed);
+    }
+    let (c, (power_changed, notices)) = update_lan_cfg(|c| {
+        let old = c.on;
+        let mut notices = Vec::new();
+        if let Some(v) = on { c.on = v; }
+        if c.on && c.name.is_empty() { c.name = lan::Lan::lan_codename_stub(); }
+        if let Some(n) = allow {
+            if !c.allowed.contains(&n) { c.allowed.push(n.clone()); }
+            c.denied.retain(|x| x != &n);
+            notices.push((n, true));
         }
-    }
-    if let Some(n) = allow {
-        if !c.allowed.contains(&n) {
-            c.allowed.push(n.clone());
+        if let Some(n) = deny {
+            if !c.denied.contains(&n) { c.denied.push(n.clone()); }
+            c.allowed.retain(|x| x != &n);
+            notices.push((n, false));
         }
-        c.denied.retain(|x| x != &n);   // 允许即解除拒绝
-        lan::lan_notify_pair(&n, true, &app);   // 通知对端「我允许了你」(双向配对同步)
-    }
-    if let Some(n) = deny {
-        if !c.denied.contains(&n) {
-            c.denied.push(n.clone());
+        if let Some(n) = unallow {
+            c.allowed.retain(|x| x != &n);
+            notices.push((n, false));
         }
-        c.allowed.retain(|x| x != &n);
-        lan::lan_notify_pair(&n, false, &app);
-    }
-    if let Some(n) = unallow {
-        // 名单管理:移除允许(对端失去"我允许了你"状态)
-        c.allowed.retain(|x| x != &n);
-        lan::lan_notify_pair(&n, false, &app);
-    }
-    if let Some(n) = undeny {
-        c.denied.retain(|x| x != &n);
-    }
-    lan_cfg_save(&c);
-    // 开关即启停(name 首次自动生成)。启动失败必须留痕(此前 `let _ =` 吞错,假启动无任何现象)
+        if let Some(n) = undeny { c.denied.retain(|x| x != &n); }
+        (old != c.on, notices)
+    }).map_err(failed)?;
+    // Never notify peers or start discovery before our own write succeeds.
+    for (peer, paired) in notices { lan::lan_notify_pair(&peer, paired, &app); }
     if power_changed {
         if c.on {
-            if c.name.is_empty() {
-                c.name = lan::Lan::lan_codename_stub();
-                lan_cfg_save(&c);
-            }
             let theme = prefs::load().ui.theme;
             match lan::lan_start(app.clone(), c.name.clone(), theme) {
                 Ok(()) => crate::kflog::kflog(&format!("lan: 开启 {}", c.name)),
@@ -552,7 +616,7 @@ fn lan_config(app: tauri::AppHandle, on: Option<bool>, allow: Option<String>, de
         on_state_reloaded(&app, &state, false);
     }
     sync_lan_tray(&app);
-    c
+    Ok(c)
 }
 
 /// 在线邻居名单(设置窗的邻居列表用)
@@ -592,17 +656,7 @@ fn sync_lan_tray(app: &tauri::AppHandle) {
     };
     LAN_MENU_ON.store(true, Ordering::Relaxed);
     LAN_READY.store(!dual.is_empty(), Ordering::Relaxed);
-    // 冷却标到鸟上(老板令):该邻居串门冷却中 → 名字后带剩余分钟
-    let now = now_ms();
-    let visits = prefs::load().lan_visits;
-    let cds: HashMap<String, u64> = dual
-        .iter()
-        .filter_map(|n| {
-            let m = kf_core::lan::visit_cd_min(now, visits.get(n).copied());
-            if m > 0 { Some((n.clone(), m as u64)) } else { None }
-        })
-        .collect();
-    *LAN_VISIT_CD.lock().unwrap_or_else(|e| e.into_inner()) = Some(cds);
+    // 冷却在各菜单打开时按串门时间即时计算，邻居名单不变也能自然到期。
     set_tray_line(app, TrayLine::Lan, Some(title));
 }
 
@@ -619,6 +673,7 @@ fn lan_flash(app: &tauri::AppHandle, text: String) {
 /// 托盘「去邻居家串门」「给邻居送条鱼」:先判双向与冷却,再发送;每一步都给托盘文案(老板实锤"点了没反应")。
 /// `want_target` = 子菜单点名的邻居(None = 第一个双向在线的)
 pub fn lan_act(app: &tauri::AppHandle, kind: &str, want_target: Option<&str>) {
+    if !action_ready(&snapshot()) { return; }
     let zh = ui_lang_zh();
     let peers = lan::lan_peers();
     let c = lan_cfg_load();
@@ -628,7 +683,9 @@ pub fn lan_act(app: &tauri::AppHandle, kind: &str, want_target: Option<&str>) {
         dual.retain(|n| n == t);
     }
     let Some(target) = dual.first().cloned() else {
-        let msg = if half.is_empty() {
+        let msg = if want_target.is_some_and(|t| !peers.iter().any(|name|name==t)) {
+            if zh { "这位邻居已离线" } else { "This neighbor is offline" }
+        } else if half.is_empty() {
             if zh { "🐦 没有已配对的在线邻居(设置里配对)" } else { "🐦 Need mutual pairing first" }
         } else if zh {
             "🐦 串门/送鱼需对方也确认配对(现在是单向)"
@@ -647,15 +704,13 @@ pub fn lan_act(app: &tauri::AppHandle, kind: &str, want_target: Option<&str>) {
             lan_flash(app, if zh { format!("🐦 串门冷却中,还剩 {min} 分钟(每对邻居 30 分钟一次)") } else { format!("🐦 Visit cooldown, {min} min left") });
             return;
         }
-        let t = target.clone();
-        prefs::update(|s, _| {
-            s.lan_visits.insert(t.clone(), now);
-        });
     }
     let sent = lan::lan_send(kind.to_string(), Some(target)).ok().flatten();
     match sent.as_deref() {
         Some(name) => {
             if kind == "visit" {
+                // A vanished peer or a failed write consumes no visit cooldown.
+                prefs::update(|s, _| { s.lan_visits.insert(name.to_string(),now_ms()); });
                 tell(Event::LanDepart);   // 本鸟真的飞去串门
             }
             let msg = match (kind, zh) {
@@ -670,25 +725,36 @@ pub fn lan_act(app: &tauri::AppHandle, kind: &str, want_target: Option<&str>) {
     }
 }
 
+/// 托盘「串门 / 送鱼」子菜单项的 id 前缀(`子菜单项 id = 前缀 + 邻居名`)与对应的动作。
+/// 构造和分发复用相同的前缀，避免漏掉冒号时点击菜单没有反应。
+const LAN_MENU_VISIT: &str = "lanvisit:";
+const LAN_MENU_FISH: &str = "lanfish:";
+const LAN_MENU_ACTIONS: [(&str, &str); 2] = [(LAN_MENU_VISIT, "visit"), (LAN_MENU_FISH, "fish")];
+/// 没有双向配对的在线邻居时,子菜单里那个禁用占位项的名字
+const LAN_MENU_NONE: &str = "none";
+
+/// 无关菜单项返回 None，占位项保留动作但没有目标。
+fn lan_menu_action(id: &str) -> Option<(&'static str, Option<&str>)> {
+    LAN_MENU_ACTIONS.iter().find_map(|(prefix, kind)| {
+        let name = id.strip_prefix(prefix)?;
+        Some((*kind, (name != LAN_MENU_NONE).then_some(name)))
+    })
+}
+
 /// 对唱应答冷却(每邻居 10 秒:恶意刷叫防线的轻量修法)
 static PEEP_ANSWER_AT: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
 
 /// lan.rs 回调:PAIR/UNPAIR 到达 → 更新 inbound 持久化(名单管理 / 双向判定共用)
 pub(crate) fn lan_pair_update(name: &str, paired: bool) {
-    let mut c = lan_cfg_load();
-    if paired {
-        if !c.inbound.contains(&name.to_string()) {
-            c.inbound.push(name.to_string());
+    if let Err(e) = update_lan_cfg(|c| {
+        if paired {
+            if !c.inbound.iter().any(|n| n == name) { c.inbound.push(name.to_owned()); }
+        } else {
+            c.inbound.retain(|n| n != name);
         }
-    } else {
-        c.inbound.retain(|n| n != name);
+    }) {
+        kflog::kflog(&format!("lan: pair update failed {:?}", e.kind()));
     }
-    lan_cfg_save(&c);
-}
-
-/// lan.rs 回调:本端是否已允许该邻居(HELLO 握手后自动回发 PAIR 用)
-pub(crate) fn lan_allowed(name: &str) -> bool {
-    lan_cfg_load().allowed.iter().any(|n| n == name)
 }
 
 /// 邻居消息到了(lan.rs 调):配对变化进托盘;对唱 / 串门 / 送鱼报给脑(配对与冷却在这里判)
@@ -700,14 +766,12 @@ pub(crate) fn on_lan_event(app: &tauri::AppHandle, kind: &str, name: &str, theme
         return;
     }
     let c = lan_cfg_load();
-    if !c.on {
+    if !c.on || !action_ready(&snapshot()) || c.denied.iter().any(|n| n == name)
+        || (matches!(kind, "fish" | "visit") && !c.allowed.iter().any(|n| n == name)) {
         return;
     }
     match kind {
         "peep" => {
-            if c.denied.iter().any(|n| n == name) {
-                return;
-            }
             let now = now_ms();
             let mut g = PEEP_ANSWER_AT.lock().unwrap_or_else(|e| e.into_inner());
             let map = g.get_or_insert_with(HashMap::new);
@@ -721,18 +785,12 @@ pub(crate) fn on_lan_event(app: &tauri::AppHandle, kind: &str, name: &str, theme
             tell(Event::LanPeep);
         }
         "visit" => {
-            if !c.allowed.iter().any(|n| n == name) {
-                return;
-            }
             tell(Event::LanVisit { name: name.to_string(), theme: theme.unwrap_or("").to_string() });
             lan_flash(app, if zh { format!("🐦 {name} 来串门了(它在你屏幕上)") } else { format!("🐦 {name} is visiting your screen") });
         }
         "fish" => {
-            if !c.allowed.iter().any(|n| n == name) {
-                return;
-            }
             tell(Event::LanFish { name: name.to_string() });
-            lan_flash(app, if zh { format!("🐦 收到 {name} 送的鱼(亲密度+2)") } else { format!("🐦 Fish from {name} (+2 bonding)") });
+            lan_flash(app, if zh { format!("🐦 收到 {name} 送的鱼") } else { format!("🐦 Fish from {name}") });
         }
         _ => {}
     }
@@ -740,7 +798,51 @@ pub(crate) fn on_lan_event(app: &tauri::AppHandle, kind: &str, name: &str, theme
 
 // ───────── 开发测试触发(仅 KF_DEV_MENU=1 的托盘子菜单;生产构建无入口)─────────
 
+const DEV_ACTIONS: &[(&str, &str)] = &[
+    ("dev:visitor", "访客小鸟飞过"), ("dev:visit", "主动来访"), ("dev:hatch", "满级孵化彩蛋"),
+    ("dev:forage", "觅食(叼虫)"), ("dev:hide", "躲雨(带雨幕)"), ("dev:shake", "雨后抖水"), ("dev:shiver", "寒颤(❄️)"),
+    ("dev:puff", "炸毛(💢)"), ("dev:sleep", "打盹"), ("dev:sun", "太阳浴"),
+    ("dev:fish", "俯冲捕鱼"), ("dev:feed", "喂鱼"), ("dev:poop", "拉屎"),
+    ("dev:snow", "雪幕直出"), ("dev:rain", "雨幕直出"),
+    ("dev:hour-deep", "模拟深夜(3点)"), ("dev:hour-dawn", "模拟清晨(7点)"), ("dev:hour-real", "恢复真实时间"),
+    ("dev:growth+10", "亲密度+10"), ("dev:growth99", "亲密度=99"), ("dev:growth0", "亲密度清0"),
+    ("dev:lan-peep", "局域网:广播对唱"), ("dev:lan-visit", "局域网:请求串门"), ("dev:lan-fish", "局域网:送鱼"),
+    ("dev:wake-sim", "模拟唤醒(验帧冻结)"),
+];
+
+fn dev_enabled() -> bool {
+    std::env::var("KF_DEV_MENU").as_deref() == Ok("1")
+}
+
+fn action_ready(s: &Snapshot) -> bool {
+    s.visible && !s.dnd && (!s.sleeping || s.waking) && !s.falling && !s.dragging
+}
+
+#[test]
+fn tray_actions_never_wake_an_unavailable_bird() {
+    let active = Snapshot { visible:true, ..Snapshot::default() };
+    assert!(action_ready(&active));
+    assert!(action_ready(&Snapshot{sleeping:true,waking:true,..active.clone()}));
+    for inactive in [
+        Snapshot::default(),
+        Snapshot { dnd:true, ..active.clone() },
+        Snapshot { sleeping:true, ..active.clone() },
+        Snapshot { falling:true, ..active.clone() },
+        Snapshot { dragging:true, ..active.clone() },
+    ] { assert!(!action_ready(&inactive)); }
+    let dev: std::collections::HashSet<_> = DEV_ACTIONS.iter().map(|(id, _)| *id).collect();
+    assert_eq!(dev.len(), DEV_ACTIONS.len());
+    assert!(dev.contains("dev:shake") && dev.contains("dev:wake-sim"));
+    assert!(dev.iter().all(|id| id.starts_with("dev:")));
+}
+
 fn dev_trigger(app: &tauri::AppHandle, name: &str) {
+    if !dev_enabled() || !DEV_ACTIONS.iter().any(|(id,_)| id.strip_prefix("dev:") == Some(name)) {
+        return;
+    }
+    if !name.starts_with("hour-") && !name.starts_with("growth") && !action_ready(&snapshot()) {
+        return;
+    }
     crate::kflog::kflog(&format!("dev: 触发 {name}"));
     let dev = |a: DevAction| tell(Event::Dev(a));
     match name {
@@ -749,6 +851,7 @@ fn dev_trigger(app: &tauri::AppHandle, name: &str) {
         "hatch" => dev(DevAction::Hatch),
         "forage" => dev(DevAction::Forage),
         "hide" => dev(DevAction::Hide),
+        "shake" => dev(DevAction::Shake),
         "shiver" => dev(DevAction::Shiver),
         "puff" => dev(DevAction::Puff),
         "sleep" => dev(DevAction::Sleep),
@@ -784,7 +887,11 @@ fn dev_trigger(app: &tauri::AppHandle, name: &str) {
         }
         "lan-visit" => lan_act(app, "visit", None),
         "lan-fish" => lan_act(app, "fish", None),
-        "wake-sim" => tell(Event::UserBack),
+        "wake-sim" => {
+            // 只驱动宠物自身的挂起与恢复。单发 UserBack 会被正常清醒状态忽略。
+            tell(Event::UserAway { system_sleep: true });
+            tell(Event::UserBack);
+        }
         _ => crate::kflog::kflog(&format!("dev: 未知触发 {name}")),
     }
 }
@@ -841,144 +948,386 @@ fn perf_sample() {}   // mac dev:真数据走原生 WatchdogService(ps 采样),�
 
 type MenuResult = tauri::Result<tauri::menu::Menu<tauri::Wry>>;
 
-/// 构建托盘菜单(Mac 同构:动作平铺 + 设置子菜单带勾选)。
-fn build_menu(app: &tauri::AppHandle<tauri::Wry>) -> MenuResult {
-    use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, Submenu};
-    let zh = ui_lang_zh();
-    let state = prefs::load();
+// Windows displays menu bitmaps at their native pixel size. Average premultiplied
+// pixels when reducing the transparent pose, so light outlines do not turn grey.
+fn icon_rgba(bytes: &[u8], size: usize) -> Option<tauri::image::Image<'static>> {
+    let mut reader = png::Decoder::new(bytes).read_info().ok()?;
+    let mut rgba = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut rgba).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight || info.width != info.height { return None; }
+    let w = info.width as usize;
+    if size == 0 || w % size != 0 { return None; }
+    let step = w / size;
+    let mut pixels = vec![0; size * size * 4];
+    for (i,pixel) in pixels.chunks_exact_mut(4).enumerate() {
+        let (x, y) = (i%size*step, i/size*step);
+        let mut sum = [0u32; 4];
+        for row in y..y + step {
+            let offset = 4*(row*w+x);
+            for px in rgba[offset..offset+4*step].chunks_exact(4) {
+                for c in 0..3 { sum[c] += px[c] as u32 * px[3] as u32; }
+                sum[3] += px[3] as u32;
+            }
+        }
+        if sum[3] > 0 {
+            for c in 0..3 { pixel[c] = (sum[c] / sum[3]) as u8; }
+            pixel[3] = (sum[3] / (step*step) as u32) as u8;
+        }
+    }
+    Some(tauri::image::Image::new_owned(pixels, size as u32, size as u32))
+}
 
+macro_rules! pose_icon {
+    ($pose:literal, $size:literal) => {{
+        static ICON: std::sync::OnceLock<Option<tauri::image::Image<'static>>> = std::sync::OnceLock::new();
+        ICON.get_or_init(|| icon_rgba(include_bytes!(concat!("../../public/Sprites/fluff/", $pose,".png")), $size)).clone()
+    }};
+}
+
+#[test]
+fn tray_and_pose_icons_have_valid_bounds() {
+    assert_eq!(pose_icon!("tray", 64).unwrap().width(),64);
+    assert!(pose_icon!("fly_1", 16).unwrap().rgba().chunks_exact(4).any(|px| px[3] > 100));
+}
+
+// Registry reads can page in the autostart plugin while a click is pending.
+// Remember the actual state at startup, refresh it after every toggle and on
+// the existing maintenance interval so external changes are picked up as well.
+static LOGIN_ENABLED: AtomicBool = AtomicBool::new(false);
+fn refresh_login_state(app: &tauri::AppHandle) {
+    use tauri_plugin_autostart::ManagerExt;
+    if let Ok(on) = app.autolaunch().is_enabled() {
+        LOGIN_ENABLED.store(on, Ordering::Release);
+    }
+}
+
+// Keep one compact system menu on the UI thread. A slow or first WebView
+// must not force decoding icons, looking up LAN peers or building submenus.
+// Cache only the current combination, never an unbounded history of menus.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct QuickMenu {
+    zh: bool,
+    sound: bool,
+    ready: bool,
+    visible: bool,
+    dnd: bool,
+}
+
+fn quick_items(key: QuickMenu) -> [(&'static str, &'static str, bool); 11] {
+    [
+        ("call", "召唤过来", "Call Over", key.ready),
+        ("fish", "去抓条鱼", "Catch a Fish", key.ready),
+        ("miss", "捕鱼翻车", "Fishing mishap", key.ready),
+        ("feed", "喂条鱼", "Feed a Fish", key.ready),
+        ("settings", "设置…", "Settings…", true),
+        ("show", if key.visible {"隐藏"} else {"显示"}, if key.visible {"Hide"} else {"Show"}, !key.dnd),
+        ("sound", if key.sound {"关闭声音"} else {"打开声音"}, if key.sound {"Mute"} else {"Unmute"}, true),
+        ("audition", "试听鸟鸣", "Preview chirp", true),
+        ("repair", "修复屏幕", "Repair Screen", true),
+        ("full-menu", "更多互动…", "More interactions…", true),
+        ("quit", "退出 翡", "Quit Fei", true),
+    ].map(|(id, cn, en, enabled)| (id, if key.zh {cn} else {en}, enabled))
+}
+
+#[test]
+fn native_shortcuts_preserve_actions_language_and_privacy_state() {
+    let key = QuickMenu {zh: true, sound: false, ready: false, visible: false, dnd: true};
+    let zh = quick_items(key);
+    let en = quick_items(QuickMenu {zh:false,..key});
+    assert!(zh.iter().zip(en).all(|(a,b)| a.0==b.0 && a.1!=b.1 && a.2==b.2));
+    assert!(zh.contains(&("sound","打开声音",true)));
+    assert!(zh.contains(&("show","显示",false)));
+    assert!(zh.contains(&("settings","设置…",true)));
+    assert!(zh.contains(&("fish","去抓条鱼",false)));
+    assert_eq!(zh.iter().map(|r|r.0).collect::<std::collections::HashSet<_>>().len(),zh.len());
+}
+
+// The event loop can be inside WebView2 creation for several seconds. Own the
+// native popup and its message loop on the existing tray click worker instead.
+// Never use a main-thread HWND here. No app locks are held across the menu.
+#[cfg(windows)]
+fn worker_popup(key: QuickMenu, start: std::time::Instant) -> ::windows::core::Result<(Option<&'static str>, u128, u64)> {
+    use ::windows::core::{w, HSTRING};
+    use ::windows::Win32::{Foundation::{HWND, POINT, LPARAM, WPARAM},
+        UI::WindowsAndMessaging::*};
+    struct Owner(HWND);
+    impl Drop for Owner {
+        fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.0); } }
+    }
+    struct Popup(HMENU);
+    impl Drop for Popup {
+        fn drop(&mut self) { unsafe { let _ = DestroyMenu(self.0); } }
+    }
+    let rows = quick_items(key);
+    // Both handles are private to this worker, including every early return.
+    unsafe {
+        let mut pt = POINT::default();
+        GetCursorPos(&mut pt)?;
+        let owner = Owner(CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!("Fei"), WS_POPUP,
+            pt.x, pt.y, 0, 0, None, None, None, None)?);
+        let menu = Popup(CreatePopupMenu()?);
+        for (i, (_, label, enabled)) in rows.iter().enumerate() {
+            let flags = if *enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
+            AppendMenuW(menu.0, flags, i+1, &HSTRING::from(*label))?;
+        }
+        let _ = SetForegroundWindow(owner.0);
+        let elapsed = start.elapsed().as_millis();
+        let tick = ::windows::Win32::System::SystemInformation::GetTickCount64();
+        let id = TrackPopupMenu(menu.0, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON |
+            TPM_RIGHTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, None, owner.0, None).0;
+        let _ = PostMessageW(Some(owner.0), WM_NULL, WPARAM(0), LPARAM(0));
+        // TPM_RETURNCMD returns zero on dismissal. Do not reopen on cancel.
+        let action = (id as usize).checked_sub(1).and_then(|i| rows.get(i))
+            .filter(|r|r.2).map(|r|r.0);
+        Ok((action, elapsed, tick))
+    }
+}
+
+fn quick_menu(app: &tauri::AppHandle, (zh, sound): (bool, bool)) -> MenuResult {
+    use tauri::menu::{Menu, MenuItem};
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<(QuickMenu, Menu<tauri::Wry>)>> = const { std::cell::RefCell::new(None) };
+    }
+    let bird = snapshot();
+    let ready = action_ready(&bird);
+    let key = QuickMenu { zh, sound, ready, visible:bird.visible, dnd:bird.dnd };
+    if let Some(menu) = CACHE.with(|c| c.borrow().as_ref().filter(|(k,_)| k == &key).map(|(_,m)| m.clone())) {
+        return Ok(menu);
+    }
+    let menu = Menu::new(app)?;
+    for (id, label, enabled) in quick_items(key) {
+        menu.append(&MenuItem::with_id(app, id, label, enabled, None::<&str>)?)?;
+    }
+    CACHE.with(|c| { c.replace(Some((key, menu.clone()))); });
+    Ok(menu)
+}
+
+// Middle-click and More still open the full native menu. No network, disk,
+// icon decoding, or title locks on the normal emergency route.
+fn system_menu(app: tauri::AppHandle, start: std::time::Instant, full: bool) {
+    let popup = river_panel::NativePopup::begin(app.clone());
+    let flags = prefs::menu_flags();
+    #[cfg(windows)]
+    if !full {
+        let bird = snapshot();
+        let key = QuickMenu { zh:flags.0, sound:flags.1, ready:action_ready(&bird), visible:bird.visible, dnd:bird.dnd };
+        if let Ok((selected, elapsed, tick)) = worker_popup(key, start) {
+            drop(popup);
+            if let Some(id) = selected {dispatch_menu(&app,id.to_string());}
+            // File I/O must not hold the native popup guard or delay a command.
+            kflog::kflog(&format!("panel: native worker popup={elapsed}ms tick={tick} selected={}",selected.is_some()));
+            return;
+        }
+        // Handle exhaustion or an unavailable desktop can prevent allocation.
+        // In that case retain the existing Tauri fallback.
+    }
+    let details = full.then(|| {
+        let (state, zh) = prefs::menu_snapshot();
+        let auto_now = LOGIN_ENABLED.load(Ordering::Acquire);
+        let peers = LAN_MENU_ON.load(Ordering::Relaxed).then(lan::dual_online_names);
+        (state, zh, auto_now, peers)
+    });
+    let ready_ms = start.elapsed().as_millis();
+    let ui = app.clone();
+    let result = app.run_on_main_thread(move || {
+        let dispatch_ms = start.elapsed().as_millis();
+        let Some(w) = ui.get_webview_window("main") else { return };
+        let menu = match details {
+            Some((state, zh, auto_now, peers)) => build_menu(&ui, state, zh, auto_now, peers),
+            None => quick_menu(&ui, flags),
+        };
+        let line = match menu {
+            Ok(menu) => {
+                let popup_ms = start.elapsed().as_millis();
+                #[cfg(windows)]
+                let popup_tick = unsafe { ::windows::Win32::System::SystemInformation::GetTickCount64() };
+                #[cfg(not(windows))]
+                let popup_tick = 0_u64;
+                let result = w.popup_menu(&menu);
+                format!("panel: native prepared={ready_ms}ms dispatch={dispatch_ms}ms popup={popup_ms}ms tick={popup_tick} ok={} full={full}",result.is_ok())
+            }
+            Err(e) => format!("panel: native build failed {e}"),
+        };
+        // Windows returns after the system popup has been dismissed.
+        drop(popup);
+        std::thread::spawn(move || kflog::kflog(&line));
+    });
+    if let Err(e) = result { kflog::kflog(&format!("panel: native dispatch failed {e}")); }
+}
+
+/// Keep the system navigation and keyboard support. Group actions by use.
+fn build_menu(app: &tauri::AppHandle<tauri::Wry>, state: State, zh: bool, auto_now: bool,
+              peers: Option<Vec<String>>) -> MenuResult {
+    use tauri::menu::{CheckMenuItem, IconMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
     let t = |zh_txt: &str, en_txt: &str| -> String { (if zh { zh_txt } else { en_txt }).into() };
 
+    let bird = snapshot();
+    let available = action_ready(&bird);
     // ── 动作区(平铺,对应 Mac 菜单上半)──
-    let call = MenuItem::with_id(app, "call", t("召唤过来", "Call Over"), true, None::<&str>)?;
-    let fish = MenuItem::with_id(app, "fish", t("去抓条鱼", "Catch a Fish"), true, None::<&str>)?;
-    let sing = MenuItem::with_id(app, "sing", t("唱一个", "Sing"), true, None::<&str>)?;
-    let feed = MenuItem::with_id(app, "feed", t("喂条鱼", "Feed a Fish"), true, None::<&str>)?;
-    let perch = MenuItem::with_id(app, "perch", t("停到窗口上", "Perch on a Window"), true, None::<&str>)?;
-    let peck = MenuItem::with_id(app, "peck", t("啄一下", "Peck"), true, None::<&str>)?;
-    let show = MenuItem::with_id(app, "show", t("显示 / 隐藏", "Show / Hide"), true, None::<&str>)?;
-    let lan_ready = LAN_MENU_ON.load(Ordering::Relaxed) && LAN_READY.load(Ordering::Relaxed);   // 无邻居置灰
+    let call = IconMenuItem::with_id(app, "call", t("召唤过来", "Call Over"), available, pose_icon!("fly_1", 16), None::<&str>)?;
+    let fish = IconMenuItem::with_id(app, "fish", t("去抓条鱼", "Catch a Fish"), available, pose_icon!("fly_fish_1", 16), None::<&str>)?;
+    let miss = IconMenuItem::with_id(app, "miss", t("捕鱼翻车", "Fishing mishap"), available, pose_icon!("miss_92", 16), None::<&str>)?;
+    let sing = IconMenuItem::with_id(app, "sing", t("唱一个", "Sing"), available, pose_icon!("sing_4", 16), None::<&str>)?;
+    let feed = IconMenuItem::with_id(app, "feed", t("喂条鱼", "Feed a Fish"), available, pose_icon!("eat_3", 16), None::<&str>)?;
+    let perch = IconMenuItem::with_id(app, "perch", t("停到窗口上", "Perch on a Window"), available, pose_icon!("idle_0", 16), None::<&str>)?;
+    let peck = IconMenuItem::with_id(app, "peck", t("啄一下", "Peck"), available, pose_icon!("peck_1", 16), None::<&str>)?;
+    let show = MenuItem::with_id(app, "show", if bird.visible { t("隐藏", "Hide") } else { t("显示", "Show") }, !bird.dnd, None::<&str>)?;
+    let lan_ready = available && LAN_MENU_ON.load(Ordering::Relaxed) && LAN_READY.load(Ordering::Relaxed);   // 无邻居置灰
     // v1.7.22 二级子菜单选目标(老板令):多邻居时 串门/送鱼 必须能指定给谁;
     // 无双向在线邻居 → 子菜单挂一个禁用占位(状态可见,不装死)
-    let dual = lan::dual_online_names();
+    let dual = peers.as_deref().unwrap_or_default();
     let mk_lan_submenu = |label_zh: &str, label_en: &str, prefix: &str| -> Result<Submenu<tauri::Wry>, tauri::Error> {
         let sm = Submenu::with_id(app, format!("sm_{prefix}"), t(label_zh, label_en), lan_ready)?;
         if dual.is_empty() {
-            sm.append(&MenuItem::with_id(app, format!("{prefix}none"), t("暂无双向配对的在线邻居", "No mutual peer online"), false, None::<&str>)?)?;
+            sm.append(&MenuItem::with_id(app, format!("{prefix}{LAN_MENU_NONE}"), t("暂无双向配对的在线邻居", "No mutual peer online"), false, None::<&str>)?)?;
         } else {
-            let cds = LAN_VISIT_CD.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
-            for n in &dual {
+            let now = now_ms();
+            for n in dual {
                 // 冷却标到鸟上(老板令):该邻居串门冷却中 → 名字后带剩余分钟
-                let title = match (prefix, cds.get(n)) {
-                    ("lanvisit:", Some(m)) if *m > 0 => format!("{n} · {} {m} {}", t("串门冷却", "cooldown"), t("分", "min")),
-                    _ => n.clone(),
-                };
-                sm.append(&MenuItem::with_id(app, format!("{prefix}{n}"), title, true, None::<&str>)?)?;
+                let minutes = kf_core::lan::visit_cd_min(now, state.lan_visits.get(n).copied());
+                let blocked = prefix == LAN_MENU_VISIT && minutes > 0;
+                let title = if blocked {
+                    format!("{n} · {} {minutes} {}", t("串门冷却", "cooldown"), t("分", "min"))
+                } else { n.clone() };
+                sm.append(&MenuItem::with_id(app, format!("{prefix}{n}"), title, !blocked, None::<&str>)?)?;
             }
         }
         Ok(sm)
     };
-    let lanvisit = mk_lan_submenu("去邻居家串门", "Visit a Neighbor", "lanvisit:")?;
-    let lanfish = mk_lan_submenu("给邻居送条鱼", "Send a Fish", "lanfish")?;
     let repair = MenuItem::with_id(app, "repair", t("修复屏幕", "Repair Screen"), true, None::<&str>)?;
-
-    // ── 高频项放外边(用户指令:使用频率高的放外边,低的收设置窗):
-    // 主题(常换着玩)+ 声音开关留在托盘直达;活跃度/速度滑杆、语言、自启在设置窗
-    let themes: [(&str, &str, &str); 6] = [
-        ("theme_flat", "扁平", "Flat"), ("theme_clay", "粘土", "Clay"),
-        ("theme_pixel", "像素", "Pixel"), ("theme_neon", "霓虹", "Neon"),
-        ("theme_ink", "水墨", "Ink"), ("theme_watercolor", "水彩", "Watercolor"),
-    ];
-    let mut theme_items: Vec<Box<dyn IsMenuItem<tauri::Wry>>> = Vec::new();
-    for (id, zh_n, en_n) in themes {
-        let key = id.trim_start_matches("theme_");
-        theme_items.push(Box::new(CheckMenuItem::with_id(app, id, t(zh_n, en_n), true, state.ui.theme == key, None::<&str>)?));
-    }
-    let theme_refs: Vec<&dyn IsMenuItem<tauri::Wry>> = theme_items.iter().map(|b| b.as_ref()).collect();
-    let m_theme = Submenu::with_id(app, "m_theme", t("主题", "Theme"), true)?;
-    m_theme.append_items(&theme_refs)?;
-    let sound = CheckMenuItem::with_id(app, "sound", t("啾鸣声", "Chirp"), true, state.ui.sound, None::<&str>)?;
+    let more = Submenu::with_id(app, "more", t("更多互动", "More interactions"), true)?;
+    more.append_items(&[&perch, &peck, &repair])?;
+    let audition = IconMenuItem::with_id(app, "audition", t("试听鸟鸣", "Preview chirp"), true, pose_icon!("tray", 16), None::<&str>)?;
+    let sound = CheckMenuItem::with_id(app, "sound", t("鸟鸣与动作音效", "Chirps and effects"), true, state.ui.sound, None::<&str>)?;
     // 开机自启挪出设置窗到托盘直达(Mac 同款;勾选即所见,refresh_menu 重建读实时状态)
-    let auto_now = {
-        use tauri_plugin_autostart::ManagerExt;
-        app.autolaunch().is_enabled().unwrap_or(false)
-    };
     let autostart = CheckMenuItem::with_id(app, "autostart", t("开机自启", "Launch at Login"), true, auto_now, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", t("设置…", "Settings…"), true, None::<&str>)?;
     // 有新版时渲染器会 invoke set_update_badge → 原子 + refresh_menu 重建,这里读当前态
     let checkupd = MenuItem::with_id(app, "checkupdate",
         if UPDATE_BADGE.load(Ordering::Relaxed) { t("发现新版本", "New Version Available") }
         else { t("检查更新…", "Check for Updates…") }, true, None::<&str>)?;
-    let about = MenuItem::with_id(app, "about", t("关于 翡", "About Fei"), true, None::<&str>)?;
+    let about = IconMenuItem::with_id(app, "about", t("关于 翡", "About Fei"), true, pose_icon!("tray", 16), None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", t("退出 翡", "Quit Fei"), true, None::<&str>)?;
 
     // 开发测试子菜单(仅 KF_DEV_MENU=1;生产绝不出现)
     let mut dev_extra: Vec<MenuItem<tauri::Wry>> = Vec::new();
-    if std::env::var("KF_DEV_MENU").as_deref() == Ok("1") {
-        crate::kflog::kflog("dev: 测试菜单已启用(KF_DEV_MENU=1)");
-        let pairs: [(&str, &str); 24] = [
-            ("dev:visitor", "访客小鸟飞过"), ("dev:visit", "主动来访"), ("dev:hatch", "满级孵化彩蛋"),
-            ("dev:forage", "觅食(叼虫)"), ("dev:hide", "躲雨(带雨幕)"), ("dev:shiver", "寒颤(❄️)"),
-            ("dev:puff", "炸毛(💢)"), ("dev:sleep", "打盹"), ("dev:sun", "太阳浴"),
-            ("dev:fish", "俯冲捕鱼"), ("dev:feed", "喂鱼"), ("dev:poop", "拉屎"),
-            ("dev:snow", "雪幕直出"), ("dev:rain", "雨幕直出"),
-            ("dev:hour-deep", "模拟深夜(0点)"), ("dev:hour-dawn", "模拟清晨(7点)"), ("dev:hour-real", "恢复真实时间"),
-            ("dev:growth+10", "亲密度+10"), ("dev:growth99", "亲密度=99"), ("dev:growth0", "亲密度清0"),
-            ("dev:lan-peep", "局域网:广播对唱"), ("dev:lan-visit", "局域网:请求串门"), ("dev:lan-fish", "局域网:送鱼"),
-            ("dev:wake-sim", "模拟唤醒(验帧冻结)"),
-        ];
-        for (id, title) in pairs {
+    if dev_enabled() {
+        for &(id, title) in DEV_ACTIONS {
             dev_extra.push(MenuItem::with_id(app, id, title, true, None::<&str>)?);
         }
     }
-    let items_raw: Vec<&dyn IsMenuItem<tauri::Wry>> = vec![
-        &call, &fish, &sing, &feed, &perch, &peck, &show, &lanvisit, &lanfish, &repair,
-        &m_theme, &sound, &autostart, &settings, &checkupd, &about, &quit,
-    ];
-    let mut items: Vec<&dyn IsMenuItem<tauri::Wry>> = items_raw;
-    for d in &dev_extra {
-        items.push(d);
+    let menu = Menu::new(app)?;
+    menu.append_items(&[&call, &fish, &miss, &sing, &feed, &more])?;
+    if peers.is_some() {
+        let lanvisit = mk_lan_submenu("去邻居家串门", "Visit a Neighbor", LAN_MENU_VISIT)?;
+        let lanfish = mk_lan_submenu("给邻居送条鱼", "Send a Fish", LAN_MENU_FISH)?;
+        menu.append_items(&[&PredefinedMenuItem::separator(app)?, &lanvisit, &lanfish])?;
+    }
+    menu.append_items(&[&PredefinedMenuItem::separator(app)?, &show, &sound, &audition, &autostart, &settings])?;
+    menu.append_items(&[&PredefinedMenuItem::separator(app)?, &checkupd, &about, &quit])?;
+    if !dev_extra.is_empty() {
+        let dev = Submenu::with_id(app, "dev", t("测试", "Developer"), true)?;
+        for d in &dev_extra { dev.append(d)?; }
+        menu.append(&dev)?;
     }
 
-    // 状态行(禁用项只展示)—— 插在最前(动作区之上,Mac 同位):天气 → 成长 → 局域网
-    let menu = Menu::with_items(app, &items)?;
     let mut head: Vec<Box<dyn IsMenuItem<tauri::Wry>>> = Vec::new();
-    if let Some(t) = WEATHER_TITLE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+    // Menu creation may wait on the UI thread. Drop each title lock before that call.
+    let title = WEATHER_TITLE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(t) = title {
         head.push(Box::new(MenuItem::with_id(app, "weather", t, false, None::<&str>)?));
     }
-    if let Some(t) = GROWTH_TITLE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+    let title = GROWTH_TITLE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(t) = title {
         head.push(Box::new(MenuItem::with_id(app, "growth", t, false, None::<&str>)?));
     }
     // 设置没开局域网就不出现任何 LAN 菜单项(老板要求;状态行 + 两动作一起)
-    if LAN_MENU_ON.load(Ordering::Relaxed) {
-        if let Some(t) = LAN_TITLE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+    if peers.is_some() {
+        let title = LAN_TITLE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(t) = title {
             head.push(Box::new(MenuItem::with_id(app, "lan", t, false, None::<&str>)?));
         }
     }
     if !head.is_empty() {
+        head.push(Box::new(PredefinedMenuItem::separator(app)?));
         let refs: Vec<&dyn IsMenuItem<tauri::Wry>> = head.iter().map(|b| b.as_ref()).collect();
         menu.insert_items(&refs, 0)?;
     }
     Ok(menu)
 }
 
-/// 重建托盘菜单(切换勾选 / 语言 / 状态行后)。延迟 250ms + 防抖(多次触发合并):
-/// 菜单刚被点击关闭时立即 set_menu 会导致下次打开显示异常(用户报告"菜单缩成很小一块")。
-fn refresh_menu(app: &tauri::AppHandle<tauri::Wry>) {
-    static PENDING: AtomicBool = AtomicBool::new(false);
-    if PENDING.swap(true, Ordering::Relaxed) {
-        return;
+mod river_panel;
+
+fn refresh_menu(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("panel") {
+        let _ = w.emit("panel-refresh", ());
     }
-    let app2 = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        if let Some(tray) = app2.tray_by_id("main") {
-            if let Ok(m) = build_menu(&app2) {
-                let _ = tray.set_menu(Some(m));
+}
+
+// WebView2 建窗不能同步阻塞消息循环。所有入口共用此调度，从工作线程调用。
+fn dispatch_menu(app: &tauri::AppHandle, id: String) {
+    let handle = app.clone();
+    match id.as_str() {
+        "autostart" => {
+            use tauri_plugin_autostart::ManagerExt;
+            let m = handle.autolaunch();
+            let now = m.is_enabled().unwrap_or(false);
+            let result = if now { m.disable() } else { m.enable() };
+            refresh_login_state(&handle);
+            crate::kflog::kflog(&format!("autostart(菜单) → {} ok={}", LOGIN_ENABLED.load(Ordering::Acquire), result.is_ok()));
+            refresh_menu(&handle);
+        }
+        "checkupdate" => {
+            // 手动检查:渲染器发请求、弹窗、走更新插件(结果总给反馈)
+            let _ = handle.emit_to("main", "check-update", ());
+        }
+        "settings" => settings_window::open(app),
+        "full-menu" => system_menu(handle, std::time::Instant::now(), true),
+        "about" => {
+            // 关于弹窗(渲染器自绘,Mac NSAlert 同款:文案 + 鸟图 + GitHub 按钮)
+            if let Some(w) = handle.get_webview_window("main") {
+                let _ = w.emit("show-about", ());
             }
         }
-        PENDING.store(false, Ordering::Relaxed);
-    });
+        "quit" => settings_window::request_quit(app),
+        "sound" => {
+            let on = !prefs::menu_flags().1;
+            match apply_setting(&handle, "sound", if on { "true" } else { "false" }) {
+                Ok(_) if on => { let _ = handle.emit_to("main", "audition", ()); }
+                Err(e) => kflog::kflog(&e),
+                _ => {}
+            }
+        }
+        "show" => {
+            // 显示 / 隐藏交给脑定;勿扰中忽略(鸟绝不盖全屏)
+            if snapshot().dnd {
+                crate::kflog::kflog("show: 勿扰中忽略");
+            } else {
+                tell(Event::Menu(MenuAction::ToggleVisibility));
+            }
+        }
+        "call" => tell(Event::Menu(MenuAction::CallOver)),
+        "fish" => tell(Event::Menu(MenuAction::Fish)),
+        "miss" => tell(Event::Menu(MenuAction::Miss)),
+        "sing" => tell(Event::Menu(MenuAction::Sing)),
+        "feed" => tell(Event::Menu(MenuAction::Feed)),
+        "perch" => tell(Event::Menu(MenuAction::Perch)),
+        "peck" => tell(Event::Menu(MenuAction::Peck)),
+        "repair" => {
+            // 修复屏幕 = 清裂纹(裂纹窗没建过就没什么可修)
+            if let Some(h)=shell() {h.send(Msg::RepairCrack);}
+        }
+        "audition" => {
+            let _ = handle.emit_to("main", "audition", ());
+        }
+        _ if let Some((kind, target)) = lan_menu_action(&id) => {
+            if let Some(n) = target {
+                lan_act(&handle, kind, Some(n));
+            }
+        }
+        _ if id.starts_with("dev:") => dev_trigger(&handle, &id[4..]),
+        _ => {}
+    }
 }
 
 /// 首启引导:Win11 默认把新托盘图标收进 ^ 溢出区,唯一受支持路径是用户在设置里点一次开关
@@ -1029,16 +1378,24 @@ fn spawn_watchdog(app: tauri::AppHandle) {
         let mut stall_since: Option<i64> = None;
         let mut last_heal = 0i64;
         let mut last_stuck_log = 0i64;
+        let mut idle_panel = river_panel::IdlePanel::default();
         let mut last_reload = 0i64;
         let mut last_sweep = 0i64;
         let mut alive_since: Option<i64> = None;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(15));
             perf_sample();
+            shell::stage::maintain(&app);
+            idle_panel.sweep(&app,boot.elapsed().as_millis() as u64);
+            settings_window::sweep(&app);
+            if boot.elapsed().as_secs() % 60 < 15 { refresh_login_state(&app); }
             let now = now_ms();
             let s = snapshot();
             // 1) 壳线程卡死:该跑却不跑(最近一拍超过 5 秒)→ 熔断复位
             let should_run = s.visible && !s.sleeping && !s.dnd;
+            if should_run && now.saturating_sub(s.ticked_at_ms) < 1000 {
+                settings_window::prepare_once(&app, boot.elapsed());
+            }
             if should_run && now.saturating_sub(s.ticked_at_ms) > 5000 {
                 if now - last_stuck_log > 60_000 {
                     crate::kflog::kflog(&format!("rust-watchdog: 壳线程 {} 毫秒没跑一拍,熔断复位", now - s.ticked_at_ms));
@@ -1063,7 +1420,10 @@ fn spawn_watchdog(app: tauri::AppHandle) {
                 if let Some(w) = app.get_webview_window("main") {
                     if let Ok(false) = w.is_visible() {
                         crate::kflog::kflog("rust-watchdog: 卡隐身(状态可见 / 窗口隐藏),自愈显示");
-                        windows::show_no_activate(&w);
+                        let live = snapshot();
+                        if live.visible && !live.dnd && !live.sleeping && !live.moving {
+                            windows::show_bird(&w);
+                        }
                     }
                 }
             }
@@ -1109,10 +1469,10 @@ fn spawn_watchdog(app: tauri::AppHandle) {
             } else {
                 alive_since = None;
             }
-            // 7) 泄漏窗:本程序只有 main / poop / crack / settings / update 五个窗口,多出来的是建窗竞速的残渣,关掉(5 分钟一次)
+            // 7) 泄漏窗:本程序只有 main / poop / crack / settings / update / panel 六个窗口,多出来的是建窗竞速的残渣,关掉(5 分钟一次)
             if now.saturating_sub(last_sweep) > 300_000 {
                 last_sweep = now;
-                let legal = ["main", "poop", "crack", "settings", "update"];
+                let legal = ["main", "poop", "crack", "settings", "update", "panel"];
                 let strays: Vec<String> = app.webview_windows().keys().filter(|l| !legal.contains(&l.as_str())).cloned().collect();
                 if !strays.is_empty() {
                     crate::kflog::kflog(&format!("rust-watchdog: 关掉泄漏窗 {strays:?}"));
@@ -1141,6 +1501,12 @@ fn spawn_update_checks(app: tauri::AppHandle) {
     });
 }
 
+fn finish_quit(app: &tauri::AppHandle) {
+    if let Some(h)=shell(){h.stop();}
+    prefs::flush();
+    app.exit(0);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1151,7 +1517,9 @@ pub fn run() {
             None,
         ))
         .invoke_handler(tauri::generate_handler![
-            open_url, settings_get, settings_set, renderer_state, ui_lang, update_check,
+            settings_window::settings_ready, settings_window::settings_hide, settings_window::settings_quit_result,
+            open_url, settings_get, settings_set, renderer_state, sprite_tap, visitor_landed, update_check,
+            river_panel::panel_state, river_panel::panel_action, river_panel::panel_rendered,
             prefs::migrate_local_storage, lan_config, lan_peers, set_update_badge, diag_cmd, diag_append])
         // 跨不同 DPI 的显示器:窗口物理尺寸不会自动跟着变,重设为 160 逻辑
         .on_window_event(|w, e| {
@@ -1162,10 +1530,18 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            // 子舞台页报"我在听了":握手放行(必须早于任何建窗请求注册)
-            app.listen("child-ready", |event| {
+            // 子舞台页报"我在听了":握手放行;握手早已走完才报来的,原点与主题补发(必须早于任何建窗请求注册)
+            let stage_app = app.handle().clone();
+            app.listen("stage-heartbeat", |event| {
+                match event.payload().trim_matches('"') {
+                    label @ ("poop" | "crack") => shell::stage::heartbeat(label),
+                    _ => {}
+                }
+            });
+            app.listen("child-ready", move |event| {
                 let label = event.payload().trim_matches('"').to_string();
-                shell::stage::child_ready(&label);
+                shell::stage::child_ready(&stage_app, &label);
+                if label == "poop" { river_panel::stage_online(); }
             });
             // 主窗渲染器每 30 秒报一次心跳:看门狗据此判断它死没死(页面的看门狗随 behavior.ts 删了,这条挪到这)
             app.listen("hb", |_| {
@@ -1191,22 +1567,23 @@ pub fn run() {
             crate::system::setup_power(app.handle().clone());   // 睡眠 / 锁屏 / 勿扰 / 放音 / 会话 → 报给壳
             shell::weathersvc::spawn(app.handle().clone(), shell_handle);
 
-            // 托盘:子菜单化菜单(勾选当前项),左键直接打开
-            let menu = build_menu(app.handle())?;
+            // 由托盘事件显示绘制面板；只在面板故障或鼠标中键时调用系统菜单。
+
             // 首启托盘常显引导:一生只弹一次(每版本弹 = 老板实测烦人)
-            if prefs::legacy_get("tray_tip_done").is_none() && prefs::legacy_get("tray_tip_done_any").is_none() {
+            if prefs::settings_snapshot().is_ok_and(|(_,root)| root.get("tray_tip_done").is_none() && root.get("tray_tip_done_any").is_none()) {
                 prefs::legacy_set("tray_tip_done_any", "1");
                 tray_pin_guidance(app.handle().clone());
             }
             // 局域网:配置在 Rust,开机若开 → 自启服务 + 推托盘状态
             {
-                let mut c = lan_cfg_load();
+                let (c, ()) = update_lan_cfg(|c| {
+                    if c.on && c.name.is_empty() { c.name = lan::Lan::lan_codename_stub(); }
+                }).unwrap_or_else(|e| {
+                    kflog::kflog(&format!("lan: startup settings unavailable {:?}", e.kind()));
+                    (LanCfg::default(), ())
+                });
                 if c.on {
                     let theme = prefs::load().ui.theme;
-                    if c.name.is_empty() {
-                        c.name = lan::Lan::lan_codename_stub();
-                        lan_cfg_save(&c);
-                    }
                     if let Err(e) = lan::lan_start(app.handle().clone(), c.name.clone(), theme) {
                         crate::kflog::kflog(&format!("lan: 自启失败({e})"));
                     }
@@ -1218,111 +1595,47 @@ pub fn run() {
             {
                 use tauri_plugin_autostart::ManagerExt;
                 let m = app.autolaunch();
-                if prefs::legacy_get("autostart_init").is_none() {
-                    prefs::legacy_set("autostart_init", "1");
+                if prefs::settings_snapshot().is_ok_and(|(_,root)| root.get("autostart_init").is_none()) &&
+                    prefs::try_update(|_,root| shell::prefs::legacy_set(root,"autostart_init","1")).is_ok() {
                     if !m.is_enabled().unwrap_or(false) {
                         let _ = m.enable();
                         crate::kflog::kflog("autostart: 首启默认开启");
                     }
                 }
             }
+            refresh_login_state(app.handle());
             let _ = TrayIconBuilder::with_id("main")
-                .icon(app.default_window_icon().cloned().unwrap_or_else(|| {
+                .icon(pose_icon!("tray", 64).or_else(|| app.default_window_icon().cloned()).unwrap_or_else(|| {
                             crate::kflog::kflog("tray: 配置缺图标,用 1px 兜底");
                             tauri::image::Image::new_owned(vec![0, 0, 0, 0], 1, 1)
                         }))
-                .menu(&menu)
-                .show_menu_on_left_click(true)   // 左键直接开菜单(Mac 端同款)
-                .on_menu_event(|app, event| {
-                    let id = event.id.as_ref().to_string();
-                    let handle = app.clone();
-                    match id.as_str() {
-                        "autostart" => {
-                            use tauri_plugin_autostart::ManagerExt;
-                            let m = handle.autolaunch();
-                            let now = m.is_enabled().unwrap_or(false);
-                            let _ = if now { m.disable() } else { m.enable() };
-                            crate::kflog::kflog(&format!("autostart(菜单) → {}", !now));
-                            refresh_menu(&handle);
-                        }
-                        "checkupdate" => {
-                            // 手动检查:渲染器发请求、弹窗、走更新插件(结果总给反馈)
-                            let _ = handle.emit_to("main", "check-update", ());
-                        }
-                        "settings" => {
-                            // 设置窗(MacOS 设置窗口同款:普通小窗带标题栏,常驻复用)
-                            match app.get_webview_window("settings") {
-                                Some(w) => {
-                                    let _ = w.show();
-                                    let _ = w.set_focus();
-                                }
-                                None => {
-                                    let zh = ui_lang_zh();
-                                    let _ = tauri::WebviewWindowBuilder::new(
-                                        app, "settings",
-                                        tauri::WebviewUrl::App("settings.html".into()))
-                                        .title(if zh { "翡 · 设置" } else { "Fei · Settings" })
-                                        .inner_size(300.0, 330.0)
-                                        .resizable(false)
-                                        .build();
+                .tooltip(if ui_lang_zh() { "翡 · 桌面翠鸟" } else { "Fei · Kingfisher" })
+                .show_menu_on_left_click(false)
+                .on_tray_icon_event(|tray, event| {
+                    use tauri::tray::{TrayIconEvent, MouseButton, MouseButtonState};
+                    if let TrayIconEvent::Click { button, button_state: MouseButtonState::Up, position, .. } = event {
+                        let start = std::time::Instant::now();
+                        let a = tray.app_handle().clone();
+                        std::thread::spawn(move || {
+                            if button == MouseButton::Middle {
+                                system_menu(a, start, true);
+                            } else if let Err(reason) = river_panel::open(&a, position.x, position.y, start) {
+                                system_menu(a, start, false);
+                                if matches!(reason.as_str(), "memory pressure" | "panel unavailable" | "panel busy") {
+                                    kflog::kflog(&format!("panel: shortcut reason={reason}"));
                                 }
                             }
-                        }
-                        "about" => {
-                            // 关于弹窗(渲染器自绘,Mac NSAlert 同款:文案 + 鸟图 + GitHub 按钮)
-                            if let Some(w) = handle.get_webview_window("main") {
-                                let _ = w.emit("show-about", ());
-                            }
-                        }
-                        "quit" => {
-                            if let Some(h) = shell() {
-                                h.stop();
-                            }
-                            app.exit(0)
-                        }
-                        "sound" => {
-                            let on = !prefs::load().ui.sound;
-                            apply_setting(&handle, "sound", if on { "true" } else { "false" });
-                        }
-                        "show" => {
-                            // 显示 / 隐藏交给脑定;勿扰中忽略(鸟绝不盖全屏)
-                            if snapshot().dnd {
-                                crate::kflog::kflog("show: 勿扰中忽略");
-                            } else {
-                                tell(Event::Menu(MenuAction::ToggleVisibility));
-                            }
-                        }
-                        "call" => tell(Event::Menu(MenuAction::CallOver)),
-                        "fish" => tell(Event::Menu(MenuAction::Fish)),
-                        "sing" => tell(Event::Menu(MenuAction::Sing)),
-                        "feed" => tell(Event::Menu(MenuAction::Feed)),
-                        "perch" => tell(Event::Menu(MenuAction::Perch)),
-                        "peck" => tell(Event::Menu(MenuAction::Peck)),
-                        "repair" => {
-                            // 修复屏幕 = 清裂纹(裂纹窗没建过就没什么可修)
-                            let _ = handle.emit_to("crack", "crack-clear", ());
-                        }
-                        _ if id.starts_with("theme_") => {
-                            let t = id.trim_start_matches("theme_").to_string();
-                            apply_setting(&handle, "theme", &t);
-                        }
-                        _ if id.starts_with("lanvisit:") => {
-                            let n = id.trim_start_matches("lanvisit:");
-                            if n != "none" {
-                                lan_act(&handle, "visit", Some(n));
-                            }
-                        }
-                        _ if id.starts_with("lanfish:") => {
-                            let n = id.trim_start_matches("lanfish:");
-                            if n != "none" {
-                                lan_act(&handle, "fish", Some(n));
-                            }
-                        }
-                        _ if id.starts_with("dev:") => dev_trigger(&handle, &id[4..]),
-                        _ => {}
+                        });
                     }
                 })
+                .on_menu_event(|app, event| {
+                    let id = event.id.as_ref().to_string();
+                    let a = app.clone();
+                    std::thread::spawn(move || dispatch_menu(&a, id));
+                })
                 .build(app);
+            let _ = quick_menu(app.handle(), prefs::menu_flags());
+            river_panel::prewarm(app.handle().clone());
             spawn_watchdog(app.handle().clone());
             spawn_update_checks(app.handle().clone());
             Ok(())
@@ -1353,5 +1666,26 @@ mod tests {
             assert_eq!((r.latest, r.has_new), (None, false), "{text}");
             assert_eq!(r.current, "1.7.29");
         }
+    }
+
+    /// 建菜单与分发认的是同一张表:按 build_menu 的拼法(`前缀 + 邻居名`)造出来的子菜单项 id,
+    /// 必须能原样翻回(动作, 点名的邻居)。以前送鱼的前缀建菜单写 "lanfish"、分发认 "lanfish:",
+    /// 点名送鱼落进兜底分支,没反应
+    #[test]
+    fn lan_submenu_ids_round_trip_into_the_named_target() {
+        for (prefix, kind) in LAN_MENU_ACTIONS {
+            for name in ["翠鸟-A001", "none-but-real", "翠鸟:带冒号"] {
+                let id = format!("{prefix}{name}");
+                assert_eq!(lan_menu_action(&id), Some((kind, Some(name))), "{id}");
+            }
+            // 没有双向配对的在线邻居:占位项翻出来没有目标,分发就不会去发
+            assert_eq!(lan_menu_action(&format!("{prefix}{LAN_MENU_NONE}")), Some((kind, None)));
+            // 子菜单本身、别的菜单项:不归它们管
+            assert_eq!(lan_menu_action(&format!("sm_{prefix}")), None);
+        }
+        assert_eq!(lan_menu_action("lanvisit:翠鸟-A001"), Some(("visit", Some("翠鸟-A001"))));
+        assert_eq!(lan_menu_action("lanfish:翠鸟-B002"), Some(("fish", Some("翠鸟-B002"))));
+        assert_eq!(lan_menu_action("lanfish"), None, "漏了冒号的旧写法谁也不认(那正是出事的那个)");
+        assert_eq!(lan_menu_action("call"), None);
     }
 }

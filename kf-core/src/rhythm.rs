@@ -101,6 +101,9 @@ pub fn think_bands(activity: f64, hour: i32, weather: Option<WeatherFactors>) ->
         widths[i] = BAND_BASE[i] * mul[i];
         sum += widths[i];
     }
+    // 晴天晨鸣等加成叠乘后可能超过预算。同比缩小动作带，保留原设计的 6% 打盹下限。
+    let budget = (94.0 - walk_end as f64).max(0.0);
+    let k = if sum > 0.0 { k.min(budget / sum) } else { k };
     let sleep_share = (100.0 - walk_end as f64 - sum * k).max(0.0);
     ThinkBands { idle_band, walk_end, k, widths, sleep_share }
 }
@@ -137,7 +140,7 @@ mod tests {
                 let p = think_bands(a, hour, None);
                 let total = p.walk_end as f64 + p.widths.iter().sum::<f64>() * p.k + p.sleep_share;
                 assert!((total - 100.0).abs() <= 0.01, "hour={hour} a={a} total={total}");
-                assert!(p.idle_band >= 0 && p.walk_end >= p.idle_band + 1);
+                assert!(p.idle_band >= 0 && p.walk_end > p.idle_band);
             }
         }
     }

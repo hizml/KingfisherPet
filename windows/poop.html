@@ -2,6 +2,8 @@
 <html><head><meta charset="utf-8">
 <style>
 html,body{margin:0;background:transparent;overflow:hidden;width:100vw;height:100vh}
+/* 舞台原点可能在副屏的负坐标。只让根元素裁剪，避免 body 平移前先裁掉副屏。 */
+body{overflow:visible;pointer-events:none}
 img,div.fx{position:fixed;pointer-events:none}
 .kf-sun-rot{animation:kf-sun-rot 14s linear infinite}
 .kf-sun-pulse{animation:kf-sun-pulse 1.4s ease-in-out infinite alternate}
@@ -15,130 +17,269 @@ img,div.fx{position:fixed;pointer-events:none}
 @keyframes kf-note{0%{opacity:0;transform:translateY(0)}12%{opacity:1}70%{opacity:1}100%{opacity:0;transform:translateY(-40px)}}
 </style>
 </head><body>
-<script>
-// 页面脚本出错 → 上报给 Rust 落盘(舞台页只管画;诊断数据不在页面上存)
-window.addEventListener("error", (e) => {
-  try { console.error("[stage]", e.message, e.filename, e.lineno); } catch { /* */ }
-});
-</script>
 <script type="module">
 import { listen, emit } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
+import { VisitorClock, visitorPose } from "./src/visitor";
+import { stagePlayer, manifestFor } from "./src/sprite";
 // 舞台页只管画:谁在哪、什么时候动,全由 Rust 壳决定,这里只接事件。
 // 物理→CSS 换算(之前整个文件没声明,所有内容处理器首事件即崩)。
 // let+resize 刷新:切显示缩放后旧快照会让全部内容物错位(评审 M24)
 let DPR = window.devicePixelRatio || 1;
-window.addEventListener("resize", () => { DPR = window.devicePixelRatio || DPR; });
+let stageX = 0, stageY = 0;
+const noted = new Set();
+function noteOnce(key, details = "") {
+  if (noted.has(key)) return;
+  noted.add(key);
+  emit("log", "stage: poop " + key + " " + details).catch(() => {});
+}
+window.addEventListener("error", e => {
+  if (e.target instanceof HTMLImageElement) noteOnce("image error", e.target.src.split("/").pop());
+  else noteOnce("render error", String(e.message || "") + " line " + e.lineno);
+}, true);
+window.addEventListener("unhandledrejection", e => noteOnce("rejection", String(e.reason)));
+function placeStage() {
+  DPR = window.devicePixelRatio || 1;
+  document.body.style.transform = "translate(" + (-stageX / DPR) + "px," + (-stageY / DPR) + "px)";
+}
+window.addEventListener("resize", placeStage);
 try {
-let theme = "flat";   // Rust 在握手完成后会把当前主题发过来;之后切主题也走同一个事件
-listen("theme", (e) => { theme = e.payload; });
+const theme = "fluff";
 // 坐标载荷是屏幕物理像素,这里统一除 DPR 换成 CSS 逻辑像素
 
-// 屎贴图 alpha 裁剪:poop.png 是 256 画布、内容只占中间一坨;
-// 直接缩到 30x20 会挤成 ~18x4 的细线。按主题裁出内容 dataURL(macOS cropToAlpha 同款)
-const poopSpriteCache = {};
-async function poopSprite(t) {
-  if (poopSpriteCache[t]) return poopSpriteCache[t];
-  const img = new Image();
-  img.src = `${import.meta.env.BASE_URL}Sprites/${t}/poop.png`;
-  await img.decode().catch(() => {});
-  try {
-    const cv = document.createElement("canvas");
-    cv.width = img.naturalWidth; cv.height = img.naturalHeight;
-    const c2 = cv.getContext("2d");
-    c2.drawImage(img, 0, 0);
-    const d = c2.getImageData(0, 0, cv.width, cv.height).data;
-    let x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1;
-    for (let yy = 0; yy < cv.height; yy++) for (let xx = 0; xx < cv.width; xx++) {
-      if (d[(yy * cv.width + xx) * 4 + 3] > 20) {
-        if (xx < x0) x0 = xx; if (xx > x1) x1 = xx;
-        if (yy < y0) y0 = yy; if (yy > y1) y1 = yy;
-      }
-    }
-    if (x1 < 0) throw 0;
-    const cw = x1 - x0 + 1, chh = y1 - y0 + 1;
-    const c3 = document.createElement("canvas");
-    c3.width = 30 * 2; c3.height = Math.round(30 * 2 * chh / cw);   // 宽 30 逻辑(2x 清晰),高按内容比
-    c3.getContext("2d").drawImage(cv, x0, y0, cw, chh, 0, 0, c3.width, c3.height);
-    poopSpriteCache[t] = { url: c3.toDataURL(), w: 38, h: c3.height / 3 };   // 压扁加宽(macOS 同款 38×13)
-  } catch {
-    poopSpriteCache[t] = { url: img.src, w: 38, h: 13 };
-  }
-  return poopSpriteCache[t];
+// 单张贴图已经按底边对齐，两端都用 38 × 11 逻辑点，保留小飞点。
+// Rust 仍负责落点、耗时及重落；本页仅在原有位移动画上加短暂的形变。
+const dropWidth = 38, dropHeight = 11;
+const drops = new Map();
+const dropURL = import.meta.env.BASE_URL + "Sprites/fluff/poop.png";
+function fallTo(img, target, sec) {
+  img.getAnimations().filter(a => a.id === "splat").forEach(a => a.cancel());
+  img.style.transform = "scale(.45,1.12)";
+  img.style.transition = `top ${sec}s ease-in,opacity 1.2s`;
+  void img.offsetHeight;
+  requestAnimationFrame(() => {
+    if (!img.isConnected) return;
+    img.style.top = (target - dropHeight) + "px";
+    const fall = sec * 1000, duration = fall + 180;
+    img.style.transform = "none";
+    img.animate([
+      {transform: "scale(.45,1.12)", offset: 0},
+      {transform: "scale(.36,1.40)", offset: fall / duration, easing: "ease-out"},
+      {transform: "scale(1.14,.62)", offset: (fall + 50.4) / duration, easing: "ease-out"},
+      {transform: "scale(.97,1.03)", offset: (fall + 122.4) / duration, easing: "ease-out"},
+      {transform: "none", offset: 1}
+    ], {id: "splat", duration});
+  });
 }
-
-// 屎下落:落到 landingY 表面,坐 sitMs,淡出(时长由 Rust 按动画速度算好)。
-// 承载面监测(窗口移走 / 消失 → 重落)在 Rust 壳里:它每秒看一眼承载窗口,决定重落时发 poop-redrop
-let poopCount = 0;
-const poopH = new Map();   // id → 屎贴图高度(CSS 逻辑):重落时底边要贴到新落点
-listen("poop-drop", async (e) => {
-  const { id, x: px0, y: py0, landingY: pl, fallSec, spd, sitMs } = e.payload;
-  const x = px0 / DPR, y = py0 / DPR, landingY = pl / DPR;
-  const spr = await poopSprite(theme);
-  if (poopCount >= 8) { const old = document.querySelector("img[data-poop]"); old?.remove(); poopCount--; }   // 上限 8
-  const sp = spd ?? 1;
-  const img = document.createElement("img");
-  img.dataset.poop = String(id ?? "");
-  poopH.set(String(id ?? ""), spr.h);
-  img.src = spr.url;
-  img.style.left = (x - spr.w / 2) + "px";
-  img.style.top = y + "px";
-  img.style.width = spr.w + "px"; img.style.height = spr.h + "px";
-  img.style.transition = `top ${fallSec / sp}s ease-in,opacity 1.2s`;
-  document.body.appendChild(img);
-  poopCount++;
-  void img.offsetHeight;   // 强制 reflow 钉住起点(单 rAF 与首帧同批会被合并,直接渲染在终点 = 看不到下落)
-  requestAnimationFrame(() => { img.style.top = (landingY - spr.h) + "px"; });   // 落到表面(底边贴地)
-  const fadeAt = fallSec / sp * 1000 + (sitMs ?? 8000);
-  setTimeout(() => { img.style.opacity = "0"; }, fadeAt);
-  setTimeout(() => { img.remove(); poopCount--; }, fadeAt + 1400);
-});
-// 重落:承载窗口移走 / 消失了,Rust 算好了新落点(原落点下方最近的表面)
-listen("poop-redrop", (e) => {
-  const { id, to, fallSec, spd } = e.payload;
+await listen("poop-drop", (e) => {
+  const { id, x, y, landingY, fallSec, spd, sitMs } = e.payload;
   const key = String(id ?? "");
-  const img = document.querySelector(`img[data-poop="${key}"]`);
-  const h = poopH.get(key) ?? 13;
-  poopH.delete(key);
-  if (!img || !img.isConnected) return;
-  img.style.transition = `top ${(fallSec ?? 0.2) / (spd ?? 1)}s ease-in,opacity 1.2s`;
-  void img.offsetHeight;   // 钉住起点再落(否则看不到下落)
-  requestAnimationFrame(() => { img.style.top = (to / DPR - h) + "px"; });
+  if (drops.has(key)) { drops.get(key).remove(); drops.delete(key); }
+  if (drops.size >= 8) {
+    const oldest = drops.keys().next().value;
+    drops.get(oldest).remove();
+    drops.delete(oldest);
+  }
+  const img = document.createElement("img");
+  drops.set(key, img);
+  img.dataset.poop = key;
+  img.src = dropURL;
+  img.style.left = (x / DPR - dropWidth / 2) + "px";
+  img.style.top = (Math.min(y / DPR, landingY / DPR - dropHeight)) + "px";
+  img.style.width = dropWidth + "px";
+  img.style.height = dropHeight + "px";
+  img.style.transformOrigin = "50% 100%";
+  document.body.appendChild(img);
+  const seconds = fallSec / (spd ?? 1);
+  fallTo(img, landingY / DPR, seconds);
+  const fadeAt = seconds * 1000 + (sitMs ?? 8000);
+  setTimeout(() => { img.style.opacity = "0"; }, fadeAt);
+  setTimeout(() => {
+    img.remove();
+    if (drops.get(key) === img) drops.delete(key);
+  }, fadeAt + 1400);
+});
+await listen("poop-redrop", (e) => {
+  const { id, to, fallSec, spd } = e.payload;
+  const img = drops.get(String(id ?? ""));
+  if (img?.isConnected) fallTo(img, to / DPR, (fallSec ?? 0.2) / (spd ?? 1));
 });
 
 // 特效(屏幕坐标):水花/音符/zzz/太阳。搬自 effects.ts(原在鸟窗内被 160px 裁剪)
-function imgEl(name, w, h) {
+function imgEl(name, w, h, spriteTheme = theme) {
   const img = document.createElement("img");
-  img.src = `${import.meta.env.BASE_URL}Sprites/${theme}/${name}.png`;
+  img.src = `${import.meta.env.BASE_URL}Sprites/${spriteTheme}/${name}.png`;
   img.style.width = w + "px"; img.style.height = h + "px";
   return img;
 }
-let fxSpd = 1;   // 动画速度(1=正常);时长 = 基准 / fxSpd(快→短)
-let zzzEl = null;   // zzz 单实例(macOS 池化单窗同款:每次 tick 替换,不堆叠)
-listen("fx", (e) => {
-  const { kind, x: px, y: py, dur, spd, sym, tag, theme: fxTheme, ex: pex, ey: pey } = e.payload;
-  const fxArgs = { sym };   // mood 图标参数
-  fxSpd = spd ?? 1;
-  const x = px / DPR, y = py / DPR;   // 物理 → CSS 逻辑
-  if (kind === "splash") {
-    const sp2 = 1 / fxSpd;
-    const ring = imgEl("splash_ring", 30, 30);
-    ring.style.left = (x - 15) + "px"; ring.style.top = (y - 15) + "px";
-    ring.style.transform = "scale(0.3)"; ring.style.opacity = "0.9";
-    ring.style.transition = `transform ${0.55 * sp2}s ease-out,opacity ${0.55 * sp2}s ease-out`;
-    document.body.appendChild(ring);
-    requestAnimationFrame(() => { ring.style.transform = "scale(3.2)"; ring.style.opacity = "0"; });
-    setTimeout(() => ring.remove(), 700 * sp2);
-    // 9 滴水珠:向上扇形抛出再落(macOS 同款)
-    for (let i = 0; i < 9; i++) {
-      const ang = Math.PI * 0.15 + (i / 8) * Math.PI * 0.7;
-      const dx = Math.cos(ang) * 58, dy = -Math.sin(ang) * 46 + 22;
-      const d = imgEl("splash_drop", 6, 6);
-      d.style.left = x + "px"; d.style.top = y + "px";
-      d.style.transition = `transform ${0.6 * sp2}s cubic-bezier(0.2,0.8,0.6,1),opacity ${0.6 * sp2}s`;
-      document.body.appendChild(d);
-      requestAnimationFrame(() => { d.style.transform = `translate(${dx}px,${dy}px)`; d.style.opacity = "0"; });
-      setTimeout(() => d.remove(), 650 * sp2);
+
+// 普通捕鱼的落点只由壳决定。160 点鸟窗之外的水、鱼和水花在同一小画布上合成。
+// 俯冲被打断时立即清空。以实际的 splash 事件交接到叼鱼帧，不另设捕鱼成功计时器。
+let pond = null;
+const river = imgEl("river", 0, 0);
+const ring = imgEl("splash_ring", 0, 0);
+const bead = imgEl("splash_drop", 0, 0);
+// The three fallback poses ship with this stage, with no extra IPC on arrival.
+const guestArt = __FEI_VISITOR__;
+void manifestFor(theme).catch(() => {});
+function clearPond() {
+  if (!pond) return;
+  cancelAnimationFrame(pond.frame);
+  pond.canvas.remove();
+  pond = null;
+}
+function showPond(data, speed, impact) {
+  const {x, y, scale = DPR, elapsed = 0, right = false} = data;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  if (impact && pond && pond.hit == null) {
+    pond.hit = performance.now();
+    pond.speed = speed;
+    return;
+  }
+  clearPond();
+  const canvas = document.createElement("canvas");
+  const resolution = Math.max(1, Math.min(4, scale));
+  // 同 Mac 的 184 × 124 逻辑舞台，入水点距底 17，近岸距工作区底 4。
+  const w = 184, h = 124, ox = 92, oy = 107;
+  canvas.width = Math.round(w * resolution);
+  canvas.height = Math.round(h * resolution);
+  canvas.style.cssText = "position:fixed;pointer-events:none;z-index:2";
+  const g = canvas.getContext("2d");
+  if (!g) return;
+  document.body.appendChild(canvas);
+  const now = performance.now();
+  const p = pond = {canvas, speed, start:now, hit:impact ? now : null, frame:0};
+  const ellipse = (x, y, rx, ry, fill) => {
+    g.beginPath(); g.ellipse(x, y, rx, ry, 0, 0, 2*Math.PI); g.fillStyle = fill; g.fill();
+  };
+  const wave = (x, y, r, alpha) => {
+    if (alpha <= 0) return;
+    g.save();
+    g.globalAlpha = alpha;
+    g.lineWidth = 1;
+    for (const dy of [1,0]) {
+      g.beginPath();
+      g.ellipse(x,y+dy,r,.145*r,0,0,2*Math.PI);
+      g.strokeStyle = dy ? "#117890" : "#eafff4";
+      g.stroke();
     }
+    g.restore();
+  };
+  // 银蓝背、金色尾鳍与叼起的鱼一致。尾鳍摆动和尾迹始终以同一个鱼身坐标为准。
+  function minnow(t) {
+    const u = Math.min(1, t/1.12), swim = u*u*(3-2*u);
+    const beat = Math.sin(t*24), turns = Math.sin(t*8);
+    g.save();
+    g.scale(right ? 1 : -1, 1);
+    g.translate(-40*(1-swim), (2+Math.sin(u*9)*1.4)*(1-u));
+    wave(-4,1,16+beat*2,.39);
+    ellipse(-1,5,15,2,"#0b607b55");
+    g.rotate(-.15 + .12*turns);
+    g.save(); g.translate(-9,0); g.rotate(beat*.48);
+    g.beginPath(); g.moveTo(2,0); g.lineTo(-8,-6); g.lineTo(-6,0); g.lineTo(-8,6);
+    g.closePath(); g.fillStyle="#f5af59"; g.fill(); g.restore();
+    const silver = g.createLinearGradient(0,-5,0,5);
+    silver.addColorStop(0,"#155f81"); silver.addColorStop(.45,"#7fc0ce");
+    silver.addColorStop(.65,"#fff8d8"); silver.addColorStop(1,"#d9ac6f");
+    ellipse(0,0,11,5,silver);
+    ellipse(6,-1,1.95,1.95,"#ffeab6"); ellipse(6.4,-1,1.3,1.3,"#163241");
+    ellipse(-2,2,3,1,"#f5c16f");
+    ellipse(0,3.5,14,2.2,"#32aab958");
+    ellipse(-3,2.6,9,.55,"#dbfffbcc");
+    g.restore();
+  }
+  function draw(ms) {
+    if (pond !== p || !canvas.isConnected) return;
+    const t = Math.max(0, ((ms-p.start)*speed+elapsed)/1000);
+    const hit = p.hit == null ? null : Math.max(0,(ms-p.hit)*p.speed/1000);
+    if (hit != null ? hit > 1.12 : t > 4) { clearPond(); return; }
+    const ratio = scale / DPR;
+    canvas.style.left = x/DPR-ox*ratio + "px";
+    canvas.style.top = y/DPR-oy*ratio + "px";
+    canvas.style.width = w*ratio + "px";
+    canvas.style.height = h*ratio + "px";
+    canvas.style.opacity = String(hit == null ? Math.min(1,t*6) : Math.min(1,(1.12-hit)*3));
+    g.setTransform(resolution,0,0,resolution,ox*resolution,oy*resolution);
+    g.clearRect(-ox,-oy,w,h);
+    g.save();
+    g.beginPath();
+    g.moveTo(-78,1);
+    g.bezierCurveTo(-77,-5,-46,-12,-6,-11);
+    g.bezierCurveTo(37,-12,80,-7,78,2);
+    g.bezierCurveTo(78,10,46,16,5,15);
+    g.bezierCurveTo(-39,16,-77,11,-78,1);
+    g.closePath();
+    g.fillStyle="#388e98"; g.fill();
+    g.lineWidth=1.5; g.strokeStyle="#ddfff7d0"; g.stroke();
+    g.clip();
+    if (river.naturalWidth) g.drawImage(river,310,225,565,135,-79,-12,158,28);
+    const tint = g.createLinearGradient(0,-12,0,16);
+    tint.addColorStop(0,"#92f6ec66"); tint.addColorStop(1,"#0d678c88");
+    g.fillStyle=tint; g.fillRect(-79,-12,158,28);
+    for (let i=0; i<8; i++) {
+      ellipse(-63+i*18+3*Math.sin(t*4+i),-7+(i*7)%19,4+2*Math.sin(t*3+i),.43,"#e0fffbb3");
+    }
+    if (hit == null) minnow(t);
+    else {
+      for (const delay of [0,.13,.26]) {
+        const age = hit-delay;
+        if (age > 0) wave(0,0,5+84*age,Math.max(0,1-age));
+      }
+      if (ring.naturalWidth && hit < .72) {
+        const size = 30+170*hit;
+        g.globalAlpha = 1-hit/.72;
+        g.drawImage(ring,-size/2,-size*.17,size,size*.34);
+        g.globalAlpha = 1;
+      }
+    }
+    g.restore();
+    if (hit != null && bead.naturalWidth) {
+      // 抛物线回落至水面，触水后原地展开一圈小波纹。
+      for (let i=0; i<11; i++) {
+        const angle = Math.PI*(.09+i*.082);
+        const dx = 65*Math.cos(angle), height = Math.sin(angle)*(51+i%4*7)*.62;
+        const u = hit/(.38+height*.004);
+        if (u > 1) { wave(dx, 0, 1+14*(u-1), .65-(u-1)*1.6); continue; }
+        const size = 6+i%4*1.6;
+        g.save(); g.translate(dx*u,-4*height*u*(1-u)); g.rotate((.5-u)*dx*.044);
+        g.drawImage(bead,-size/2,-size/2,size,size*1.14); g.restore();
+      }
+    }
+    p.frame = requestAnimationFrame(draw);
+  }
+  draw(now);
+}
+   // 动画速度(1=正常);时长 = 基准 / fxSpd(快→短)
+let zzzEl = null;   // zzz 单实例(macOS 池化单窗同款:每次 tick 替换,不堆叠)
+let flight = null;
+await listen("visitor-dismiss", ({payload}) => {
+  if (flight?.token === payload) flight.dispose();
+});
+await listen("visitor-speed", ({payload}) => {
+  if (Number.isFinite(payload)) flight?.clock.advance(performance.now(), Math.max(.5, Math.min(1.5, payload)));
+});
+await listen("visitors-clear", () => {
+  flight?.dispose();
+  clearPond();
+  for (const node of document.querySelectorAll("[data-visitor]")) node.remove();
+});
+await listen("fx", (e) => {
+  const { kind, x: px, y: py, dur, spd, sym, tag, ex: pex, ey: pey } = e.payload;
+  const fxArgs = { sym };   // mood 图标参数
+  const fxSpd = Number.isFinite(spd) ? Math.max(.5, Math.min(1.5,spd)) : 1;
+  const x = px / DPR, y = py / DPR;   // 物理 → CSS 逻辑
+  const unit = (e.payload.scale || DPR) / DPR;
+  if (kind === "egg" || kind === "egg_clear" || kind === "child") {
+    document.querySelectorAll('[data-visitor="egg"]').forEach(el => el.remove());
+    if (kind === "egg_clear") return;
+  }
+  if (["pond","splash","notes","droplets"].includes(kind)) {
+    void emit("log", "stage: poop fx " + kind).catch(() => {});
+  } else noteOnce("fx " + kind);
+  if (kind === "pond" || kind === "splash") {
+    showPond(e.payload, fxSpd, kind === "splash");
+  } else if (kind === "pond_clear") {
+    clearPond();
   } else if (kind === "notes") {
     // macOS 同款:3 个音符,40px,梯次 0.25s,上浮 40px,keyframe 曲线 0/12%/70%/100%
     for (let i = 0; i < 3; i++) {
@@ -163,10 +304,12 @@ listen("fx", (e) => {
   } else if (kind === "snow") {
     // 雪幕(雪天环境动画;macOS Effects.snow 同款):24 粒慢速+横向摆动 7s
     const col = document.createElement("div");
-    col.style.cssText = `position:fixed;left:${x - 230}px;top:${Math.max(y - 480, -40)}px;width:460px;height:460px;pointer-events:none;z-index:3;`;
+    document.querySelector(".fx-"+kind)?.remove();
+    col.className="fx-"+kind;
+    col.style.cssText = `position:fixed;left:${x - 230}px;top:${Math.max(y - 480, stageY/DPR - 40)}px;width:460px;height:460px;overflow:hidden;pointer-events:none;z-index:3;`;
     for (let i = 0; i < 24; i++) {
-      const d = document.createElement("div");
-      d.style.cssText = `position:absolute;width:5px;height:5px;border-radius:3px;background:rgba(235,240,246,.85);left:${Math.random() * 450}px;top:${Math.random() * 440}px;animation:kf-snow ${2.2 + Math.random() * 1.2}s linear ${Math.random() * 0.6}s 3,kf-sway ${1.4 + Math.random() * 0.8}s ease-in-out infinite alternate;`;
+      const d = imgEl("snowflake", 14, 14);
+      d.style.cssText = `position:absolute;width:14px;height:14px;opacity:.88;left:${Math.random() * 450}px;top:-15px;animation:kf-snow ${2.2 + Math.random() * 1.2}s linear -${Math.random() * 2}s infinite,kf-sway ${1.4 + Math.random() * 0.8}s ease-in-out infinite alternate;`;
       col.appendChild(d);
     }
     document.body.appendChild(col);
@@ -174,19 +317,20 @@ listen("fx", (e) => {
   } else if (kind === "mood") {
     // 状态图标(zzz 同款一眼可读):❄️寒颤/💢炸毛,两个错峰上飘淡出
     for (let i = 0; i < 2; i++) {
-      const d = document.createElement("div");
-      d.textContent = String(fxArgs.sym || "❄️");
-      d.style.cssText = `position:fixed;font-size:26px;left:${x - 13 + (i - 1) * 22}px;top:${y - 40}px;pointer-events:none;z-index:3;opacity:0;animation:kf-mood 1.6s ease-out ${i * 0.5}s forwards;`;
+      const d = imgEl(fxArgs.sym === "💢" ? "anger" : "snowflake", 30, 30);
+      d.style.cssText = `position:fixed;width:30px;height:30px;left:${x - 13 + (i - 1) * 22}px;top:${y - 40}px;overflow:hidden;pointer-events:none;z-index:3;opacity:0;animation:kf-mood 1.6s ease-out ${i * 0.5}s forwards;`;
       document.body.appendChild(d);
       setTimeout(() => d.remove(), 2800);
     }
   } else if (kind === "rain") {
     // 雨幕(躲雨环境动画;macOS Effects.rain 同款):22 根雨丝在鸟上方 420x420 柱内下落 6s
     const col = document.createElement("div");
-    col.style.cssText = `position:fixed;left:${x - 210}px;top:${Math.max(y - 460, -40)}px;width:420px;height:420px;pointer-events:none;z-index:3;`;
+    document.querySelector(".fx-"+kind)?.remove();
+    col.className="fx-"+kind;
+    col.style.cssText = `position:fixed;left:${x - 210}px;top:${Math.max(y - 460, stageY/DPR - 40)}px;width:420px;height:420px;overflow:hidden;pointer-events:none;z-index:3;`;
     for (let i = 0; i < 22; i++) {
-      const d = document.createElement("div");
-      d.style.cssText = `position:absolute;width:2px;height:16px;border-radius:1px;background:rgba(150,190,220,.55);left:${Math.random() * 414}px;top:${Math.random() * 400}px;animation:kf-rain ${0.5 + Math.random() * 0.3}s linear ${Math.random() * 0.4}s infinite;`;
+      const d = imgEl("rain", 7, 22);
+      d.style.cssText = `position:absolute;width:7px;height:22px;opacity:.75;left:${Math.random() * 414}px;top:-22px;animation:kf-rain ${0.5 + Math.random() * 0.3}s linear -${Math.random() * 0.5}s infinite;`;
       col.appendChild(d);
     }
     document.body.appendChild(col);
@@ -200,7 +344,7 @@ listen("fx", (e) => {
     const c = document.createElement("div");
     c.className = "fx fx-sun";   // 一行写全(classList 先加会被 className 覆盖 → 去重失效)
     c.style.left = (x - 60) + "px";
-    c.style.top = Math.max(y - 60, -58) + "px";   // 鸟在屏顶时太阳至少露一半(舞台钳在屏内,对齐 Mac 越屏观感)
+    c.style.top = Math.max(y - 60, stageY / DPR - 58) + "px";
     c.style.width = "120px"; c.style.height = "120px";
     const rays = imgEl("sun_rays", 120, 120); rays.classList.add("kf-sun-rot");
     const disk = imgEl("sun_disk", 58, 58);
@@ -218,93 +362,117 @@ listen("fx", (e) => {
       const sz = 6 + Math.random() * 3;
       const d = imgEl("splash_drop", sz, sz);
       d.style.left = x + "px"; d.style.top = y + "px";
-      d.style.transition = `transform ${0.5 * sp2}s ease-out,opacity ${0.55 * sp2}s ease-out`;
       document.body.appendChild(d);
       const dx = Math.cos(ang) * dist, dy = Math.sin(ang) * dist * 0.8;
-      requestAnimationFrame(() => { d.style.transform = `translate(${dx}px,${dy}px)`; d.style.opacity = "0"; });
+      d.animate([{transform:"translate(0,0)",opacity:1},
+        {transform:`translate(${dx}px,${dy}px)`,opacity:0}],
+        {duration:550*sp2,easing:"ease-out",fill:"forwards"});
       setTimeout(() => d.remove(), 600 * sp2);
     }
   } else if (kind === "visitor" || kind === "child") {
     // 访客鸟/小鸟跟班(v1.5.x 成长;macOS VisitorService 同款参数):
     // visitor=屏边进→鸟旁停 2.2s(对唱)→飞出 8s;child=0.6× 绕鸟两圈 5.5s
     const isChild = kind === "child";
+    flight?.dispose();
+    const token = isChild ? null : e.payload.token;
+    const style = ["bow", "hop", "echo"][Math.floor(Math.random() * 3)];
     // CSS 逻辑尺寸(勿 /DPR:/DPR=物理钉死 160,125% 缩放下比主鸟窗口=160×DPR 小一截——老板实锤二连)
-    const sz = isChild ? 96 : 160;   // 0.6× 小鸟 / 1.0× 访客(与主鸟同身量)
-    // 访客穿自己的皮肤(老板令:别的小鸟带着自己的皮肤来串门);Rust 已校验过主题名,空 = 本机
-    const vTheme = fxTheme || theme;
-    const img = imgEl("visitor_fly_2", sz, sz);
-    img.src = `${import.meta.env.BASE_URL}Sprites/${vTheme}/visitor_fly_2.png`;   // 首帧就穿对皮肤(imgEl 默认本机主题)
+    const sz = (isChild ? 96 : 160)*unit;
+    const vTheme = theme;
+    const img = new Image();
+    img.style.width = img.style.height = sz + "px";
+    img.src = guestArt.visitor_fly_2;
+    const drawVisitor = stagePlayer(img, vTheme, guestArt);
+    img.dataset.visitor = kind;
     img.style.position = "absolute"; img.style.willChange = "left,top";
     // 防御(老板实测:左上角卡死一只粉鸟):先钉初始位置再入 DOM——
     // 此前首帧 rAF 前以默认(0,0)渲染;step 一旦抛异常元素永不移除=僵尸贴图
     img.style.left = (x - sz / 2) + "px";
     img.style.top = (y - sz / 2) + "px";
     document.body.appendChild(img);
-    const stopAt = 0.42, pauseDur = 2.2, total = isChild ? 5.5 : 8.0;
-    const W = innerWidth, H = innerHeight;
+    const stopAt = 0.5, pauseDur = 2.2, total = isChild ? 5.5 : 8.0;
+    const [x0,y0,W,H] = e.payload.area?.map(v=>v/DPR) ?? [stageX/DPR, stageY/DPR, innerWidth, innerHeight];
     // 路径:child=绕鸟两圈(48 点)+拉远;visitor=左/右进→停鸟旁→另一侧出
     let pts = [];
     if (isChild) {
       // 从蛋位(孵化传入的真实破壳点)爬升入圈再绕飞
-      const ex = (pex ?? (x * DPR + 50)) / DPR, ey = (pey ?? (y * DPR + 30)) / DPR;
-      pts.push([ex, ey], [x, y - 117 / DPR]);
+      const ex = pex == null ? x + 50 : pex / DPR, ey = pey == null ? y + 30 : pey / DPR;
+      pts.push([ex, ey], [x, y - 117*unit]);
       for (let i = 0; i <= 48; i++) {
         const a = (i / 48) * Math.PI * 4;
-        pts.push([x + Math.cos(a) * 130 / DPR, y + Math.sin(a) * 91 / DPR]);
+        pts.push([x + Math.cos(a)*130*unit, y + Math.sin(a)*91*unit]);
       }
-      pts.push([x + 312 / DPR, y + 195 / DPR]);
+      pts.push([x + 312*unit, y - 195*unit]);
     } else {
       const fromLeft = Math.random() < 0.5;
-      const enter = [fromLeft ? -sz : W + sz, H * (0.15 + Math.random() * 0.3)];
-      const stop = [Math.min(Math.max(x + (fromLeft ? 90 : -90), 90), W - 90), Math.max(y - 60, 200)];   // 逻辑 90/60(macOS 同款;勿 /DPR)
-      const exit = [fromLeft ? W + sz : -sz, H * (0.15 + Math.random() * 0.4)];
+      const enter = [x0 + (fromLeft ? -sz : W + sz), y0 + H * (0.15 + Math.random() * 0.3)];
+      const toward = x-x0 > W/2 ? -1 : 1;
+      const stop = [Math.min(Math.max(x + toward*114*unit, x0 + 90*unit), x0 + W - 90*unit),
+        Math.min(y0 + H - 86*unit, Math.max(y - 60*unit, y0 + 114*unit))];
+      const exit = [x0 + (fromLeft ? W + sz : -sz), y0 + H * (0.15 + Math.random() * 0.4)];
       pts = [enter, stop, exit];
     }
+    img.style.left = (pts[0][0] - sz/2) + "px";
+    img.style.top = (pts[0][1] - sz/2) + "px";
+    img.style.transform = pts[1][0] > pts[0][0] ? "scaleX(-1)" : "";
     const flyDur = Math.max(0.1, total - (isChild ? 0 : pauseDur));
     const pauseStart = isChild ? -1 : stopAt * flyDur;
-    const flySeq = ["visitor_fly_1", "visitor_fly_2", "visitor_fly_3", "visitor_fly_2"];
-    const idleSeq = ["visitor_idle_0", "visitor_idle_1", "visitor_idle_0", "visitor_idle_blink"];
-    const singSeq = ["visitor_sing_0", "visitor_sing_1"];
-    const t0 = performance.now();
-    let sang = false;
+    const clock = new VisitorClock(performance.now(), fxSpd);
     let tagEl = null;   // 名牌:起飞 0.4s 后出现并每帧跟飞(老板令:跟着鸟走,不是停留才闪现)
     let lastX = null;   // 朝向跟随(macOS 同款)
-    const dropTag = () => { if (tagEl) { tagEl.remove(); tagEl = null; } };
+    const dispose = () => {
+      img.remove();
+      tagEl?.remove();
+      if (flight?.dispose === dispose) flight = null;
+    };
+    flight = { token, clock, dispose };
     const step = (now) => {
-      try { stepInner(now); } catch (e) { img.remove(); dropTag(); try { emit("log", "fx visitor/child 异常自清:" + (e && e.stack ? e.stack : e)); } catch { /* */ } }   // 带堆栈:下次崩=精确行号
+      try { stepInner(now); } catch (e) { dispose(); try { emit("log", "fx visitor/child 异常自清:" + (e && e.stack ? e.stack : e)); } catch { /* */ } }   // 带堆栈:下次崩=精确行号
     };
     const stepInner = (now) => {
-      const t = (now - t0) / 1000 / (1 / fxSpd);   // 受全局动画速度
-      if (t >= total) { img.remove(); dropTag(); return; }
+      if (!img.isConnected || flight?.dispose !== dispose) { dispose(); return; }
+      const t = clock.advance(now);
+      if (t >= total) { dispose(); return; }
       const inPause = !isChild && t >= pauseStart && t < pauseStart + pauseDur;
+      const pose = inPause ? visitorPose(style, t - pauseStart) : null;
       let px, py, seq;
       if (inPause) {
-        if (!sang && t >= pauseStart + 0.3) { sang = true; }   // 落定半拍后开唱(macOS 同款)
-        seq = sang ? singSeq : idleSeq;
+        seq = pose.sequence;
         px = pts[1][0]; py = pts[1][1];   // 停留点
       } else {
         const tt = (pauseStart >= 0 && t >= pauseStart + pauseDur) ? t - pauseDur : t;
         const prog = Math.max(0, Math.min(1, tt / flyDur));   // 双向钳制:负值=负索引=pts[undefined] 崩(老板实锤"没鸟飞过来"的同款自清)
-        const f = prog * (pts.length - 1);
+        // Interpolate each leg separately to meet the same perch on arrival and departure.
+        const f = isChild ? prog * (pts.length - 1)
+          : prog < stopAt ? prog/stopAt : 1 + (prog-stopAt)/(1-stopAt);
         const i = Math.min(pts.length - 2, Math.floor(f));
         const seg = f - i;
         px = pts[i][0] + (pts[i + 1][0] - pts[i][0]) * seg;
         py = pts[i][1] + (pts[i + 1][1] - pts[i][1]) * seg;
-        seq = flySeq;
+        seq = "visitor_fly";
       }
-      img.src = `${import.meta.env.BASE_URL}Sprites/${vTheme}/${seq[Math.floor(t / 0.12) % seq.length]}.png`;
+      // Check the frame painted since the previous rAF, before swapping img.src.
+      const visible = pose && !document.hidden && img.complete && img.naturalWidth > 0;
+      drawVisitor(seq, pose?.phase ?? t);
       img.style.left = (px - sz / 2) + "px";
       img.style.top = (py - sz / 2) + "px";
-      // 名牌跟飞:起飞半拍后挂上,随鸟每帧走(演出收尾/异常自清时 dropTag)
+      // 名牌跟飞:起飞半拍后挂上,随鸟每帧走(随演出结束或中断一起移除)
       if (tag && !tagEl && t >= 0.4) {
         tagEl = document.createElement("div");
+        tagEl.dataset.visitor = "label";
         tagEl.textContent = String(tag);
-        tagEl.style.cssText = "position:fixed;transform:translateX(-50%);padding:2px 8px;border-radius:7px;background:rgba(38,38,40,.92);color:#fff;font-size:11px;font-weight:600;pointer-events:none;z-index:4;white-space:nowrap;";
+        tagEl.style.cssText = "position:fixed;transform:translateX(-50%);padding:3px 10px;border-radius:12px;background:#123f49;color:#fff9ed;box-shadow:0 2px 6px #123f4930;font-size:11px;font-weight:600;pointer-events:none;z-index:4;white-space:nowrap;";
         document.body.appendChild(tagEl);
       }
       if (tagEl) { tagEl.style.left = px + "px"; tagEl.style.top = (py - sz / 2 - 30) + "px"; }
       // 朝向跟随水平速度(macOS 同款):向右飞镜像,不倒着飞
-      if (lastX != null && Math.abs(px - lastX) > 1) img.style.transform = (px > lastX) ? "scaleX(-1)" : "";
+      if (pose) {
+        img.style.transform = "translateY(" + (-pose.lift*unit) + "px) scaleX(" + (px < x ? -1 : 1) + ") rotate(" + pose.tilt + "rad)";
+        // The first decoded contact frame must have had time to paint before we reply.
+        if (clock.shouldAnswer(t - pauseStart, seq === "visitor_sing", visible)) {
+          invoke("visitor_landed", { token, tagged: tag != null }).catch(err => noteOnce("visitor landing", String(err)));
+        }
+      } else if (lastX != null && Math.abs(px - lastX) > .01) img.style.transform = (px > lastX) ? "scaleX(-1)" : "";
       lastX = px;
       requestAnimationFrame(step);
     };
@@ -312,68 +480,71 @@ listen("fx", (e) => {
   } else if (kind === "toast") {
     // LAN 事件气泡(收到鱼/串门):鸟旁浮动通知,3s 淡出——托盘行只在开菜单时可见,等于没通知
     const el = document.createElement("div");
+    el.dataset.visitor = "toast";
     el.textContent = String(tag || "");
-    el.style.cssText = `position:fixed;left:${Math.min(Math.max(x - 90, 12), innerWidth - 220)}px;top:${Math.max(y - 120, 12)}px;padding:6px 12px;border-radius:10px;background:rgba(38,38,40,.88);color:#fff;font-size:12.5px;font-weight:500;pointer-events:none;z-index:9;transition:opacity .6s;white-space:nowrap;`;
+    el.style.cssText = `position:fixed;left:${Math.min(Math.max(x - 90, stageX/DPR + 12), stageX/DPR + innerWidth - 220)}px;top:${Math.max(y - 120, stageY/DPR + 12)}px;padding:7px 14px;border:1px solid #9bc9bf;border-radius:16px;background:#fff9ed;color:#123f49;box-shadow:0 3px 10px #123f4926;font-size:12.5px;font-weight:500;pointer-events:none;z-index:9;transition:opacity .6s;white-space:nowrap;`;
     document.body.appendChild(el);
     setTimeout(() => { el.style.opacity = "0"; }, 2400);
     setTimeout(() => el.remove(), 3200);
   } else if (kind === "egg") {
-    // 蛋摇摆(孵化彩蛋;macOS eggWobble 同款节奏):egg_1/2 交替,每四拍回 0,2.4s
-    const img = imgEl("egg_0", 140 / DPR, 140 / DPR);
+    // 以 EggFly 的 2.6 秒为准，按本次动作的速度播完整段，然后从同一蛋位起飞。
+    const side = 70*unit, duration = dur || 2.6;
+    const img = imgEl("egg_0", side, side);
+    const drawEgg = stagePlayer(img, theme);
+    img.dataset.visitor = "egg";
     img.style.position = "absolute";
-    img.style.left = (x - 70 / DPR) + "px";
-    img.style.top = (y - 70 / DPR) + "px";
+    img.style.left = (x - side/2) + "px";
+    img.style.top = (y - side/2) + "px";
     document.body.appendChild(img);
     const t0 = performance.now();
     const step = (now) => {
-      const t = (now - t0) / 1000;
-      if (t >= 2.4) { img.remove(); return; }
-      const tick = Math.floor(t / 0.24);
-      img.src = `${import.meta.env.BASE_URL}Sprites/${theme}/egg_${tick % 4 === 3 ? 0 : (tick % 2 === 0 ? 1 : 2)}.png`;
+      if (!img.isConnected) return;
+      const t = (now - t0) / 1000 * fxSpd;
+      if (t >= duration) { img.remove(); return; }
+      drawEgg("egg", t, duration);
       requestAnimationFrame(step);
     };
     requestAnimationFrame(step);
   }
 });
 // 树枝(屏幕坐标):悬空落脚的预显树枝——鸟到之前树枝先到
-const branchImg = document.createElement("img");
-branchImg.style.position = "fixed";
-branchImg.style.width = "160px"; branchImg.style.height = "60px";
-branchImg.style.pointerEvents = "none"; branchImg.style.display = "none";
+const branchImg = imgEl("branch",160,60);
+branchImg.style.display = "none";
 document.body.appendChild(branchImg);
-listen("branch", (e) => {
-  const { show, x: bx, y: by, theme } = e.payload;
-  const x = bx / DPR, y = by / DPR;   // 物理 → CSS
-  if (!show) { branchImg.style.display = "none"; return; }
-  branchImg.src = `${import.meta.env.BASE_URL}Sprites/${theme}/branch.png`;
-  branchImg.style.left = (x - 80) + "px";     // 居中于脚点
-  branchImg.style.top = (y - 30) + "px";      // 枝面中线(60px 高的 30px 处)托住脚
-  branchImg.style.display = "block";
-});
-
-// 地面阴影(逻辑坐标):锚定地面、鸟正下方,飞高变大变淡
-const shadowImg = document.createElement("img");
-shadowImg.style.position = "fixed";
-shadowImg.style.width = "150px"; shadowImg.style.height = "40px";
-shadowImg.style.pointerEvents = "none"; shadowImg.style.display = "none";
+const shadowImg = imgEl("shadow",150,40);
+shadowImg.style.display = "none";
 document.body.appendChild(shadowImg);
-listen("shadow", (e) => {
-  const { show, x: sx, y: sy, w: sw2, h: sh2, opacity, theme: th } = e.payload;
-  const x = sx / DPR, y = sy / DPR, w = sw2, h = sh2;   // 物理 → CSS(尺寸已是逻辑量)
-  if (!show) { shadowImg.style.display = "none"; return; }
-  if (th && shadowImg.dataset.t !== th) { shadowImg.dataset.t = th; shadowImg.src = `${import.meta.env.BASE_URL}Sprites/${th}/shadow.png`; }   // 同主题不重设(重设会触发解码/布局)
-  shadowImg.style.width = w + "px"; shadowImg.style.height = h + "px";
-  shadowImg.style.left = (x - w / 2) + "px";
-  shadowImg.style.top = (y - h / 2) + "px";
-  shadowImg.style.opacity = String(opacity);
-  shadowImg.style.display = "block";
-});
+// 鸟和舞台可能位于不同 DPI 的显示屏。尺寸先用鸟的缩放换成物理量，再由舞台换成 CSS。
+let branchState, shadowState;
+function placeFooting(img, data) {
+  if (!data?.show) { img.style.display = "none"; return; }
+  const { x, y, w = 160, h = 60, scale = DPR, opacity = 1 } = data;
+  const ratio = scale / DPR;
+  img.style.width = w*ratio + "px"; img.style.height = h*ratio + "px";
+  img.style.left = x/DPR - w*ratio/2 + "px"; img.style.top = y/DPR - h*ratio/2 + "px";
+  img.style.opacity = String(opacity);
+  img.style.display = "block";
+  noteOnce(img === branchImg ? "branch" : "shadow", "scale=" + scale + " dpr=" + DPR);
+}
+await listen("branch", (e) => { branchState = e.payload; placeFooting(branchImg, branchState); });
+await listen("shadow", (e) => { shadowState = e.payload; placeFooting(shadowImg, shadowState); });
+function refreshFooting() {
+  placeFooting(branchImg, branchState);
+  placeFooting(shadowImg, shadowState);
+}
+window.addEventListener("resize", refreshFooting);
 
-listen("stage-origin", (e) => {   // 舞台建在虚拟桌面原点,body 平移回 (0,0) 语义
-  const { x, y } = e.payload;
-  document.body.style.transform = `translate(${-x}px, ${-y}px)`;
+await listen("stage-origin", (e) => {   // 舞台建在虚拟桌面原点,body 平移回 (0,0) 语义
+  stageX = e.payload.x;
+  stageY = e.payload.y;
+  placeStage();
+  refreshFooting();
+  noteOnce("origin", "dpr=" + DPR + " css=" + innerWidth + "x" + innerHeight);
 });
-emit("child-ready", "poop");   // 告诉 Rust 这里的监听已注册(握手:这之前发来的事件会丢)
+await emit("child-ready", "poop");   // 告诉 Rust 这里的监听已注册(握手:这之前发来的事件会丢)
+  setInterval(() => {
+    if (!document.hidden) emit("stage-heartbeat","poop").catch(()=>{});
+  }, 15000);
 } catch (err) {
   emit("log", "stage poop: 模块初始化失败 " + (err && err.stack || err)).catch(() => {});
   throw err;
