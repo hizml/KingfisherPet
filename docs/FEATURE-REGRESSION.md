@@ -50,7 +50,7 @@ mkdir -p build/regression
 KF_CHECK_ROOT="$PWD/build/regression" bash tools/run_tests.sh
 ```
 
-「Mac 单测」指 [kf-tests](../Tests/KingfisherPetTests/main.swift)。其他 Mac 标签均由 [应用验收脚本](../tools/check_v2.py) 启动真实 AppKit 程序，单独偏好、单独输出，`audio` 会播放短音效。可只重跑某组，例如 `bash tools/run_tests.sh scene_weather scene_fish scene_guests`。检查退出码、打印的 `kf-v2-*` 目录、每组 `kf_debug.log` 的 `TEST … PASS`、追踪对账和 PNG。`scene_*` 注入已解析事件，不请求线上天气或给真实邻居发消息。`ui` 和 `more` 均可加 `-en` 验英文。
+「Mac 单测」指 [kf-tests](../Tests/KingfisherPetTests/TestMain.swift)。其他 Mac 标签均由 [应用验收脚本](../tools/check_v2.py) 启动真实 AppKit 程序，单独偏好、单独输出，`audio` 会播放短音效。可只重跑某组，例如 `bash tools/run_tests.sh scene_weather scene_fish scene_guests`。检查退出码、打印的 `kf-v2-*` 目录、每组 `kf_debug.log` 的 `TEST … PASS`、追踪对账和 PNG。`scene_*` 注入已解析事件，不请求线上天气或给真实邻居发消息。`ui` 和 `more` 均可加 `-en` 验英文。
 
 ### Windows
 

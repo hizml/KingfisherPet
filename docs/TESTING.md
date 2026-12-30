@@ -34,7 +34,7 @@ Mac 有场景回归(带追踪对账)加人工;**Windows 这一层是空的**:壳
 
 ## Mac 纯逻辑单测
 
-`Tests/KingfisherPetTests/main.swift`,零依赖 runner(本机命令行工具没有 XCTest / swift-testing),断言失败 exit 1。
+`Tests/KingfisherPetTests/TestMain.swift`,零依赖 runner(本机命令行工具没有 XCTest / swift-testing),断言失败 exit 1。
 
 ## Mac 场景回归
 
