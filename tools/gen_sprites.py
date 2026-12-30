@@ -6,8 +6,13 @@
 几何绘制路径(draw_kingfisher / draw_egg)对所有主题一致,只换调色板;
 再叠加每个主题的"后处理器"(对 flat 成品帧做风格转换)。
 
-输出到 ../Resources/Sprites/<theme>/{*.png, sprites.json},
+输出到 ../Resources/Sprites/<theme>/{*.png, sprites.json, hit.bin},
 以及 ../Resources/peep_*.wav(多种叫声,不随主题变)。
+
+hit.bin 是点击穿透用的命中掩码:只有 Windows 用(它的壳在 Rust 里,不解码 PNG);
+Mac 的 PetView 在运行时读帧的 alpha,不需要它。加了帧记得重跑(或 `gen_sprites.py --hit-only`)。
+Windows 侧不镜像这个文件:src-tauri 在编译期用 include_bytes! 把六个主题的掩码嵌进二进制
+(前端资源在生产包里是嵌进程序的,运行时磁盘上没有它可读)。
 
 主题清单见 THEMES:flat / clay / pixel / neon / ink / watercolor。
 """
@@ -1050,6 +1055,47 @@ VISITOR_FRAMES = [
 ]
 
 
+# ── 命中掩码(Windows 壳的点击穿透)──
+# "光标在不在鸟身上"在 Windows 上由 Rust 壳判定,它不解码 PNG,读的是这里的 hit.bin:
+# 每个贴图序列一张 n×n 的"实体格"表(该序列各帧里 alpha > 16 的像素取并集,缩到 80×80,按位打包)。
+# 格式:KFHIT1(6 字节)+ n(1 字节,每边格数)+ 条数(1 字节,按 kf-core `Anim` 的声明顺序)
+#       + 条数 × ceil(n×n/8) 字节(每个序列从最高位起、一行接一行)。
+# 解析在 windows/src-tauri/src/shell/input.rs;两边一起改。
+HIT_GRID = 80
+HIT_STATES = ["idle", "walk", "fly", "hover", "dive", "fly_fish", "eat", "sing", "watch", "sun",
+              "sleep", "happy", "egg", "dead", "poop", "peck", "hide", "shake", "puff", "shiver", "forage"]
+HIT_ALPHA = 16          # 与 PetView.hitTest / 旧版 hittest.ts 同阈值
+
+
+def write_hit_masks(theme, sequences):
+    from PIL import ImageChops
+    n = HIT_GRID
+    row_bits = n * n
+    out = bytearray(b"KFHIT1" + bytes([n, len(HIT_STATES)]))
+    solid_total = 0
+    for state in HIT_STATES:
+        union = Image.new("L", (n, n), 0)
+        for frame in sequences[state]:
+            img = Image.open(os.path.join(OUT_BASE, theme, frame + ".png")).convert("RGBA")
+            mask = img.getchannel("A").point(lambda v: 255 if v > HIT_ALPHA else 0)
+            # 缩成格子:格内只要有一个实体像素,平均下来就 > 0
+            union = ImageChops.lighter(union, mask.resize((n, n), Image.Resampling.BOX))
+        bits = bytearray((row_bits + 7) // 8)
+        solid = 0
+        for y in range(n):
+            for x in range(n):
+                if union.getpixel((x, y)) > 0:
+                    i = y * n + x
+                    bits[i >> 3] |= 0x80 >> (i & 7)
+                    solid += 1
+        solid_total += solid
+        out += bits
+    with open(os.path.join(OUT_BASE, theme, "hit.bin"), "wb") as f:
+        f.write(out)
+    print(f"  wrote {theme}/hit.bin({len(HIT_STATES)} 序列 × {n}×{n},实体格共 {solid_total})")
+    return solid_total
+
+
 def render_all_frames(theme, pal, post):
     print(f"=== 主题 {theme}({THEME_NAMES[theme]})===")
     for name, kw in FRAMES:
@@ -1114,6 +1160,7 @@ def render_all_frames(theme, pal, post):
     with open(os.path.join(OUT_BASE, theme, "sprites.json"), "w") as f:
         json.dump(seq, f, indent=2)
     print(f"  wrote {theme}/sprites.json")
+    write_hit_masks(theme, seq["sequences"])
 
     # 检查图
     montage_for(theme, [
@@ -1179,8 +1226,14 @@ def mirror_to_windows():
     print(f"  mirrored {copied} files -> windows/public/ (清理孤儿 {removed})")
 
 
-def main():
+def main(hit_only=False):
     os.makedirs(OUT_BASE, exist_ok=True)
+    if hit_only:
+        # 只重出命中掩码(帧没变、只是补掩码 / 掩码算法改了)
+        for theme in THEME_NAMES:
+            with open(os.path.join(OUT_BASE, theme, "sprites.json"), encoding="utf-8") as f:
+                write_hit_masks(theme, json.load(f)["sequences"])
+        return
     for theme in THEME_NAMES:
         pal = palette_for(theme)
         post = POSTPROCESSORS[theme]
@@ -1319,7 +1372,10 @@ def gen_peep():
 
 
 if __name__ == "__main__":
-    main()
-    gen_colors()
-    gen_peep()
+    import sys
+    hit_only = "--hit-only" in sys.argv[1:]
+    main(hit_only=hit_only)
+    if not hit_only:
+        gen_colors()
+        gen_peep()
     mirror_to_windows()   # 评审 B4:最后一步——colors.json/peep wav 落盘后再镜像,否则 Win 树拿上一代

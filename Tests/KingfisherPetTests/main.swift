@@ -252,7 +252,8 @@ enum TestMain {
         }
         expect("昼夜×天气 6 档×5 时段布局守恒(或增益叠加钳 0)", wxConserveOK)
 
-        // MARK: - 成长系统(Growth;Windows tests/growth.test.mjs 同一用例口径)
+        // MARK: - 成长系统(状态与规则都在 kf-core 的脑里;Windows tests/growth.test.mjs 同一用例口径)
+        // 这里经 Swift 包装直打真脑(走 C ABI,与运行时同一条路),不是另抄一份规则。
         print("[成长系统]")
         expect("档位换算:19 陌生/20 相识/39 相识/40 熟悉/59 熟悉/60 亲近/80 亲密/100 缘定一生", {
             Growth.Stage.of(intimacy: 19) == .stranger && Growth.Stage.of(intimacy: 20) == .acquainted
@@ -266,40 +267,94 @@ enum TestMain {
             let ps = [Growth.Stage.stranger, .acquainted, .familiar, .close, .intimate, .bonded].map { $0.affectionChance }
             return ps[0] == 0 && ps == ps.sorted() && ps.last! <= 0.05
         }())
-        let gSaved = Growth.shared.intimacy
-        let gHatchCount = Growth.shared.hatchCount
-        Growth.shared.intimacy = 95
-        expect("add 钳制到 100:95+8 → 100(实际生效 5;绕过日限)", Growth.shared.add(8, bypassDailyCap: true) == 5 && Growth.shared.intimacy == 100)
-        expect("shouldHatch:满级即待演(不再一次性)", Growth.shared.shouldHatch == true)
-        Growth.shared.markHatched()
-        expect("孵化结算:回落「熟悉」40 + 计数+1", Growth.shared.intimacy == 40
-               && Growth.shared.hatchCount == gHatchCount + 1 && Growth.shared.shouldHatch == false)
-        // 每日获取上限(经济重调:防几小时养满)
-        Growth.shared.intimacy = 10
-        let td = Date(timeIntervalSince1970: 1_800_000_000)
-        expect("每日上限:10+30 → 生效 30(恰满)", Growth.shared.add(30, now: td) == 30 && Growth.shared.intimacy == 40)
-        expect("每日上限:当日已满,再加分 0 生效", Growth.shared.add(5, now: td) == 0 && Growth.shared.intimacy == 40)
-        expect("跨天滚动:上限重置再 +5", Growth.shared.add(5, now: td.addingTimeInterval(26 * 3600)) == 5 && Growth.shared.intimacy == 45)
-        // 喂鱼冷却 30 分钟(经济重调,原 10 分钟)
-        let t0 = Date(timeIntervalSince1970: 1_000_000)
-        expect("喂鱼冷却:首喂通过", Growth.shared.feedAllowed(now: t0) == true)
-        expect("喂鱼冷却:t+29min 拒绝", Growth.shared.feedAllowed(now: t0.addingTimeInterval(29 * 60)) == false)
-        expect("喂鱼冷却:t+30min01s 放行", Growth.shared.feedAllowed(now: t0.addingTimeInterval(1801)) == true)
+
+        // —— 脑里的成长规则(经 Swift 包装)——
+        // 只在需要时才 tick:think 排了也不会自己触发,每一步的结果都是确定的
+        func world() -> KFCore.World {
+            KFCore.World(screen: KFCore.Screen(w: 1440, h: 900, visible: KFCore.Rect(x: 0, y: 25, w: 1440, h: 805)),
+                         origin: KFCore.Point(x: 1250, y: 671), cursor: KFCore.Point(x: 700, y: 500),
+                         hour: 12, today: 20_000, activity: 0.5, speed: 1, peckScreen: true,
+                         lanEnabled: false, lanDuet: true, perchedRect: nil)
+        }
+        func growthCommands(_ cmds: [KFCore.Command]) -> [KFCore.Growth] {
+            cmds.compactMap { if case .growth(let g) = $0 { return g } else { return nil } }
+        }
+        let brain = KFCore.Brain(seed: 7)
+        brain.send(.launch(saved: nil), now: 1000, world: world())
+        let launchCmds = brain.takeCommands()
+        expect("启动:亲密度 / 孵化次数从 0 起,破壳而出", brain.growth.intimacy == 0 && brain.growth.hatchCount == 0
+               && launchCmds.contains { if case .cue(.hatch) = $0 { return true } else { return false } })
+        expect("启动后脑要节拍(破壳计时)", brain.wantsTick)
+        brain.tick(now: 2600, world: world())
+        expect("破壳 1.4s 后回到 idle", brain.anim == .idle && !brain.isBusy)
         // 抚摸(点击)冷却 60 秒(防狂点秒满)
-        let t2 = Date(timeIntervalSince1970: 2_000_000)
-        expect("抚摸冷却:首点通过", Growth.shared.petAllowed(now: t2) == true)
-        expect("抚摸冷却:t+59s 拒绝", Growth.shared.petAllowed(now: t2.addingTimeInterval(59)) == false)
-        expect("抚摸冷却:t+61s 放行", Growth.shared.petAllowed(now: t2.addingTimeInterval(61)) == true)
-        let t0b = Date(timeIntervalSince1970: 3_000_000)
-        expect("冷却时钟回拨不锁死(评审 A9)", Growth.shared.feedAllowed(now: t0b) == true
-               && Growth.shared.feedAllowed(now: t0b.addingTimeInterval(-3600)) == true)
-        // 还原(别污染宿主机设置)
-        Growth.shared.intimacy = gSaved
-        UserDefaults.standard.set(gHatchCount, forKey: "kingfisher.growth.hatchCount")
-        UserDefaults.standard.removeObject(forKey: "kingfisher.growth.dayGain")
-        UserDefaults.standard.removeObject(forKey: "kingfisher.growth.dayStamp")
-        UserDefaults.standard.removeObject(forKey: "kingfisher.growth.lastFeedAt")
-        UserDefaults.standard.removeObject(forKey: "kingfisher.growth.lastPetAt")
+        brain.send(.click, now: 2700, world: world())
+        // 这次点击发两条成长通知(占冷却时刻一条、加分一条);壳每条都原样落盘,看最后一条即可
+        expect("抚摸:首点 +1,并通知壳持久化", brain.growth.intimacy == 1 && brain.growth.lastPetMs == 2700
+               && growthCommands(brain.takeCommands()).last
+                   == KFCore.Growth(intimacy: 1, lastPetMs: 2700, day: 20_000, dayGain: 1))
+        brain.tick(now: 3600, world: world())   // happy 0.8s 结束
+        brain.send(.click, now: 2700 + 59_000, world: world())
+        expect("抚摸冷却:t+59s 只害羞不计分", brain.growth.intimacy == 1 && brain.growth.lastPetMs == 2700)
+        brain.send(.click, now: 2700 + 61_000, world: world())
+        expect("抚摸冷却:t+61s 放行", brain.growth.intimacy == 2 && brain.growth.lastPetMs == 2700 + 61_000)
+        // 喂鱼冷却 30 分钟(经济重调,原 10 分钟)
+        brain.send(.menu(.feed), now: 70_000, world: world())
+        expect("喂鱼:首喂 +5", brain.growth.intimacy == 7 && brain.growth.lastFeedMs == 70_000)
+        brain.send(.menu(.feed), now: 70_000 + 29 * 60_000, world: world())
+        expect("喂鱼冷却:t+29min 只播吃不给分", brain.growth.intimacy == 7 && brain.growth.lastFeedMs == 70_000)
+        brain.send(.menu(.feed), now: 70_000 + 1_800_000, world: world())
+        expect("喂鱼冷却:t+30min 放行", brain.growth.intimacy == 12 && brain.growth.lastFeedMs == 70_000 + 1_800_000)
+        brain.send(.menu(.feed), now: 70_000, world: world())
+        expect("冷却时钟回拨不锁死(评审 A9):回拨后照常可喂", brain.growth.intimacy == 17 && brain.growth.lastFeedMs == 70_000)
+        // 每日获取上限 30(经济重调:防几小时养满)
+        brain.overrideGrowth(KFCore.Growth(intimacy: 10, day: 20_000))
+        brain.send(.screenChanged, now: 5_000_000, world: world())   // 让脑认下"今天"
+        let capped1 = brain.addGrowth(30, bypassDailyCap: false)
+        let capped2 = brain.addGrowth(5, bypassDailyCap: false)
+        expect("每日上限:10+30 → 生效 30(恰满),再加分 0 生效", capped1 == 30 && capped2 == 0 && brain.growth.intimacy == 40)
+        var tomorrow = world()
+        tomorrow.today = 20_001
+        brain.send(.screenChanged, now: 5_000_001, world: tomorrow)
+        let rolled = brain.addGrowth(5, bypassDailyCap: false)
+        expect("跨天滚动:上限重置再 +5", rolled == 5 && brain.growth.intimacy == 45 && brain.growth.dayGain == 5)
+        brain.overrideGrowth(KFCore.Growth(intimacy: 95, day: 20_001, dayGain: 5))
+        let clamped = brain.addGrowth(8, bypassDailyCap: true)
+        expect("add 钳制到 100:95+8 → 100(实际生效 5;绕过日限)", clamped == 5 && brain.growth.intimacy == 100)
+        expect("shouldHatch:满级即待演(不再一次性)", brain.growth.intimacy >= 100 && brain.growth.hatchCount == 0)
+        // 满级后下一次 think 触发孵化彩蛋:计数 +1、亲密度回落「熟悉」40,并通知壳
+        brain.send(.forceIdle, now: 6_000_000, world: world())
+        brain.tick(now: 6_010_000, world: world())
+        expect("孵化结算(think 拍触发):回落「熟悉」40 + 计数+1", brain.growth.hatchCount == 1
+               && brain.growth.intimacy == 40 && brain.anim == .poop
+               && growthCommands(brain.takeCommands()).contains(brain.growth))
+
+        // —— App 侧门面:没有执行器时读的是持久化值;读写是纯函数(独立 suite,不碰宿主机鸟)——
+        let suiteName = "kf-tests.growth.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suiteName) ?? .standard
+        defer { ud.removePersistentDomain(forName: suiteName) }
+        let gDay: Int64 = 20_000
+        expect("持久化:没存过 → 全 0", Growth.load(from: ud, today: gDay)
+               == KFCore.Growth(intimacy: 0, hatchCount: 0, day: gDay, dayGain: 0))
+        ud.set(true, forKey: "kingfisher.growth.hatched")
+        expect("持久化:旧版一次性孵化标志迁移成计数 1", Growth.load(from: ud, today: gDay).hatchCount == 1)
+        let g = KFCore.Growth(intimacy: 33, hatchCount: 2, lastFeedMs: 1_000, lastPetMs: 2_000, day: gDay, dayGain: 9)
+        expect("持久化:写入回报「有变化」", Growth.save(g, to: ud))
+        let back = Growth.load(from: ud, today: gDay)
+        expect("持久化:往返一致(含冷却时刻 / 日期 / 每日获取量)", back == g, "\(back) vs \(g)")
+        expect("持久化:原样再写回报「无变化」(不重复广播)", !Growth.save(g, to: ud))
+        let nextDay = Growth.load(from: ud, today: gDay + 1)
+        expect("持久化:隔天读回仍是那天的账(脑按日期判跨天后清零)", nextDay == g, "\(nextDay)")
+        ud.set(150, forKey: "kingfisher.growth.intimacy")
+        ud.set(-3, forKey: "kingfisher.growth.hatchCount")
+        let dirty = Growth.load(from: ud, today: gDay)
+        expect("持久化:脏数据钳回合法范围", dirty.intimacy == 100 && dirty.hatchCount == 0)
+        expect("持久化:日期戳解析不了 → 每日获取量从 0 起、日期记为今天",
+               { ud.set("not-a-date", forKey: "kingfisher.growth.dayStamp")
+                   let broken = Growth.load(from: ud, today: gDay + 9)
+                   return broken.dayGain == 0 && broken.day == gDay + 9 }())
+        // 门面(无执行器):读持久化值;写操作无主,安全空转
+        expect("门面:没有执行器时加分 0 生效、不崩", Growth.shared.add(5) == 0)
 
         // MARK: - 局域网小鸟协议(v1.7.0;Windows 侧对称实现同口径)
         print("[局域网协议]")

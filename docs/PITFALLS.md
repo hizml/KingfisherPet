@@ -87,9 +87,38 @@
 - **同名 `.ts` / `.mjs` 歧义**:`import from "./x"` 在 `x.ts` 与 `x.mjs` 并存时 vite 解析到 `.mjs`。纯函数放 `.mjs` 供 node --test 直测时,服务层文件命名 `*svc.ts`。
 - **CSS `hidden` 属性被类样式压过**:`.wxrow { display: flex }` 让 `hidden` 失效。全局补 `[hidden] { display: none !important }`。
 - **逐像素点击穿透**:`setIgnoreCursorEvents(true)` 后 webview 收不到任何 `mousemove`(Tauri #6164)。做法是轮询全局光标位置
-  (Rust `GetCursorPos`),窗口原点与缩放走同步缓存(零 IPC),换算到本地坐标查当前帧的 alpha。
+  (Rust `GetCursorPos`),换算到本地坐标查实体格。实体格(`Sprites/<theme>/hit.bin`,80×80)由 `tools/gen_sprites.py` 随帧生成、
+  **编译期 `include_bytes!` 嵌进二进制**(`shell/masks.rs`)——Rust 不解码 PNG,而前端资源在生产包里是嵌进程序的,运行时磁盘上没有可读的文件
+  (开发时读得到,装好之后读不到,"开发对、发布坏")。
 - **不要用 Tauri 原生 `startDragging`**:那是 Win32 模态移动循环,窗口直接跟鼠标走,只能事后追着纠正,永远堵不住出界。
-  用 Pointer Events + 指针捕获,每次移动先钳到允许范围再落位。
+  现在拖拽整个在 Rust 壳里(`GetAsyncKeyState` 轮询左键 + 光标,`shell/input.rs`),页面是穿透的、不参与。
+- **Rust 的 HTTP 库在 Windows 上不认 PAC 代理**:reqwest 的 `system-proxy`(hyper-util `client/proxy/matcher.rs`)只读注册表的
+  `ProxyEnable` / `ProxyServer` / `ProxyOverride`,`ProxyEnable = 0` 就当没代理,不读 `AutoConfigURL`。Clash 一类工具的"PAC 模式"
+  正是只写 `AutoConfigURL`,于是 Rust 直连、WebView2 走代理——同一段时间里浏览器能通、Rust 不通(2026-12-25 把查版本搬进 Rust 时带进来,
+  对着库的源码才确认)。联网从页面搬进 Rust 时,用户可能走 PAC 的请求要留"页面网络栈兜底"那条路。更新插件自己下载包时同理,
+  PAC 下会失败并回退浏览器(老版本就这样)。
+- **`app.emit` 是广播,会落到每一个 WebView 里**(主窗、两个舞台、设置窗、弹窗),不只是发件人以为的那个窗口。
+  发给某个窗口用 `emit_to`;两个舞台都监听同名事件时(握手时的 `stage-origin`),广播会让先就绪的被后到的改写。
+- **舞台窗的建窗与握手是异步的**(几百毫秒),这期间发往舞台的事件直接丢。发完就记进"已发"缓存的话,那一帧永远补不回来
+  (2026-12-25:启动那一拍的阴影发给了还不存在的舞台并记了缓存,鸟不动就永远没阴影;裂纹的第一次啄击也被丢掉,
+  而旧实现是等握手完才发的)。就绪之前不记缓存,或把事件记下来等就绪后补发。
+- **不在 Tauri 里打开页面时 `invoke` / `listen` 是同步抛的**(直接用浏览器开 `dist`),`.catch(() => …)` 接不住,整页脚本当场死。
+  页面里的命令调用包成 `Promise.resolve().then(() => invoke(...)).catch(...)`;`.html` 里别用顶层 `await invoke(...)`。
+  要在 headless 里测"离开 Tauri 一步走不了"的页面(主窗、舞台),注入一个假的 `window.__TAURI_INTERNALS__`
+  (接口与 `@tauri-apps/api/mocks.js` 一致;`tools/render_smoke_stub.js`)。
+- **headless Chrome 的 `--virtual-time-budget` 只快进定时器,不出合成帧**:`requestAnimationFrame` 整个过程只触发一次
+  (2026-12-25 实测:定时器 157 次,rAF 1 次)。靠"下一帧再动"的页面逻辑(屎下落、访客逐帧飞)在冒烟里根本没执行,而冒烟是绿的。
+  桩里把 rAF 换成按定时器走;读回来的 `style.transition` 是浏览器序列化过的写法(逗号后带空格),别拿页面写的原串去比。
+- **Windows 上 Python 的标准输入输出默认不是 UTF-8**(Git Bash 的 runner 上是 cp1252):打印一句带中文的"通过"就
+  `UnicodeEncodeError`(2026-12-25 冒烟脚本第一次上 CI:三个页面其实都过了,死在打印结论那一行);读 UTF-8 的 JSON 则是
+  `UnicodeDecodeError`(发版版本门踩过)。脚本入口把 `sys.stdin / stdout / stderr` 一律 `reconfigure(encoding="utf-8")`,
+  文件读写显式写 `encoding="utf-8"`。本地 macOS 永远是 UTF-8,测不出来。
+- **`npm test` 的脚本里不能用通配符,也不能用目录参数**:`node --test tests/*.test.mjs` 在 Mac 上由 zsh 展开、本地绿;
+  Windows 上 npm 经 cmd 跑脚本,cmd 不展开,CI 钉的 Node 20 也不自己展开 → `Could not find '…\*.test.mjs'`,CI 必红
+  (2026-12-25 一度改成了通配符,写踩坑档案时才对着 CI 的 Node 版本与 shell 看出来)。目录参数 `node --test tests`
+  在 Node 26 又是 MODULE_NOT_FOUND。显式文件列表能跑但新增文件时容易忘了登记(漏了 = 那份测试静默不跑)。
+  所以入口是 `tests/run.mjs`:自己列目录下的 `*.test.mjs` 再交给 `node --test`。改 `package.json` 的 test 脚本前,
+  先看 `lint.yml` 的 `windows-check` 用的是哪个 Node、哪种 shell。
 - **`show()` 会抢前台焦点**:显示用 `SetWindowPos(SWP_SHOWWINDOW | SWP_NOACTIVATE)`。
   但舞台窗的隐藏 / 显示必须走 tauri 的 `show()` / `hide()`——只做原生 `SetWindowPos` 的话窗口亮了、wry 仍认为它隐藏,WebView2 控制器不恢复,页面全空。
 - **置顶带内"谁刚置顶谁在上"**:JS 每次 `setPosition` 内部都会 `SetWindowPos(HWND_TOPMOST)`,把鸟窗抬到舞台窗之上(树枝被鸟盖住)。
@@ -105,7 +134,6 @@
 - **托盘菜单刚关闭就立即 `set_menu`**,下次打开会显示异常(缩成一小块)。重建延迟 250 毫秒并防抖。
 - **NSIS 自定义图**(`installerIcon` / `headerImage` 150×57 / `sidebarImage` 164×314)必须是 24 位 BMP(无 alpha);`displayLanguageSelector: false` = 语言随系统。
   验证:`7z` 解开 setup.exe 后找 `modern-wizard.bmp` / `modern-header.bmp`。
-- **node --test 的目录参数在 Node 26 失效**,CI 钉的 Node 20 又不支持 glob。`package.json` 的 test script 用显式文件列表,新增测试文件要同步清单。
 
 ## Rust / Windows crate
 
@@ -124,8 +152,40 @@
 - **读层行长上限要在读时强制**:整行读入后再查是马后炮,无换行的垃圾流能撑爆内存。
 - **跨线程共享的状态别用 `thread_local`**(另一个线程读不到,守护从未生效);用 `static Atomic*`。
 - **`Box::leak` 做字符串常量每次调用泄漏一小块**。用 `Mutex<String>` 持有。
+- **壳线程独占 `Shell`,别的线程只塞消息**:壳线程会调 `SetWindowPos`,那要等主线程处理消息;主线程(Tauri 事件循环、同步命令)
+  若反过来等壳的锁就死锁。同步命令(`#[tauri::command] fn`)跑在主线程上,里面不许联网、不许等;reqwest 的 blocking 客户端
+  不能进异步上下文——联网的命令写 `async fn` + `spawn_blocking`。
+- **两个闭包同时可变借用同一个平台会编译不过**(屎的监测要把壳自己递给监测器,同时还得发事件):抽一个小 trait
+  (`PoopDesktop`)把要用的两个方法收进去,给平台类型一个 blanket impl,监测器只认这个 trait。
+- **`cargo check` 连跑两次,第二次是缓存的 0 秒**:先 `grep -c warning` 再 `tail` 的写法里,真正编译的是第一次。
+  改完代码要重新数警告时先 `touch` 源文件,别把第二次的空输出当成"零警告"。
 - **在 Mac 上交叉编译 Windows exe 验证行为是可行的**:mingw 链接 cdylib 会报 "export ordinal too large",临时把 crate-type 摘到只剩 `--bin` 即可(不进仓库);
   debug exe 运行需要同目录有 `WebView2Loader.dll`。
+
+## kf-core(共享核心 / 脑 / C ABI)
+
+- **`swift build` 不会重编 kf-core**:改了 Rust 直接 `swift build`,链的是旧归档,新增的标志位、改过的行为静默不生效
+  (2026-12-24:给脑加了 `wants_tick` 标志后直接编 App,标志位永远是 0,节拍永远起不来)。`build.sh` / `run_tests.sh` 会先调 `tools/core.sh`;
+  自己敲 `swift build` / `swift run` 之前先跑它。
+- **Rust 的 `&'static str` 过 FFI 不能当 C 字符串**:`str` 字面量没有 NUL、在只读段里首尾相接,壳那边 `String(cString:)`
+  会一路读进相邻的下一条。2026-12-24 真机追踪里看到日志"预警首现满级孵化彩蛋 rainStop 触发…"粘成一串才发现——
+  一开始还误判成日志器并发写坏了,单独复现才排除。给壳的静态串一律 `&'static CStr`(`c"..."` 字面量),
+  并给 FFI 加"读出来正好等于原文"的回归测试。
+- **C 的东西导入 Swift 后长得不一样**:匿名枚举的常量是 `Int`(要先 `Int32(...)` 才能按位或);`#define` 宏不会导入
+  (`KF_NONE` 得在头文件里改成 `enum { KF_NONE = -1 }`);`typedef struct KfBrain KfBrain` 是 `OpaquePointer`;
+  `char name[48]` 是 48 个 `Int8` 的元组(长度不一,要用泛型 + `withUnsafeBytes` 读);同一头文件里的类型名
+  别和 Swift 侧已有的类型重名(`WeatherKind` 撞过)。**成员不写 `public` 就是 internal**:放在 `public extension` 里的
+  `struct`,它的属性与 `init` 默认仍是 internal,别的模块(test target)构造不了。
+- **执行器"隐藏就停表"会把鸟冻在外面**:串门离家期间脑把 `on_screen` 置 false,但回家的计时还要走。壳不该自己猜什么时候要节拍——
+  现在由 `Brain::wants_tick()` 说了算,模拟器有两条不变量守着(说不要节拍的那一拍不许产生命令;显示着的鸟必须一直要节拍)。
+- **回答脑的查询不能用过期的时刻**:访客停稳的回调可能在停表很久之后才来,拿上一次节拍的时刻当"现在"会把脑的时钟拨回去。
+  回答时重新取时钟。
+- **用脚本批量改文件,改完核对数量**:2026-12-23 一次改写把 `growth.rs` 的内容写进了 `tests/win_parity.rs`,44 条对账用例只剩 1 条,
+  `cargo test` 照样全绿;第二天对文档里的测试数才看出来。改测试文件后比对 `#[test]` / `expect(` 的数量。
+- **场景测试的时序会被环境打破**:Mac 上挂着天气预警时,鸟启动 0.15 秒后被"预警首现"拉去躲雨 5–9 秒,`growth_hatch` 在 12 秒内
+  轮不到孵化(时好时坏)。`KF_TEST` 下现在与勿扰巡检一样不起天气服务;`weather_acts` 场景直接调 `behavior`,不依赖服务。
+- **追踪行里命令顺序≠日志顺序**:`launch` 的追踪行记在 `TEST-START` 之前(场景名是启动之后才打印的),
+  按日志段对账要从进程启动前记下的行数开始,不要从 `TEST-START` 开始。
 
 ## GitHub Actions
 

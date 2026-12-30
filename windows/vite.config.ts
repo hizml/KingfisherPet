@@ -1,7 +1,7 @@
 import { defineConfig } from "vite";
 import { resolve } from "path";
 
-// Tauri 推荐的 vite 配置:固定端口、不清屏(看 tauri 输出)、es2021 目标
+// Tauri 推荐的 vite 配置:固定端口、不清屏(看 tauri 输出)、es2022 目标(弹窗脚本用顶层 await)
 export default defineConfig({
   clearScreen: false,
   server: {
@@ -10,7 +10,7 @@ export default defineConfig({
   },
   envPrefix: ["VITE_", "TAURI_"],
   build: {
-    target: "es2021",
+    target: "es2022",
     assetsDir: ".",
     // 多入口:crack/poop 是独立 webview 窗口,不写进 input 的话 vite build 只打 index.html,
     // 打包后这两个窗口 404(裂纹/屎不渲染)

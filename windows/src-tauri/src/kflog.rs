@@ -17,7 +17,7 @@ fn log_path() -> std::path::PathBuf {
 /// UTC→本地偏移秒数(GetTimeZoneInformation;Bias 含 DST 语义:本地 = UTC - (Bias+季节Bias)*60)。
 /// 非 Windows(本机 dev)无偏移,退 UTC。
 #[cfg(windows)]
-fn utc_offset_secs() -> i64 {
+pub(crate) fn utc_offset_secs() -> i64 {
     use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
     // windows 0.61 里 TIME_ZONE_ID_* 常量在 SystemServices(不在 Time)——隔壁会话按记忆写错
     // 模块,mac 上 cfg 门挡住编译不到,windows target 一跑现形(纪律 5 兜底)
@@ -31,7 +31,7 @@ fn utc_offset_secs() -> i64 {
     }
 }
 #[cfg(not(windows))]
-fn utc_offset_secs() -> i64 { 0 }
+pub(crate) fn utc_offset_secs() -> i64 { 0 }
 
 /// 追加一行(带本地时间戳);超 5MB 截断保留尾部(节流:每 64 行查一次大小)
 pub fn kflog(line: &str) {

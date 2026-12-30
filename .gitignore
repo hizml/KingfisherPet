@@ -26,3 +26,6 @@ build/
 windows/dist/
 windows/src/*.js
 .idea/
+
+# kf-core(Rust 核心)的构建产物
+kf-core/target/

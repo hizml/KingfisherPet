@@ -1,3 +1,6 @@
+//! (模块级)非 Windows 平台上这里全是空实现,没人调用是正常的。
+#![cfg_attr(not(windows), allow(dead_code))]
+
 // Win32 栖窗:找最前面那个普通窗口,返回 (上沿中点 x, 上沿 y),物理坐标。
 // mac/linux 走 stub(None)。对应 macOS WindowTracker.frontPerch(CGWindowList)。
 
@@ -126,24 +129,6 @@ pub fn front_perch(bird_w: f64) -> Option<(f64, f64, isize)> {
 #[cfg(not(windows))]
 pub fn front_perch(_bird_w: f64) -> Option<(f64, f64, isize)> {
     None   // mac/linux dev:无栖窗
-}
-
-/// 全局光标位置(物理像素)。穿透模式下 webview 收不到 mousemove,
-/// 前端轮询此命令判断光标是否在鸟身上(alpha 命中)→ 切换 setIgnoreCursorEvents。
-#[cfg(windows)]
-pub fn cursor_pos() -> Option<(f64, f64)> {
-    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-    use windows::Win32::Foundation::POINT;
-    unsafe {
-        let mut p = POINT::default();
-        if GetCursorPos(&mut p).is_err() { return None; }
-        Some((p.x as f64, p.y as f64))
-    }
-}
-
-#[cfg(not(windows))]
-pub fn cursor_pos() -> Option<(f64, f64)> {
-    None
 }
 
 /// 按 HWND 查窗口矩形(物理像素),栖窗增量跟随用。窗口不存在返回 None。
@@ -484,3 +469,47 @@ pub fn audio_active() -> bool {
 
 #[cfg(not(windows))]
 pub fn audio_active() -> bool { false }
+
+/// 鸟窗的平台事实:所在显示器的整屏与工作区、窗口的可见矩形、缩放、全局光标。全是物理像素。
+/// 壳每一拍取一次;脑的 `World` 由它翻出来。
+#[cfg(windows)]
+pub fn bird_facts(hwnd_val: isize) -> crate::shell::geom::Facts {
+    use crate::shell::geom::{Facts, PRect};
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    unsafe {
+        let hwnd = HWND(hwnd_val as *mut _);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let (m, w) = if mon.is_invalid() || !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            (RECT::default(), RECT::default())
+        } else {
+            (mi.rcMonitor, mi.rcWork)
+        };
+        let r = visible_rect(hwnd).unwrap_or_default();
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        Facts {
+            monitor: PRect::new(m.left as f64, m.top as f64, (m.right - m.left) as f64, (m.bottom - m.top) as f64),
+            work: PRect::new(w.left as f64, w.top as f64, (w.right - w.left) as f64, (w.bottom - w.top) as f64),
+            origin: (r.left as f64, r.top as f64),
+            scale: GetDpiForWindow(hwnd) as f64 / 96.0,
+            cursor: (p.x as f64, p.y as f64),
+        }
+    }
+}
+
+/// 每台显示器:(整屏, 工作区, DPI),都是物理像素。舞台窗的包围盒用它算。
+#[cfg(windows)]
+pub fn monitors() -> Vec<(crate::shell::geom::PRect, crate::shell::geom::PRect, u32)> {
+    use crate::shell::geom::PRect;
+    diag_monitors()
+        .into_iter()
+        .map(|(ml, mt, mr, mb, wl, wt, wr, wb, dpi)| {
+            (PRect::new(ml as f64, mt as f64, (mr - ml) as f64, (mb - mt) as f64),
+             PRect::new(wl as f64, wt as f64, (wr - wl) as f64, (wb - wt) as f64), dpi)
+        })
+        .collect()
+}

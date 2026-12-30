@@ -8,7 +8,7 @@ import Foundation
 /// - 默认关;开启后才发首个网络请求(明示网络行为,设置界面文案写明)
 /// - 失败/断网/key 无效(和风非 200)一律静默降级 = 无系数:不弹窗、不重试轰炸,
 ///   等下个 30min 周期自然重试;状态只在设置界面/托盘菜单标注(状态可见)
-/// - Windows 侧对称实现 windows/src/weather.mjs(纯映射)+ weathersvc.ts(服务),同一映射表同一用例口径,任改一处必须同步
+/// - 纯映射(码表 / 档位 / 权重 / Host 清洗)在 kf-core(Rust),两端共用同一份;本文件只管抓请求与状态行
 public final class WeatherService {
 
     public static let shared = WeatherService()
@@ -204,16 +204,11 @@ public final class WeatherService {
 
     /// host 清洗(评审 A4):剥误粘的协议前缀/空白;清洗后仍非法返回 nil → 调用方静默降级
     public static func sanitizedHost(_ raw: String) -> String? {
-        var h = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        for prefix in ["https://", "http://"] where h.hasPrefix(prefix) { h = String(h.dropFirst(prefix.count)) }
-        h = h.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !h.isEmpty, h.allSatisfy({ $0.isLetter || $0.isNumber || ".-".contains($0) }) else { return nil }
-        return h
+        KFCore.sanitizedHost(raw)
     }
 
     /// 和风新版 API(2025+,专属 *.qweatherapi.com):X-QW-Api-Key Header 鉴权(老板实测实锤)
-    public static func qwIsNewAPI(_ host: String) -> Bool { host.lowercased().hasSuffix(".qweatherapi.com") }
-
+    public static func qwIsNewAPI(_ host: String) -> Bool { KFCore.qwIsNewAPI(host) }
     private static func qwURL(host rawHost: String, path: String, loc: String, key: String) -> URLRequest? {
         guard let host = sanitizedHost(rawHost),
               var comp = URLComponents(string: "https://\(host)\(path)") else { return nil }   // 评审 A4:用户输入不配强解包
@@ -310,7 +305,7 @@ public final class WeatherService {
         }.resume()
     }
 
-    // MARK: - 归一化(纯函数,kf-tests 直打;Windows weather.ts 同一映射同一用例口径)
+    // MARK: - 归一化(纯函数。实现与码表都在 kf-core,下面的注释保留对映射规则的说明)
 
     /// WMO 码表(Open-Meteo;官方 weather codes,逐项核对过):
     /// 0–2 晴 / 3 阴 / 45,48 雾 / 51,53 毛雨 56,57 冻毛雨 61,80 雨(轻) /
@@ -318,23 +313,10 @@ public final class WeatherService {
     /// 95,96,99 雷暴(96/99 伴冰雹) / 71,77,85 雪(轻) / 73,75,86 雪(重)
     /// 风速 >10.8 m/s(6 级)→ wind 档,按恶劣度与码位主档取更凶者。
     public static func mainFromOpenMeteo(code: Int, windSpeed: Double) -> WeatherKind? {
-        let byCode: WeatherKind?
-        switch code {
-        case 0, 1, 2:            byCode = .sunny
-        case 3:                  byCode = .overcast
-        case 45, 48:             byCode = .fog
-        case 51, 53, 56, 57, 61, 80: byCode = .rainLight
-        case 55, 63, 65, 66, 67, 81, 82: byCode = .rainHeavy
-        case 95, 96, 99:         byCode = .thunder
-        case 71, 77, 85:         byCode = .snowLight
-        case 73, 75, 86:         byCode = .snowHeavy
-        default:                 byCode = nil
-        }
-        let byWind: WeatherKind? = windSpeed > 10.8 ? .wind : nil
-        return merge(byCode, byWind)
+        WeatherKind(code: KFCore.weatherFromOpenMeteo(code: code, windSpeed: windSpeed))
     }
 
-    /// 和风码表(v7 官方对照,逐项核对过;Windows 同表):
+    /// 和风码表(v7 官方对照,逐项核对过):
     /// 100–103,150–153 晴 / 104 阴 / 500–515 雾霾沙尘(能见度类→fog 档) /
     /// 300,301,350,351 阵雨 305,306,309 小中雨毛雨 → 小雨档 /
     /// 307,308,310,311,312,314–318 大暴雨特大暴雨跨级雨 313 冻雨 → 大雨档 /
@@ -343,54 +325,21 @@ public final class WeatherService {
     /// 399/499 未知强度雨雪 → 保守归轻档 / 900 热 901 冷(官方自带冷热码,主档归晴/阴)
     /// windScale ≥ 6(10.8+ m/s)→ wind 档,按恶劣度与码位主档取更凶者。
     public static func mainFromQWeather(code: Int, windScale: Int) -> WeatherKind? {
-        let byCode: WeatherKind?
-        switch code {
-        case 100...103, 150...153: byCode = .sunny
-        case 104:                  byCode = .overcast
-        case 500...515:            byCode = .fog
-        case 300, 301, 305, 306, 309, 350, 351: byCode = .rainLight
-        case 307, 308, 310, 311, 312, 313, 314...318: byCode = .rainHeavy
-        case 302, 303, 304:        byCode = .thunder
-        case 400, 401, 404, 405, 406, 407, 408, 457: byCode = .snowLight
-        case 402, 403, 409, 410, 456: byCode = .snowHeavy
-        case 399:                  byCode = .rainLight   // 未知强度雨:保守轻档
-        case 499:                  byCode = .snowLight   // 未知强度雪:保守轻档
-        case 900:                  byCode = .sunny       // 热(主档晴,温度副档另算)
-        case 901:                  byCode = .overcast    // 冷(主档阴,温度副档另算)
-        default:                   byCode = nil
-        }
-        let byWind: WeatherKind? = windScale >= 6 ? .wind : nil
-        return merge(byCode, byWind)
+        WeatherKind(code: KFCore.weatherFromQWeather(code: code, windScale: windScale))
     }
 
     /// 主档互斥取最恶劣:thunder > rainHeavy > wind > snowHeavy > rainLight > snowLight > fog > overcast > sunny
     public static func merge(_ a: WeatherKind?, _ b: WeatherKind?) -> WeatherKind? {
-        switch (a, b) {
-        case (nil, nil): return nil
-        case (let x?, nil), (nil, let x?): return x
-        case (let x?, let y?): return severity(x) >= severity(y) ? x : y
-        }
+        WeatherKind(code: KFCore.weatherMerge(a?.code ?? KFCore.none, b?.code ?? KFCore.none))
     }
 
     public static func severity(_ k: WeatherKind) -> Int {
-        switch k {
-        case .thunder: return 9
-        case .rainHeavy: return 8
-        case .wind: return 7
-        case .snowHeavy: return 6
-        case .rainLight: return 5
-        case .snowLight: return 4
-        case .fog: return 3
-        case .overcast: return 2
-        case .sunny: return 1
-        case .hot, .cold: return 0   // 副档不参与主档排序(防御)
-        }
+        Int(KFCore.weatherSeverity(k.code))
     }
 
     /// 温度副档:>32°C 热 / <5°C 冷(双源同规则;和风另有 900/901 显式码,也走 tempFlags 兜)
     public static func tempFlags(tempC: Double?) -> (hot: Bool, cold: Bool) {
-        guard let t = tempC, t.isFinite else { return (false, false) }
-        return (t > 32, t < 5)
+        KFCore.tempFlags(tempC: tempC)
     }
 
     // MARK: - 托盘菜单状态行
@@ -500,23 +449,21 @@ public struct WeatherFactors: Equatable {
     public var walk = 1.0
     public static let neutral = WeatherFactors()
 
-    /// 主档系数表 + 温度副档叠乘(纯函数,kf-tests 直打;Windows weather.ts 同表)
+    init() {}
+
+    /// 与 kf-core 交换系数用
+    init(core c: KFCore.WxFactors) {
+        overall = c.overall; fly = c.fly; fish = c.fish; sing = c.sing; dart = c.dart
+        watch = c.watch; sun = c.sun; perch = c.perch; walk = c.walk
+    }
+
+    var core: KFCore.WxFactors {
+        KFCore.WxFactors(overall: overall, fly: fly, fish: fish, sing: sing, dart: dart,
+                         watch: watch, sun: sun, perch: perch, walk: walk)
+    }
+
+    /// 主档系数表 + 温度副档叠乘(纯函数,kf-tests 直打;实现在 kf-core)
     public static func factors(main: WeatherKind, hot: Bool, cold: Bool) -> WeatherFactors {
-        var f = WeatherFactors()
-        switch main {
-        case .sunny:    f.sun = 1.6; f.watch = 1.2
-        case .overcast: break                                  // 不干预
-        case .rainLight:  f.fly = 0.7; f.fish = 0.7; f.dart = 0.7; f.perch = 1.3
-        case .rainHeavy:  f.fly = 0.3; f.fish = 0.3; f.dart = 0.3; f.perch = 1.6
-        case .thunder:    f.overall = 0.3; f.fly = 0; f.fish = 0; f.dart = 0   // watch 保留(雷惊探头)
-        case .snowLight:  f.walk = 0.8; f.watch = 1.5
-        case .snowHeavy:  f.fly = 0.4; f.fish = 0.4; f.dart = 0.4; f.perch = 1.5; f.watch = 1.5
-        case .fog:        f.fly = 0.5; f.watch = 1.5
-        case .wind:       f.fly = 0.3; f.perch = 1.5
-        case .hot, .cold: break                                 // 副档不作主档(防御)
-        }
-        if hot  { f.sun *= 0.5; f.fish *= 1.2 }   // 热:少晒太阳,戏水降温
-        if cold { f.sun *= 1.6; f.fly *= 0.8 }    // 冷:取暖,少飞
-        return f
+        WeatherFactors(core: KFCore.weatherFactors(kind: main.code, hot: hot, cold: cold))
     }
 }

@@ -216,8 +216,11 @@ final public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         // (间隔 15s:熔断需 3 连击=45s,更频的 fork ps 唤醒太费电;注释此前误写 5s)
         startWatchdogService()
         updater.start()   // 启动 30s + 每 24h 静默查更新(有新版才标注一次)
-        // 天气联动(v1.5.0 B):默认关 = 明示纪律,设置开着才启动(开启后即发首个请求)
-        if Settings.shared.weatherEnabled { weather.start() }
+        // 天气联动(v1.5.0 B):默认关 = 明示纪律,设置开着才启动(开启后即发首个请求)。
+        // KF_TEST 场景测试不起天气:与勿扰巡检同理——环境里的天气 / 预警会把鸟拉去躲雨 5–9 秒,
+        // 场景的时序断言就不确定了(2026-12-24 实测:挂着预警时 growth_hatch 在 12 秒内轮不到孵化)。
+        // 天气动作本身由 weather_acts 场景直接调 behavior 验证,不依赖服务。
+        if Settings.shared.weatherEnabled, ProcessInfo.processInfo.environment["KF_TEST"] == nil { weather.start() }
     }
 
     private func startWatchdogService() {

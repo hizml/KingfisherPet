@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "默认权限:前端访问核心 API",
+  "description": "页面只是渲染器与表单:读写事件、读自己的窗口信息(诊断)、创建与关闭更新弹窗、走更新插件。移动窗口 / 点击穿透 / 设尺寸都在 Rust,页面不再有这些权限",
   "windows": [
     "main",
     "crack",
@@ -14,11 +14,7 @@
     "core:event:default",
     "core:window:allow-current-monitor",
     "core:window:allow-outer-position",
-    "core:window:allow-set-position",
-    "core:window:allow-set-size",
-    "core:window:allow-set-ignore-cursor-events",
     "core:webview:allow-create-webview-window",
-    "core:window:allow-hide",
     "core:window:allow-close",
     "updater:default",
     "process:allow-restart"

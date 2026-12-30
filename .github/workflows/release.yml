@@ -17,15 +17,8 @@ jobs:
   native-mac:
     if: startsWith(github.ref, 'refs/tags/')   # 仅 tag 构建(E1)
     runs-on: macos-latest
-    env:
-      KF_SIGN_P12_B64: ${{ secrets.KF_SIGN_P12_B64 }}
-      KF_SIGN_P12_PASS: ${{ secrets.KF_SIGN_P12_PASS }}
-      # v1.6.0:Developer ID 正式签名 + 公证(凭证在 Secrets,缺失时回退自签不公证)
-      APPLE_DEV_ID_P12_B64: ${{ secrets.APPLE_DEV_ID_P12_B64 }}
-      APPLE_DEV_ID_P12_PASS: ${{ secrets.APPLE_DEV_ID_P12_PASS }}
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+    # 凭证只声明在「组装 .app」那一步的 env 里(评审 B1):job 级 env 会被本 job 每个 uses: 的
+    # 第三方 action 进程看到。本 job 现在有 checkout / rust-toolchain / gh-release 三个第三方 action。
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7(pin SHA,评审 B1)
 
@@ -42,6 +35,19 @@ jobs:
           )"
           echo "tag=$TAG tauri=$T package=$P cargo=$C"
           [[ "$TAG" == "$T" && "$TAG" == "$P" && "$TAG" == "$C" ]] || { echo "::error::版本不一致:先提版本同步提交再打 tag(三处同 bump)"; exit 1; }
+
+      # kf-core(Rust 核心)是 Mac 应用的组成部分:先编出静态库,SwiftPM 才链接得上(tools/core.sh)。
+      # pin 到与 Windows job 同一个 commit SHA(评审 B1);SHA 形式不带 toolchain 默认值,必须显式给
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # stable(pin SHA,评审 B1)
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+      - name: 编译 kf-core(Rust 核心)静态库
+        run: bash tools/core.sh
+      - name: kf-core 单测 + C ABI 核对
+        run: |
+          cargo test --manifest-path kf-core/Cargo.toml
+          bash tools/check_ffi.sh
 
       - name: SwiftPM 编译(release)
         run: swift build -c release --product KingfisherPet

@@ -1,17 +1,21 @@
-// Windows 睡眠/锁屏检测。两条机制,同一个后台线程(2s 一跳):
-// 1) 系统睡眠:GetTickCount64 跳变(醒来观测到"睡了远超 2s")→ 先 sleep 后 wake
-//    (前端 sleepForUserAbsence→wakeFromUserAbsence 赖床)。
-// 2) 锁屏(不睡眠的场景):OpenInputDesktop 探测——锁屏时输入桌面切到 winlogon,
-//    普通进程打不开 ⇒ 判定已锁。锁 → emit sleep;解锁 → emit wake。
-//    没有它,锁屏走人机器不睡时鸟会整天空转(60fps+IPC 轮询),纯耗电。
+//! (模块级)非 Windows 平台上这里全是空实现,没人调用是正常的。
+#![cfg_attr(not(windows), allow(dead_code))]
 
-use tauri::Manager;   // get_webview_window 需要 Manager trait
+// Windows 睡眠 / 锁屏 / 勿扰 / 会话探测。一个后台线程(2 秒一跳),探到什么就报给壳线程:
+// 1) 系统睡眠:GetTickCount64 跳变(醒来观测到"睡了远超 2 秒")→ 睡眠(壳清空脑的待办)、3 秒后唤醒;
+// 2) 锁屏(不睡眠的场景):OpenInputDesktop 探测——锁屏时输入桌面切到 winlogon,普通进程打不开
+//    ⇒ 判定已锁。锁 → 睡;解锁 → 醒。
+//    没有它,锁屏走人机器不睡时鸟会整天空转,纯耗电。
+// 3) 勿扰:全屏应用 → 鸟隐身 + 静音;系统在放声音 → 鸟不叫。
+// 4) RDP 会话:断连 / 后台化 → 恢复时叫渲染器重载自愈。
+//
+// 这个线程不做任何决定:它只把"系统层面发生了什么"翻译成脑认识的事件。
+
 #[cfg(windows)]
 pub fn setup_power(app: tauri::AppHandle) {
-    use tauri::Emitter;
+    use tauri::{Emitter, Manager};
     std::thread::spawn(move || {
         use windows::Win32::System::SystemInformation::GetTickCount64;
-        use windows::Win32::System::StationsAndDesktops::{OpenInputDesktop, CloseDesktop, DESKTOP_READOBJECTS, DESKTOP_CONTROL_FLAGS};
         let mut last_tick = unsafe { GetTickCount64() };
         let mut locked = false;
         // 勿扰检测(去抖计数):全屏应用 → dnd(鸟隐身+静音);系统在放声音 → media(不叫)
@@ -20,24 +24,21 @@ pub fn setup_power(app: tauri::AppHandle) {
         let mut wts_tick = 0u32; let mut last_wts = -1i32;   // RDP 会话状态(轮询;隐藏消息窗方案不可靠)
         let mut bg_tick = 0u32;   // RDP 后台化(切走/最小化,无断连事件)检测——独立计数,别和 wts_tick 复用一个 += (双计数复用读不出真实周期)
         let mut bg = false; let mut bg_ticks = 0u32;   // RDP 后台化(切走/最小化,无断连事件)检测
-        let mut main_vis = true;   // 主窗可见性监视:翻转即记日志(抓"无声隐藏者"——JS 全部隐藏路径已留痕,仍有无日志的隐藏发生)
+        let mut main_vis = true;   // 主窗可见性监视:翻转即记日志(抓"无声隐藏者")
+        let tell = |ev: kf_core::brain::Event| crate::tell(ev);
         loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
-            // Z 序自愈(老板实锤:偶现鸟盖树枝):鸟窗每次 JS 移动(setPosition 内部
-            // SetWindowPos TOPMOST)都会把自己抬到舞台之上,收敛只在舞台显示时跑=漏。
-            // 每 2s 收敛一次:crack → main → poop(舞台含树枝最顶,Mac 同语义)
-            crate::assert_z_cmd(app.clone());
 
             // --- 真睡眠唤醒(时钟跳变) ---
             let now = unsafe { GetTickCount64() };
-            let gap = now - last_tick;
+            let gap = now.saturating_sub(last_tick);
             last_tick = now;
             if gap > 15_000 {
                 crate::kflog::kflog(&format!("power: 系统睡眠唤醒(间隔 {}s),sleep 即发、wake 延迟 3s(系统未稳不动,Mac 同款保守性)", gap / 1000));
-                let _ = app.emit("sleep", ());
+                tell(kf_core::brain::Event::UserAway { system_sleep: true });
                 // wake 延迟 3s:唤醒瞬间层级/输入未稳,别抢(对齐 macOS resumeAfterWake 的 3s 延迟哲学)。
                 // 发之前复查锁屏:锁屏后睡着(锁屏离开→自动睡眠)的场景,唤醒时屏幕仍锁着,
-                // 此时发 wake 鸟会在锁屏后面满血活动(真解锁的第二个 wake 会被 userSleeping=false 吞掉)。
+                // 此时发 wake 鸟会在锁屏后面满血活动(真解锁的第二个 wake 会被"已经醒着"吞掉)。
                 // 仍锁着就不发,留给锁屏检测的解锁信号发。
                 let h = app.clone();
                 std::thread::spawn(move || {
@@ -47,8 +48,8 @@ pub fn setup_power(app: tauri::AppHandle) {
                         return;
                     }
                     crate::kflog::kflog("power: 延迟 wake 已发");
-                    use tauri::Emitter;
-                    let _ = h.emit("wake", ());
+                    crate::tell(kf_core::brain::Event::UserBack);
+                    let _ = h;
                 });
                 continue;
             }
@@ -62,14 +63,14 @@ pub fn setup_power(app: tauri::AppHandle) {
             if fs { fs_on += 1; fs_off = 0; } else { fs_off += 1; fs_on = 0; }
             if !dnd && fs_on >= 2 {
                 dnd = true;
-                crate::DND.store(true, std::sync::atomic::Ordering::Relaxed);
                 crate::kflog::kflog("dnd: 全屏应用,进入勿扰");
-                let _ = app.emit("dnd", true);
+                tell(kf_core::brain::Event::Dnd { on: true, active: true });
             } else if dnd && fs_off >= 2 {
                 dnd = false;
-                crate::DND.store(false, std::sync::atomic::Ordering::Relaxed);
                 crate::kflog::kflog("dnd: 全屏退出,恢复");
-                let _ = app.emit("dnd", false);
+                // 鸟隐藏着 / 睡着时退出勿扰 = 只清标志,不把它拉出来(否则会盖在全屏应用上)
+                let s = crate::snapshot();
+                tell(kf_core::brain::Event::Dnd { on: false, active: s.visible && !s.sleeping });
             }
             // --- 勿扰:系统在放声音(听歌/看片,鸟不叫) ---
             let au = crate::windows::audio_active();
@@ -77,12 +78,15 @@ pub fn setup_power(app: tauri::AppHandle) {
             if !media && au_on >= 3 {
                 media = true;
                 crate::kflog::kflog("media: 检测到放音,鸟静音");
-                let _ = app.emit("media", true);
+                crate::tell_media(true);
             } else if media && au_off >= 3 {
                 media = false;
                 crate::kflog::kflog("media: 放音结束,恢复叫声");
-                let _ = app.emit("media", false);
+                crate::tell_media(false);
             }
+
+            // Z 序兜底:鸟窗自己移动已不动层级,但系统 / 其他置顶窗仍可能打乱三窗的次序
+            crate::assert_z(&app);
 
             // --- 主窗可见性监视:任何隐藏者(含系统/wry 内部)都会在此留下时间点 ---
             if let Some(w) = app.get_webview_window("main") {
@@ -93,7 +97,7 @@ pub fn setup_power(app: tauri::AppHandle) {
                 }
             }
 
-            // --- RDP 会话状态(断开/重连):ConnectState 变化 → 恢复时前端重载自愈 ---
+            // --- RDP 会话状态(断开/重连):ConnectState 变化 → 恢复时渲染器重载自愈 ---
             wts_tick += 1;
             if wts_tick % 2 == 0 {
                 let st = wts_connect_state();
@@ -102,14 +106,14 @@ pub fn setup_power(app: tauri::AppHandle) {
                 } else if st != last_wts {
                     crate::kflog::kflog(&format!("wts: 会话状态 {last_wts} → {st}"));
                     last_wts = st;
-                    if st == 0 {   // WTSActive:从断开/连接中恢复 → 合成器可能已丢,前端重载贴图自愈
-                        let _ = app.emit("session-change", ());
+                    if st == 0 {   // WTSActive:从断开/连接中恢复 → 合成器可能已丢,渲染器重载贴图自愈
+                        let _ = app.emit_to("main", "session-change", ());
                     }
                 }
             }
 
             // --- RDP 后台化检测:RDP 窗口切走/最小化时会话无前台窗口(且未锁屏)---
-            // 恢复前台 → 前端重载自愈(贴图消失第二场景:会话一直 Active,断连检测抓不到)
+            // 恢复前台 → 渲染器重载自愈(贴图消失第二场景:会话一直 Active,断连检测抓不到)
             bg_tick += 1;
             if bg_tick % 5 == 0 && !is_locked_here() {
                 let main_visible = app.get_webview_window("main")
@@ -128,8 +132,8 @@ pub fn setup_power(app: tauri::AppHandle) {
                         }
                     } else if bg {
                         bg = false; bg_ticks = 0;
-                        crate::kflog::kflog("session: 会话回前台,前端重载自愈");
-                        let _ = app.emit("session-change", ());
+                        crate::kflog::kflog("session: 会话回前台,渲染器重载自愈");
+                        let _ = app.emit_to("main", "session-change", ());
                     } else {
                         bg_ticks = 0;
                     }
@@ -137,20 +141,15 @@ pub fn setup_power(app: tauri::AppHandle) {
             }
 
             // --- 锁屏探测 ---
-            let is_locked = unsafe {
-                match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) {
-                    Ok(h) => { let _ = CloseDesktop(h); false }
-                    Err(_) => true,   // 打不开输入桌面(winlogon)= 已锁屏
-                }
-            };
+            let is_locked = is_locked_here();
             if is_locked && !locked {
                 locked = true;
                 crate::kflog::kflog("power: 锁屏 → sleep");
-                let _ = app.emit("sleep", ());
+                tell(kf_core::brain::Event::UserAway { system_sleep: false });
             } else if !is_locked && locked {
                 locked = false;
                 crate::kflog::kflog("power: 解锁 → wake");
-                let _ = app.emit("wake", ());
+                tell(kf_core::brain::Event::UserBack);
             }
         }
     });

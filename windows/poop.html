@@ -16,29 +16,22 @@ img,div.fx{position:fixed;pointer-events:none}
 </style>
 </head><body>
 <script>
-// 探针(不依赖 Tauri API):页面是否执行到这里 + 模块是否抛错
-localStorage.setItem("kf_poop_probe", "script-start " + Date.now());
-localStorage.removeItem("kf_poop_err");   // 清上一轮的残影
+// 页面脚本出错 → 上报给 Rust 落盘(舞台页只管画;诊断数据不在页面上存)
 window.addEventListener("error", (e) => {
-  localStorage.setItem("kf_poop_err", (e.message || "") + " @ " + (e.filename || "") + ":" + (e.lineno || ""));
+  try { console.error("[stage]", e.message, e.filename, e.lineno); } catch { /* */ }
 });
 </script>
 <script type="module">
 import { listen, emit } from "@tauri-apps/api/event";
-import { lanVisitorTheme } from "./src/shared.mjs";
-localStorage.setItem("kf_poop_probe", "module-import-ok " + Date.now());
+// 舞台页只管画:谁在哪、什么时候动,全由 Rust 壳决定,这里只接事件。
 // 物理→CSS 换算(之前整个文件没声明,所有内容处理器首事件即崩)。
 // let+resize 刷新:切显示缩放后旧快照会让全部内容物错位(评审 M24)
 let DPR = window.devicePixelRatio || 1;
 window.addEventListener("resize", () => { DPR = window.devicePixelRatio || DPR; });
 try {
-let theme = localStorage.getItem("kf_theme") || "flat";
-listen("theme", (e) => { theme = e.payload; });   // 主窗切主题(reload 不影响本窗),素材跟着换
-// 载荷已是逻辑像素(behavior 统一逻辑坐标),直接用
-
-// 唤醒宽限:3s 内承载面监测不判"没了"(唤醒瞬间窗口层级混乱,否则满屏屎同时重落)
-const graceState = { until: 0 };   // 唤醒宽限截止时刻
-listen("poop-grace", () => { graceState.until = performance.now() + 3000; });
+let theme = "flat";   // Rust 在握手完成后会把当前主题发过来;之后切主题也走同一个事件
+listen("theme", (e) => { theme = e.payload; });
+// 坐标载荷是屏幕物理像素,这里统一除 DPR 换成 CSS 逻辑像素
 
 // 屎贴图 alpha 裁剪:poop.png 是 256 画布、内容只占中间一坨;
 // 直接缩到 30x20 会挤成 ~18x4 的细线。按主题裁出内容 dataURL(macOS cropToAlpha 同款)
@@ -73,16 +66,19 @@ async function poopSprite(t) {
   return poopSpriteCache[t];
 }
 
-// 屎下落(物理:落到 landingY 表面,坐 8-15s,淡出;时长随动画速度)
+// 屎下落:落到 landingY 表面,坐 sitMs,淡出(时长由 Rust 按动画速度算好)。
+// 承载面监测(窗口移走 / 消失 → 重落)在 Rust 壳里:它每秒看一眼承载窗口,决定重落时发 poop-redrop
 let poopCount = 0;
+const poopH = new Map();   // id → 屎贴图高度(CSS 逻辑):重落时底边要贴到新落点
 listen("poop-drop", async (e) => {
-  const { x: px0, y: py0, landingY: pl, fallSec, spd, hwnd } = e.payload;
+  const { id, x: px0, y: py0, landingY: pl, fallSec, spd, sitMs } = e.payload;
   const x = px0 / DPR, y = py0 / DPR, landingY = pl / DPR;
   const spr = await poopSprite(theme);
-  if (poopCount >= 8) { const old = document.querySelector("img[data-poop]"); old?.remove(); }   // 上限 8
+  if (poopCount >= 8) { const old = document.querySelector("img[data-poop]"); old?.remove(); poopCount--; }   // 上限 8
   const sp = spd ?? 1;
   const img = document.createElement("img");
-  img.dataset.poop = "1";
+  img.dataset.poop = String(id ?? "");
+  poopH.set(String(id ?? ""), spr.h);
   img.src = spr.url;
   img.style.left = (x - spr.w / 2) + "px";
   img.style.top = y + "px";
@@ -92,46 +88,21 @@ listen("poop-drop", async (e) => {
   poopCount++;
   void img.offsetHeight;   // 强制 reflow 钉住起点(单 rAF 与首帧同批会被合并,直接渲染在终点 = 看不到下落)
   requestAnimationFrame(() => { img.style.top = (landingY - spr.h) + "px"; });   // 落到表面(底边贴地)
-  const sit = (8000 + Math.random() * 7000) / sp;
-  const fadeAt = fallSec / sp * 1000 + sit;
+  const fadeAt = fallSec / sp * 1000 + (sitMs ?? 8000);
   setTimeout(() => { img.style.opacity = "0"; }, fadeAt);
   setTimeout(() => { img.remove(); poopCount--; }, fadeAt + 1400);
-  // 承载面监测:窗口移走/消失 → 重新下落到下一表面(macOS resumeFall)
-  // 节能:查询每 3 跳一次(≈1 IPC/s;macOS 同哲学——查询帧 1/10 采样,不逐帧查);
-  // 迟滞:连续 3 次坏查询(≈3s)才重落;唤醒宽限 3s 内不判
-  if (hwnd) {
-    let bad = 0, tick = 0;
-    const poll = setInterval(async () => {
-      if (!img.isConnected) { clearInterval(poll); return; }
-      if (stageDormant) return;                        // 睡眠:不轮询(夜里 IPC 零)
-      if (++tick % 3 !== 0) return;                    // 门控:3 跳一查
-      if (performance.now() < fadeAt - 500) return;   // 落定前不查
-      if (performance.now() < graceState.until) return;   // 唤醒宽限
-      try {
-        const r = await (await import("@tauri-apps/api/core")).invoke("window_rect_cmd", { hwndVal: hwnd });
-        // 承载判定:屎底边(landingY)应坐在窗口上沿(r[1])上且横跨窗口。
-        // 之前只比 x——窗口【垂直】移开时屎 x 仍在范围内 → 判定不触发 → 屎悬空(Mac 会掉)
-        const gone = !r || px0 < r[0] || px0 > r[0] + r[2] || Math.abs(r[1] - pl) > 8;
-        if (gone) {
-          bad++;
-          if (bad < 3) return;   // 迟滞
-          clearInterval(poll);
-          // 找新落点:该 x 下方最近表面(简化:直接掉到传入的地面兜底 = landingY 下方一屏)
-          let nl = pl + 600;
-          try {
-            const list = await (await import("@tauri-apps/api/core")).invoke("surfaces_below_cmd", { x: px0 });
-            let best = -1e9;
-            for (const s2 of list) { const top = s2[1]; if (top > pl + 6 && top < best) best = top; }   // 同 dropPoopAt:方向已翻转
-            if (best > -1e9) nl = best;
-          } catch { /* */ }
-          const nlL = nl / DPR;
-          img.style.transition = `top ${Math.max(0.2, (nlL - landingY) / 220 / sp)}s ease-in`;
-          void img.offsetHeight;   // 钉住起点再落(否则看不到下落)
-          requestAnimationFrame(() => { img.style.top = (nlL - spr.h) + "px"; });
-        }
-      } catch { clearInterval(poll); }
-    }, 350);
-  }
+});
+// 重落:承载窗口移走 / 消失了,Rust 算好了新落点(原落点下方最近的表面)
+listen("poop-redrop", (e) => {
+  const { id, to, fallSec, spd } = e.payload;
+  const key = String(id ?? "");
+  const img = document.querySelector(`img[data-poop="${key}"]`);
+  const h = poopH.get(key) ?? 13;
+  poopH.delete(key);
+  if (!img || !img.isConnected) return;
+  img.style.transition = `top ${(fallSec ?? 0.2) / (spd ?? 1)}s ease-in,opacity 1.2s`;
+  void img.offsetHeight;   // 钉住起点再落(否则看不到下落)
+  requestAnimationFrame(() => { img.style.top = (to / DPR - h) + "px"; });
 });
 
 // 特效(屏幕坐标):水花/音符/zzz/太阳。搬自 effects.ts(原在鸟窗内被 160px 裁剪)
@@ -259,8 +230,8 @@ listen("fx", (e) => {
     const isChild = kind === "child";
     // CSS 逻辑尺寸(勿 /DPR:/DPR=物理钉死 160,125% 缩放下比主鸟窗口=160×DPR 小一截——老板实锤二连)
     const sz = isChild ? 96 : 160;   // 0.6× 小鸟 / 1.0× 访客(与主鸟同身量)
-    // 访客穿自己的皮肤(老板令:别的小鸟带着自己的皮肤来串门);未知主题回退本机
-    const vTheme = lanVisitorTheme(fxTheme, theme);
+    // 访客穿自己的皮肤(老板令:别的小鸟带着自己的皮肤来串门);Rust 已校验过主题名,空 = 本机
+    const vTheme = fxTheme || theme;
     const img = imgEl("visitor_fly_2", sz, sz);
     img.src = `${import.meta.env.BASE_URL}Sprites/${vTheme}/visitor_fly_2.png`;   // 首帧就穿对皮肤(imgEl 默认本机主题)
     img.style.position = "absolute"; img.style.willChange = "left,top";
@@ -402,19 +373,10 @@ listen("stage-origin", (e) => {   // 舞台建在虚拟桌面原点,body 平移�
   const { x, y } = e.payload;
   document.body.style.transform = `translate(${-x}px, ${-y}px)`;
 });
-// 健康探针:主窗 ping → 本页 pong(诊断用:页面活着/事件链通,一眼判定)
-listen("stage-ping", () => { emit("stage-pong", "poop"); });
-// 睡眠/唤醒:暂停/恢复坐屎轮询(Rust 广播到所有窗口)
-let stageDormant = false;
-listen("sleep", () => { stageDormant = true; });
-listen("wake", () => { stageDormant = false; graceState.until = performance.now() + 3000; });
-
-localStorage.setItem("kf_poop_probe", "module-done " + Date.now());
-emit("child-ready", "poop");   // 告诉主窗 listener 已注册(防首次 emit 丢失)
+emit("child-ready", "poop");   // 告诉 Rust 这里的监听已注册(握手:这之前发来的事件会丢)
 } catch (err) {
-  localStorage.setItem("kf_poop_err", "module: " + (err && err.message || err));
+  emit("log", "stage poop: 模块初始化失败 " + (err && err.stack || err)).catch(() => {});
   throw err;
 }
-  try { emit("kf-poop-ready", {}); } catch (e) { /* */ }
 </script>
 </body></html>
