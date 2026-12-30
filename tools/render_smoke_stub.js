@@ -137,6 +137,13 @@
     for (const e of names) check("listen " + e, (listens[e] || []).length > 0, "挂了 " + (listens[e] || []).length + " 个");
   };
   const imgs = (re) => [...document.querySelectorAll("img")].filter((i) => re.test(i.src));
+  // The crack stage signals readiness only after its sprite has decoded.
+  // Require the actual IPC event before sending any simulated stage events.
+  async function stageReady(label) {
+    const ready = await until(() => report.emits.some(e =>
+      e.event === "child-ready" && e.payload === label), 60);
+    check("收到特效层就绪通知 " + label, ready);
+  }
 
   // ───────── 主窗渲染器 ─────────
   async function main() {
@@ -227,7 +234,7 @@
 
   // ───────── 特效舞台(阴影 / 树枝 / 屎 / 特效 / 访客)─────────
   async function poop() {
-    check("握手: 报了 child-ready", report.emits.some((e) => e.event === "child-ready" && e.payload === "poop"));
+    await stageReady("poop");
     mustListen(["visitors-clear", "visitor-speed", "visitor-dismiss", "poop-drop", "poop-redrop", "fx", "branch", "shadow", "stage-origin"]);
     deliver("stage-origin", { x: 0, y: 0 });
     deliver("theme", "fluff");
@@ -337,7 +344,9 @@
 
   // ───────── 裂纹舞台 ─────────
   async function crack() {
-    check("握手: 报了 child-ready", report.emits.some((e) => e.event === "child-ready" && e.payload === "crack"));
+    await stageReady("crack");
+    check("裂纹贴图解码成功", !report.emits.some(e =>
+      e.event === "log" && String(e.payload).startsWith("crack art:")));
     mustListen(["crack-at", "crack-clear", "stage-origin"]);
     deliver("stage-origin", { x: 0, y: 0 });
     deliver("theme", "fluff");
