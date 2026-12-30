@@ -4,11 +4,11 @@ import Foundation
 /// 天气联动(v1.5.0 天气批 B):双数据源(Open-Meteo 默认免 key / 和风天气用户填 Key)
 /// → 归一化 11 档 → 30 分钟刷新 → NotificationCenter 广播,Behavior 订阅乘进权重带。
 ///
-/// 纪律(硬约束,docs/PLAN-v1.5.0-batch1.md):
+/// 纪律(硬约束,docs/history/PLAN-v1.5.0-batch1.md):
 /// - 默认关;开启后才发首个网络请求(明示网络行为,设置界面文案写明)
 /// - 失败/断网/key 无效(和风非 200)一律静默降级 = 无系数:不弹窗、不重试轰炸,
 ///   等下个 30min 周期自然重试;状态只在设置界面/托盘菜单标注(状态可见)
-/// - Windows 侧对称实现 windows/src/weather.ts(同一映射表同一用例口径,任改一处必须同步)
+/// - Windows 侧对称实现 windows/src/weather.mjs(纯映射)+ weathersvc.ts(服务),同一映射表同一用例口径,任改一处必须同步
 public final class WeatherService {
 
     public static let shared = WeatherService()
@@ -487,7 +487,7 @@ public struct WeatherAlert {
 
 // MARK: - 权重系数(行为层;乘进 thinkBands,机制与昼夜节律同构)
 
-/// 天气权重系数(全 1 = 不干预;表 = docs/PLAN-v1.5.0-batch1.md 权重映射,老板拍板版)
+/// 天气权重系数(全 1 = 不干预;表 = docs/history/PLAN-v1.5.0-batch1.md 权重映射,老板拍板版)
 public struct WeatherFactors: Equatable {
     public var overall = 1.0   // 整体活跃(雷暴 ×0.3 → sleep 兜底自然放大,同深夜机制)
     public var fly = 1.0

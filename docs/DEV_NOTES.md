@@ -1,165 +1,357 @@
 # 翡 · KingfisherPet 开发备忘
 
-> 这份文件记录在本机之外也能续上的项目知识:构建、素材、验证、已知坑、架构、如何扩展。
+> 这份文件记录在本机之外也能续上的项目知识:环境、构建、素材、架构、存储、如何扩展。
 > (随仓库走,换机器 clone 即可继续。)
+>
+> 配套文档:[DECISIONS.md](DECISIONS.md)(已拍板的决策与工程纪律)、[PITFALLS.md](PITFALLS.md)(踩坑档案)、
+> [TESTING.md](TESTING.md)(测试)、[ACCEPTANCE.md](ACCEPTANCE.md)(验收清单)、[TODO.md](TODO.md)(待办)、
+> [PERFORMANCE.md](PERFORMANCE.md)(常驻资源占用)、[PLAN-kf-core.md](PLAN-kf-core.md)(抽脑设计稿,评审中)。
+> 跨文件才能看出来的不变量在根目录 [CLAUDE.md](../CLAUDE.md)。
 
 ## 环境
 
-- macOS 13+(本机为 Apple Silicon / macOS 26)
-- Swift 命令行工具(无需完整 Xcode,SwiftPM + AppKit 用 CommandLineTools 即可)
-- Python 3 + Pillow(仅用于生成素材,仓库已带产物,可不装)
+- **Mac**:macOS 13+(开发机为 Apple Silicon / macOS 26)。Swift 命令行工具即可(SwiftPM + AppKit,不需要完整 Xcode);
+  打包签名用到 `codesign` / `sips` / `iconutil` / `security`,公证用到 `xcrun notarytool`。
+- **Windows**:Tauri 2(Rust 后端 + WebView2 前端)。出安装包需要 Windows 机器 + MSVC 工具链 + Node + Rust;
+  官方安装包一律由 CI(`release.yml`)产出。Mac 上只做交叉编译检查和单元测试,不打安装包。
+- **Python 3 + Pillow(+ numpy)**:只在生成素材时用到;仓库已带产物,可以不装。
+- 工具的非交互 shell 里 `npm` / `cargo` 可能不在 PATH,显式 `export PATH` 后再跑。
 
 ## 构建 / 运行
 
+### Mac(原生版)
+
 ```bash
-./build.sh          # SwiftPM release 编译 → 组装 build/KingfisherPet.app → ad-hoc 签名 → 启动
+./build.sh                                       # release 编译 → 组装 build/KingfisherPet.app → 签名 → 关旧实例并启动
+KF_NO_LAUNCH=1 ./build.sh                        # 只打包不启动(run_tests.sh 就是这么用的)
+swift build -c release --product KingfisherPet   # 只编译
+swift run kf-tests                               # 纯逻辑单测
+./tools/run_tests.sh                             # 场景回归(自己会先打包)
+./tools/dev.sh                                   # 带测试菜单启动(先 ./build.sh)
 ```
 
 `build.sh` 干的事:
-1. `swift build -c release` → `.build/release/KingfisherPet`
+1. `swift build -c release --product KingfisherPet`
 2. 组装 `.app`:
-   - `Contents/MacOS`(可执行)
-   - `Contents/Resources/Sprites/<theme>/`(每个主题一个子目录,各含 png + sprites.json)
+   - `Contents/MacOS`(可执行文件)
+   - `Contents/Resources/Sprites/<theme>/`:每个主题一个子目录,放 png + `sprites.json` + `colors.json`
+     (检查图 `contact.png` 不进包)
    - `Contents/Resources/peep_*.wav`(4 种叫声)
-   - `Sources/KingfisherPetCore/Language.swift`(运行时自建字典本地化,可即时切换;仓库无 .lproj 文件)
-   - `Contents/Info.plist`(`LSUIElement=true` 不占 Dock;`CFBundleLocalizations` 声明 zh-Hans/en)
-   - `Contents/Resources/AppIcon.icns`(由 flat/idle_0 经 iconutil 生成)
-3. `codesign -s - --force --deep`(ad-hoc)
-4. `open`
+   - `Contents/Resources/AppIcon.icns`(由 `flat/idle_0` 经 iconutil 生成)
+   - `Contents/Info.plist`:`LSUIElement=true` 不占 Dock;版本号取 `git describe --tags`(tag 即版本,不手改)
+3. 签名,三级择优:钥匙串里有 Developer ID 证书 → 正式签名(`--options runtime --timestamp`);
+   没有 → 自签 `KingfisherPet Dev`;再没有 → ad-hoc。自签证书的意义是签名稳定,辅助功能授权不随升级失效。
+4. 可选公证:`KF_NOTARIZE=1` 且 `APPLE_ID` / `APPLE_PASSWORD` / `APPLE_TEAM_ID` 齐备时走 CI 同款流程。
+5. 启动(除非设了 `KF_NO_LAUNCH`)。
 
-手动只编译不打包:`swift build`
+本地化是 `Sources/KingfisherPetCore/Language.swift` 里的运行时字典,仓库没有 `.lproj` 文件。
+
+### Windows(Tauri 版)
+
+```bash
+cd windows
+npm install
+npm test                                     # 纯逻辑单测
+npm run build                                # tsc --noEmit + vite build → windows/dist
+npm run tauri dev                            # 调试运行(需要在 Windows 机器上)
+cd src-tauri
+cargo test                                   # Rust 单测
+cargo check --target x86_64-pc-windows-gnu   # 在 Mac 上验证 cfg(windows) 代码能编译(必跑)
+```
+
+- 安装包(NSIS `setup.exe`、MSI ×2、updater 产物 `latest.json` + 签名)由 CI 的 `release.yml` 产出。
+- **版本号三处必须一致**:`windows/src-tauri/tauri.conf.json`、`windows/package.json`、`windows/src-tauri/Cargo.toml`。CI 有一致性门。
+- 改过任何 `.html` 内联脚本后跑一次 `npm run build` 和 `bash tools/render_smoke.sh`(`tsc` 不查 html)。
+- 测试菜单:`KF_DEV_MENU=1` 环境变量下启动(PowerShell:`$env:KF_DEV_MENU="1"; & "…\KingfisherPet.exe"`)。
+  从资源管理器启动的安装包永远没有这个变量,菜单不会出现。
+- 排障入口:关于窗 →「诊断信息」(Rust 生成 Win32 侧报告 + 追加 WebView 侧数据,用记事本打开);日志在
+  `%APPDATA%\KingfisherPet\kf.log`。
+
+## 目录结构
+
+```
+KingfisherPet/
+├── CLAUDE.md                       # 给 AI 协作者的入口:不变量与承重知识
+├── Package.swift                   # SwiftPM:KingfisherPetCore(库)+ KingfisherPet(薄壳)+ kf-tests(单测 runner)
+├── build.sh                        # Mac:编译 + 打包 + 签名 + 启动
+├── docs/                           # 开发备忘 / 决策 / 踩坑 / 测试 / 验收 / 待办;history/ 是归档
+├── tools/
+│   ├── gen_sprites.py              # 生成 6 主题素材、sprites.json、colors.json、4 种叫声
+│   ├── run_tests.sh                # Mac 场景回归
+│   ├── render_smoke.sh             # Windows 页面渲染冒烟
+│   ├── dev.sh                      # Mac 带测试菜单启动
+│   └── certs/                      # Apple G2 中介证书(公开物),CI 与本机签名都要
+├── Resources/
+│   ├── Sprites/<theme>/            # 6 个主题:各状态帧 png + sprites.json + colors.json
+│   └── peep_0..3.wav
+├── Sources/
+│   ├── KingfisherPet/main.swift    # 入口薄壳
+│   └── KingfisherPetCore/          # 全部实现(24 个文件,见「架构 · macOS」)
+├── Tests/KingfisherPetTests/       # Mac 纯逻辑单测
+├── windows/                        # Windows 版(Tauri 2)
+│   ├── index.html                  # 鸟主窗
+│   ├── poop.html                   # 舞台窗:阴影 / 树枝 / 屎 / 特效 / 访客鸟
+│   ├── crack.html                  # 裂纹窗
+│   ├── settings.html               # 设置窗
+│   ├── update.html                 # 弹窗:检查更新 / 引导 / 关于 / 下载进度
+│   ├── src/                        # 前端 TS(+ 三个 .mjs 纯函数模块)
+│   ├── tests/                      # 纯逻辑单测(node --test)
+│   ├── public/Sprites/             # 素材镜像,由 gen_sprites.py 自动同步,不要手拷
+│   └── src-tauri/                  # Rust 后端(src/、capabilities/、icons/、tauri.conf.json)
+└── .github/workflows/              # lint.yml(推送检查)、release.yml(发版)
+```
 
 ## 素材生成
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -i https://pypi.tuna.tsinghua.edu.cn/simple pillow numpy   # numpy:gen_sprites 程序化色检依赖;缺它 ink 主题中途崩且镜像不执行=双树不一致
+python3 -m venv .venv && .venv/bin/pip install pillow numpy   # numpy 是程序化色检依赖;缺它 ink 主题中途崩且镜像不执行=双树不一致
 .venv/bin/python tools/gen_sprites.py
 ```
 
 - 输出 `Resources/Sprites/<theme>/*.png`(各状态帧,256×256 透明,4× 超采样抗锯齿)——**每个主题一个子目录**
 - 输出 `Resources/Sprites/<theme>/sprites.json`(序列与帧率,所有主题序列一致,只是帧内容不同)
-- 输出 `Resources/Sprites/<theme>/{shadow,branch}.png`(阴影/树枝贴图,像素风做硬边、霓虹做发光)
-- 输出 `Resources/peep_0..3.wav`(4 种叫声:短啾/长颤/低咕/兴奋,代码合成,不随主题)
+- 输出 `Resources/Sprites/<theme>/colors.json`(特效颜色:屎 / zzz / 音符 / 太阳 / 水花 / 裂纹,随主题走)
+- 输出 `Resources/Sprites/<theme>/{shadow,branch}.png`(阴影 / 树枝贴图)
+- 输出 `Resources/peep_0..3.wav`(4 种叫声:短啾 / 长颤 / 低咕 / 兴奋,代码合成,不随主题)
 - 每个主题输出一张 `contact.png` 检查图(不进包)
+- **自动镜像到 `windows/public/Sprites/`**(Windows 打包时从那里取)——这是为了消除手动拷贝造成的双树漂移
 
 **主题架构**(`gen_sprites.py`):
 - `BASE_PALETTE` / `THEME_PALETTES`:调色板(flat 用基础色,其余主题覆盖部分色)
 - `draw_kingfisher()` / `draw_egg()`:几何绘制对所有主题一致,只通过 `pal`(调色板)取色
 - 后处理器 `post_*()`:作用在 flat 成品帧上做风格转换
   - `clay`(粘土)、`pixel`(像素)、`neon`(霓虹)、`ink`(水墨)、`watercolor`(水彩)
-- 主题清单见 `THEME_NAMES`(id + 中文名);加新主题 = 在 `THEME_PALETTES`/`POSTPROCESSORS` 各加一条
+- 主题清单见 `THEME_NAMES`(id + 中文名)。
+- **加新主题要登记的地方**:`gen_sprites.py` 的 `THEME_PALETTES` / `POSTPROCESSORS` / `THEME_NAMES` 三处 → 重跑生成 →
+  Mac 的 `SpriteLibrary.themes` → Windows 的 `settings.html`(`NAMES`)、`src-tauri/src/lib.rs`(`themes` 数组与 `match`)、
+  `shared.mjs` 的 `LAN_THEMES`(访客皮肤白名单)。
 
 改美术 = 改 `tools/gen_sprites.py` 的 `draw_kingfisher()`、调色板或后处理器后重跑,再 `./build.sh`。
-Swift 侧靠 `sprites.json` 驱动,帧名对上即可。
+两端的渲染都由 `sprites.json` 驱动,帧名对上即可;给已有状态**加帧**只改数据,不需要改代码。
 
 ## 架构
 
-```
-KingfisherPetApp.swift   入口(@main) + AppDelegate + 菜单栏 NSStatusItem + 设置窗口托管
-PetWindowController      透明置顶 borderless 窗口(level statusBar+1, canJoinAllSpaces)
-PetView                  CALayer 逐帧动画;按像素 alpha 重写 hitTest 做点击穿透;鼠标拖拽(半空松手飞走)
-Behavior                 状态机: idle/walk/fly/sleep/happy...,定时自主决策 + 移动窗口(代际取消)
-SpriteLibrary            加载当前主题的 png + sprites.json(按子目录);切换主题 reload;多种叫声随机
-Settings                 全局设置单例:活跃度/动画速度/声音/主题(UserDefaults + 通知)
-SettingsWindowController 独立设置窗口:滑块/复选框/主题下拉,实时生效
-WindowTracker            CGWindowList 找普通窗口上沿(停靠/落屎/遮挡检测),无状态
-PoopController / CrackController / ShadowController / BranchController
-                         各自一个常驻透明 click-through 覆盖层,跟随鸟所在屏
-```
+### 总览:同一只鸟,两套实现
+
+Mac 与 Windows **没有共享代码**(素材与 `sprites.json` 除外)。两端各有一套完整的行为状态机与服务,
+靠人工"对齐口径";只有几块纯函数做了双端同口径的单测。**改任何行为、服务、设置项,都要两端各改一遍。**
+
+| 能力 | macOS(`Sources/KingfisherPetCore/`) | Windows(`windows/`) |
+|---|---|---|
+| 行为状态机 | `Behavior.swift`(1376 行 / 84 个方法) | `src/behavior.ts`(1272 行 / 84 个顶层函数) |
+| 渲染与点击穿透 | `PetView` / `PetWindowController`(CALayer 逐帧) | `index.html` + `main.ts`(`<img>` 逐帧)+ `hittest.ts` |
+| 窗口与栖窗探测 | `WindowTracker`(CGWindowList) | `src-tauri/src/windows.rs`(Win32 枚举) |
+| 特效与覆盖层 | `Effects` / `PoopController` / `CrackController` / `ShadowController` / `BranchController` | `poop.html` 舞台窗 + `crack.html`;`src/effects.ts` 等负责发事件 |
+| 访客与孵化演出 | `VisitorService` | `poop.html` 里的 visitor / child 演出 |
+| 勿扰 / 睡眠 / 锁屏 | `DndMonitor` + AppDelegate 的睡眠与锁屏通知 | `src-tauri/src/system.rs`(2 秒系统环) |
+| 天气 | `WeatherService.swift` | `src/weathersvc.ts` + `weather.mjs` |
+| 昼夜节律 | `DayRhythm.swift` | `shared.mjs`(`dayFactors` / `thinkBands` / `napSeconds`) |
+| 成长 | `Growth.swift` | `src/growthsvc.ts` + `growth.mjs` |
+| 局域网 | `LanBirds.swift`(Bonjour + TCP) | `src-tauri/src/lan.rs`(mdns-sd + TCP)+ `src/lansvc.ts` + `shared.mjs` |
+| 更新 | `UpdateService.swift`(自研)+ `KFDialog` | `main.ts` + `update.html` + Tauri updater 插件 |
+| 弹窗 | `KFDialog`(自绘,同窗变形) | `update.html`(自绘,query 驱动) |
+| 设置 | `Settings.swift`(单例 + 设置窗口) | `settings.html` + `src/settings.ts` |
+| 托盘菜单 | AppDelegate(`NSStatusItem`) | `src-tauri/src/lib.rs`(`build_menu`) |
+| 看门狗 | `WatchdogService` | `main.ts` 的 JS 看门狗 + `lib.rs` 的 Rust 看门狗 |
+| 纯函数 | 各文件里的 `static` 函数 | `shared.mjs` / `weather.mjs` / `growth.mjs` |
+
+### macOS(Swift + AppKit)
+
+入口是薄壳 `Sources/KingfisherPet/main.swift`,实现全在 core 库 `Sources/KingfisherPetCore/`
+(拆分是为了 `kf-tests` 能链接 core 做单测:executable 依赖 executable 会双 main 撞链接)。`AppDelegate` 装配所有子系统:
+
+| 文件 | 职责 |
+|---|---|
+| `KingfisherPetApp.swift` | AppDelegate:装配、状态栏菜单、设置窗口托管、睡眠 / 锁屏通知、场景测试(`runTestScenario`)、测试菜单 |
+| `PetWindowController` / `PetView` | 透明置顶窗口;CALayer 逐帧动画;按 alpha 重写 `hitTest` 做点击穿透;鼠标拖拽 |
+| `Behavior.swift` | 状态机:自主决策、多阶段动作、窗口移动、代际取消 |
+| `SpriteLibrary` / `ThemeColors` | 按主题加载 png / sprites.json / colors.json;叫声;主题切换广播 |
+| `WindowTracker` | CGWindowList 找普通窗口上沿(停靠 / 落屎 / 遮挡检测),无状态 |
+| `Effects` | 短命特效窗:水花 / 音符 / zzz / 鸟屎 / 太阳 / 雨幕 / 雪幕 / 心情符号 |
+| `PoopController` / `CrackController` / `ShadowController` / `BranchController` | 四个常驻透明 click-through 覆盖层,跟随鸟所在屏 |
+| `VisitorService` | 访客鸟、孵化小鸟、绕飞演出(池化窗口) |
+| `DndMonitor` | 勿扰:全屏应用检测(AX)、系统放音检测、辅助功能授权状态 |
+| `WeatherService` / `DayRhythm` / `Growth` | 天气联动、昼夜节律、亲密度 |
+| `LanBirds` | 局域网小鸟:Bonjour 发现、TCP、协议编解码、配对状态 |
+| `UpdateService` / `KFDialog` / `ProgressWin` | 自研更新器;自绘弹窗(支持同窗变形);进度窗(现在只有测试菜单的样例在用) |
+| `WatchdogService` | 15 秒巡检:CPU / 内存采样、卡死熔断、自我重启 |
+| `Settings` / `Language` | 设置单例(UserDefaults + 通知)与设置窗口;运行时双语字典 |
 
 关键实现点:
-- **透明置顶**:`NSWindow` borderless + `isOpaque=false` + `backgroundColor=.clear` + `level=statusBar+1`,无 Dock(`LSUIElement` + `setActivationPolicy(.accessory)`)。`collectionBehavior` 含 `canJoinAllSpaces`/`fullScreenAuxiliary`/`ignoresCycle`(stationary 已全线移除——close/orderOut 后需真正离开窗口列表)。
-- **点击穿透**:每帧预计算 `[UInt8]` alpha(顶行在前);`PetView.hitTest(_:)` 把父坐标转本视图坐标采样,透明像素返回 `nil`,事件落到后面的 App。
-- **逐帧**:60fps Timer 推进 `animTime`,`applyFrame()` 按 `sprites.json` 的序列+fps 选当前帧,赋给 `CALayer.contents`(按帧名去重避免重设)。`animTime` 累加受全局 `Settings.speed` 倍率影响。
+- **透明置顶**:`NSWindow` borderless + `isOpaque=false` + `backgroundColor=.clear` + `level=statusBar+1`,
+  无 Dock(`LSUIElement` + `setActivationPolicy(.accessory)`)。`collectionBehavior` 含 `canJoinAllSpaces` / `fullScreenAuxiliary` / `ignoresCycle`
+  (stationary 已全线移除——close / orderOut 后需要真正离开窗口列表)。
+- **点击穿透**:每帧预计算 `[UInt8]` alpha(顶行在前);`PetView.hitTest(_:)` 把父坐标转本视图坐标采样,
+  透明像素返回 `nil`,事件落到后面的应用。
+- **逐帧**:60fps Timer 推进 `animTime`,`applyFrame()` 按 `sprites.json` 的序列 + fps 选当前帧,
+  赋给 `CALayer.contents`(按帧名去重避免重设)。`animTime` 累加受全局 `Settings.speed` 倍率影响。
 - **转向**:`facingRight` → `spriteLayer.setAffineTransform(scaleX:-1)`,水平翻转。
-- **主题系统**:资源按主题分目录(`Contents/Resources/Sprites/<theme>/`);`SpriteLibrary.reload(theme:)` 清空帧缓存重载,通过 `observeThemeChanged` 通知 PetView(清 lastName 重画)、Shadow/Branch(reloadTheme 重取贴图)。切换瞬时,无重新生成。
-- **设置**:`Settings` 单例持久化到 UserDefaults(`kingfisher.settings.*`),变化发 `didChangeNotification`;AppDelegate 监听并应用到 SpriteLibrary(声音/主题)。活跃度影响 `scheduleThink` 间隔 + `think()` idle 权重;速度影响 `animTime`/`Behavior` 各 duration(`sp()`)/Poop 下落/Effects CA 时长。
-- **多屏**:`WindowTracker`/`Poop`/`Crack` 用 `bird?.screen ?? NSScreen.main` 跟随鸟所在屏;`didChangeScreenParametersNotification` 监听插拔屏 → 裂纹 `relocate()` + 鸟 `clampToCurrentScreen()`。拖拽起点屏单独记(`dragScreen`),拖拽 clamp 跟随它。
+- **主题系统**:资源按主题分目录;`SpriteLibrary.reload(theme:)` 清空帧缓存重载,
+  通过 `observeThemeChanged` 通知 PetView(清 lastName 重画)、Shadow / Branch / Crack(reloadTheme 重取贴图)。切换瞬时,无重新生成。
+- **设置**:`Settings` 单例持久化到 UserDefaults,变化发 `didChangeNotification`;AppDelegate 监听并应用到 SpriteLibrary(声音 / 主题)。
+  活跃度影响 `scheduleThink` 间隔 + `think()` 的 idle 权重;速度影响 `animTime`、`Behavior` 各 duration(`sp()`)、Poop 下落、Effects 时长。
+- **多屏**:`WindowTracker` / `Poop` / `Crack` 用 `bird?.screen ?? NSScreen.main` 跟随鸟所在屏;
+  `didChangeScreenParametersNotification` 监听插拔屏 → 裂纹 `relocate()` + 鸟 `clampToCurrentScreen()`。拖拽起点屏单独记(`dragScreen`)。
 
-状态机 `Behavior` 的状态(都对应 `sprites.json` 里的序列):idle / walk / fly / hover / dive / fly_fish / eat / sing / dart / watch / sun / sleep / happy / egg / dead。多阶段动作(如 `startFish`)用 `animateWindow(...){ done }` 的完成回调 + `hold(t){}` 串成阶段链。
+状态机 `Behavior` 的状态(都对应 `sprites.json` 里的序列):
+idle / walk / fly / hover / dive / fly_fish / eat / sing / watch / sun / sleep / happy / egg / dead / poop / peck / hide / shake / puff / shiver / forage。
+另有 `visitor_idle` / `visitor_fly` / `visitor_sing` 三个序列只给访客演出用,不是状态机的状态。
+多阶段动作(如 `startFish`)用 `animateWindow(…){ done }` 的完成回调 + `hold(t){}` 串成阶段链。
 
-特效(`Effects.swift`):水花 / 音符 / 鸟屎 / zzz 是**独立的短命透明 click-through 窗口**(`Effect` 类,靠 `Effect.active` 静态数组保活,播完 `orderOut` 自撤),因为宠物主窗口只有 160×160、装不下屏幕底的水花。俯冲捕鱼入水时在 `(targetX, minY+8)` 放水花;鸣唱时在鸟头上方放音符;拉屎从屁股掉白色鸟屎;打盹时 zzz 从鸟头往上飞(带描边)。**注意**:所有粒子层模型 `opacity` 必须 = 0,否则动画播完后图层回弹到初始位置闪现一下(鬼影 bug)。
+特效(`Effects.swift`):水花 / 音符 / 鸟屎 / zzz 是**独立的短命透明 click-through 窗口**
+(`Effect` 类,靠 `Effect.active` 静态数组保活,播完 `orderOut` 自撤),因为宠物主窗口只有 160×160、装不下屏幕底的水花。
+**注意**:所有粒子层模型 `opacity` 必须 = 0,否则动画播完后图层回弹到初始位置闪现一下(鬼影 bug)。
 
-两个**常驻**透明 click-through 覆盖层(30fps timer 读鸟窗口位置):
-- `ShadowController`:屏幕底一条,**无自身定时器**,只在鸟移动/拖拽时由 Behavior 调 `updateNow()` 同步刷新 → 零延迟。固定 Dock 上边、正对鸟下方,鸟飞高变大变淡。
-- `BranchController`:鸟停到屏幕上 40% 区域且歇脚(非拖拽/非停窗)时,脚下出现 `branch.png` 树枝。
+`ShadowController` 与 `BranchController` 读鸟窗口位置,但阴影**无自身定时器**,
+只在鸟移动 / 拖拽时由 Behavior 调 `updateNow()` 同步刷新 → 零延迟。阴影固定在 Dock 上边、正对鸟下方,鸟飞高变大变淡。
+`BranchController`:鸟停到屏幕上 40% 区域且歇脚(非拖拽 / 非停窗)时,脚下出现 `branch.png`。
 
 **窗口层级(谁能超出屏幕)**:
+
 | 内容 | level | 超屏 |
 |---|---|---|
 | 鸟 | statusBar+1 (26) | 最上,盖一切 |
-| 裂纹 / zzz / 音符 | statusBar (25) | ✓ 可超屏,盖过 Dock/菜单栏 |
+| 裂纹 / zzz / 音符 | statusBar (25) | 可超屏,盖过 Dock / 菜单栏 |
 | 阴影 / 树枝 / 水花 / 屎 | floating (3) | 桌面层,不超 |
 | 普通 App | normal (0) | — |
+
 鸟永远 > 裂纹,保证鸟盖在裂纹上。
 
-抛物线飞行:`Behavior.animateArc(to:duration:apexDy:done:)` 用 60fps Timer 沿二次贝塞尔采点 `setFrameOrigin`(窗口不能直接 CAKeyframe)。俯冲捕鱼:`startFish` 已在高位→直线俯冲,否则抛物线上顶再俯冲。
+抛物线飞行:`Behavior.animateArc(to:duration:apexDy:done:)` 用 60fps Timer 沿二次贝塞尔采点 `setFrameOrigin`
+(窗口不能直接 CAKeyframe)。俯冲捕鱼:`startFish` 已在高位 → 直线俯冲,否则抛物线上顶再俯冲。
+
+### Windows(Tauri 2:Rust 后端 + WebView2 前端)
+
+**五个 WebView 窗口**。每个都必须登记在 `src-tauri/capabilities/default.json` 的 `windows` 列表里,否则该窗 IPC 不通:
+
+| label | 页面 | 作用 |
+|---|---|---|
+| `main` | `index.html` | 鸟本体,160×160 透明置顶。行为、渲染、拖拽、事件路由都在这一页的 JS 里 |
+| `poop` | `poop.html` | 舞台窗:覆盖所有显示器**工作区的并集**,透明、置顶、点击穿透。画阴影、树枝、屎、各类特效、访客鸟与名牌、toast。主窗发事件,它只负责画 |
+| `crack` | `crack.html` | 裂纹窗(canvas),首次啄屏才创建 |
+| `settings` | `settings.html` | 设置窗(300×330),常驻复用 |
+| `update` | `update.html` | 弹窗(380 宽,单例),query `t=` 决定显示哪一种:checking / latest / found / error / guide / about / install |
+
+- **层级**:三个置顶窗靠 Rust 周期收敛维持 `poop`(舞台)> `main`(鸟)> `crack`(裂纹)。
+  Windows 的置顶带里"谁刚置顶谁在上",而 JS 每次移动窗口都会把自己提到最顶。
+- **舞台窗的创建握手**:先在屏幕外创建(WebView2 对隐藏窗不保证加载页面),等子页 `child-ready` 握手后
+  再发 `stage-origin` 并归位;主窗收到 `kf-poop-ready` 才发树枝事件(3 秒兜底)。
+  用工作区并集而不是整屏:整屏覆盖的置顶窗会被 Windows 当成全屏应用,任务栏被压下去、舞台自身还会闪白。
+
+**前端(`windows/src/`)**:
+
+| 模块 | 职责 |
+|---|---|
+| `main.ts` | 入口:渲染 tick(`<img>` 换 src,睡眠时降到 1Hz)、JS 驱动的拖拽、托盘 / 设置事件路由、检查更新与自动更新流、JS 看门狗、心跳、窗口尺寸对账 |
+| `behavior.ts` | 状态机(模块级全局状态 + `gen` 代际取消);窗口移动靠 `setPosition` |
+| `sprite.ts` | 加载 `sprites.json`、预载帧、每帧 alpha 缓冲 |
+| `hittest.ts` | 点击穿透:每 33ms 轮询一次全局光标位置,查当前帧 alpha 决定是否 `setIgnoreCursorEvents` |
+| `poop.ts` / `crack.ts` / `branch.ts` / `shadow.ts` / `effects.ts` | 向舞台窗发事件的薄封装 |
+| `settings.ts` / `weathersvc.ts` / `growthsvc.ts` / `lansvc.ts` | 设置、天气、成长、局域网的服务层 |
+| `theme.ts` / `audio.ts` / `log.ts` | 主题切换、叫声、`warnOnce` 留痕 |
+| `shared.mjs` / `weather.mjs` / `growth.mjs` | 纯函数,供 node --test 直接 import。`.d.mts` 是给 tsc 的类型声明,**加导出必须同步** |
+
+**Rust 后端(`windows/src-tauri/src/`)**:
+
+| 模块 | 职责 |
+|---|---|
+| `lib.rs` | `run()`:插件注册(updater / process / autostart)、二十余个 `#[tauri::command]`、托盘菜单(`build_menu`,与 Mac 同构)、持久化小设置、Rust 看门狗 |
+| `windows.rs` | Win32:栖窗与窗口枚举、工作区、光标、显示不激活、Z 序提升、全屏应用检测、音频活跃检测、DPI / 显示器诊断 |
+| `system.rs` | 2 秒系统环:Z 序收敛、系统睡眠唤醒(`GetTickCount64` 跳变)、锁屏(`OpenInputDesktop`)、勿扰(全屏应用 / 放音,带去抖)、RDP 会话状态与后台化检测;以事件通知前端 |
+| `lan.rs` | 局域网:mdns-sd 发现与注册、TCP 换行 JSON、心跳与超时、虚拟网卡排除、令牌校验 |
+| `kflog.rs` | 滚动日志(5 MB 封顶,保尾部 2 MB) |
+
+**事件总线**(Tauri event,双向):
+
+- 前端 → Rust:`log`、`ui-state`、`hb`、`lang`、`autostart`、`settings-need-state`、`do-update`
+- Rust → 前端:`menu`、`theme`、`setting`、`check-update`、`show-about`、`sleep`、`wake`、`dnd`、`media`、`session-change`、`tray-guide`、`settings-open`
+- 主窗 → 舞台窗:`fx`、`poop-drop`、`poop-grace`、`branch`、`shadow`、`crack-at`、`crack-clear`、`stage-origin`、`stage-ping`
+- `setting` 与 `menu` 事件的载荷是 `"键:值"` 字符串,在 `main.ts` 里按前缀分发。
+
+**状态存在哪**:主窗的 localStorage 是设置、位置、成长、天气配置、串门冷却的权威
+(每个 WebView 窗口的 localStorage 彼此隔离,所以设置窗要靠主窗 `settings-sync` / `settings-weather` 回推真实值);
+语言、局域网配置和首启标记在 Rust 写的 `%APPDATA%\KingfisherPet\settings.json`。
+
+**两个看门狗**:JS(`main.ts`,15 秒:busy 卡死 >120 秒熔断、思考心跳丢失 >60 秒重排、卡隐身自愈、Z 序收敛、窗口数熔断、尺寸对账)
+与 Rust(`lib.rs`,30 秒:性能采样、心跳丢失 >120 秒重载主窗页面、窗口出屏找回)。
+主窗 WebView 崩死时 JS 看门狗一起死,所以必须有 Rust 层兜底。
+
+### 常驻定时任务
+
+两端都已论证过的周期任务。新增任何周期任务之前先对照这张表,并遵守 [DECISIONS.md §2](DECISIONS.md) 关于轮询的纪律。
+
+| 平台 | 任务 | 节拍 | 何时挂起 |
+|---|---|---|---|
+| Mac | `PetView` 逐帧 | 60fps | 睡眠 / 锁屏 / 隐藏 / 勿扰 |
+| Mac | `PoopController`、`BranchController` | 30fps | 睡眠 / 锁屏 / 隐藏 |
+| Mac | `Behavior` 动画 timer(动作进行中) | 60fps | 随动作 |
+| Mac | 栖窗跟随 `checkPerch` | 20fps | 仅停窗时运行 |
+| Mac | `think` | 1.5–7 秒(随活跃度) | 睡眠 / 隐藏 / 勿扰 |
+| Mac | `DndMonitor` 全屏与放音检查 | 3 秒 | 不挂起(鸟睡眠 / 隐藏时在检查内部跳过) |
+| Mac | `WatchdogService` | 15 秒 | 不挂起 |
+| Mac | 天气刷新 / 更新检查 / 局域网心跳 | 30 分钟 / 24 小时 / 5 秒 | 功能关闭时不运行 |
+| Windows | 渲染 tick | rAF(睡眠时 1Hz) | 睡眠 |
+| Windows | 光标轮询(点击穿透,IPC) | 33ms | 睡眠 / 隐藏时归零 |
+| Windows | 栖窗跟随(IPC) | 20fps | 仅停窗时运行 |
+| Windows | JS 看门狗(内含 5 秒一次 Z 序收敛) | 15 秒 | 不挂起 |
+| Windows | 心跳上报 Rust | 30 秒 | 不挂起 |
+| Windows | Rust 系统环 | 2 秒 | 不挂起 |
+| Windows | Rust 看门狗 | 30 秒 | 不挂起 |
+| Windows | 窗口尺寸对账 | 启动后 1.5 / 4 / 8 / 15 秒,之后随 JS 看门狗 | 不挂起 |
+| Windows | 天气刷新 / 更新检查 / 局域网心跳 | 30 分钟 / 24 小时 / 5 秒 | 功能关闭时不运行 |
+
+### 存储与日志
+
+| | macOS | Windows |
+|---|---|---|
+| 设置 | UserDefaults:`kingfisher.settings.*` | 主窗 localStorage:`kf_activity` / `kf_speed` / `kf_sound` / `kf_peck` / `kf_theme` / `kf_weather_*` |
+| 语言 | `kingfisher.language` | Rust `settings.json` 的 `lang`(回写 `kf_lang` 供页面读) |
+| 位置 | `kingfisher.lastX` / `lastY` | `kf_x` / `kf_y` |
+| 成长 | `kingfisher.growth.*` | `kf_intimacy` / `kf_hatchcount` / `kf_lastfeed` / `kf_lastpet` / `kf_daystamp` / `kf_daygain` |
+| 局域网 | `kingfisher.lan.*` | Rust `settings.json` 的 `lan_cfg`;对唱开关 `kf_lan_duet` |
+| 首启标记 | `kingfisher.autoLogin.init`、`kingfisher.axPromptPath` | Rust `settings.json`:`autostart_init`、`tray_tip_done_any` |
+| 日志 | `/tmp/kf_debug.log`(超 5 MB 清空重写) | `%APPDATA%\KingfisherPet\kf.log`(超 5 MB 保尾部 2 MB) |
+| 诊断 | 测试菜单 → 状态快照;`KF_SNAPSHOT=1` 快照 | 关于窗 →「诊断信息」→ `%APPDATA%\KingfisherPet\diagnostics.txt` |
 
 ## 已知坑
 
-- **`screencapture` 被屏幕录制权限挡**:`screencapture` 报 `could not create image from display`。验证窗口外观用快照:设环境变量 `KF_SNAPSHOT=1` 直接跑二进制,App 会在 `/tmp/kf_snapshot.png` 用 `cacheDisplay` 自渲染视图、并在 `/tmp/kf_debug.log` 写窗口/屏幕坐标。代码见 `KingfisherPetApp.writeDebugSnapshot`(受 `KF_SNAPSHOT` 门控)。
+完整的踩坑档案(按 macOS / 签名 / SwiftPM / Tauri / Rust / CI / 网络 / 远程测试机分组)见 [PITFALLS.md](PITFALLS.md)。
+改到哪个领域之前扫一眼对应小节。和开发循环直接相关的三条:
+
+- **`screencapture` 被屏幕录制权限挡**(报 `could not create image from display`)。验证窗口外观用快照:
+  设环境变量 `KF_SNAPSHOT=1` 直接跑二进制,App 会用 `cacheDisplay` 自渲染视图到 `/tmp/kf_snapshot.png`,
+  并把窗口 / 屏幕坐标写到 `/tmp/kf_debug.log`。代码在 `KingfisherPetApp.writeDebugSnapshot`。
 - **移动项目目录后 SwiftPM 报 module cache 旧路径错**:`rm -rf .build` 再 `./build.sh`。缓存里含绝对路径。
-- **CALayer.contents 转 CGImage**:不要写 `contents as? CGImage`(Swift 会报"对 CoreFoundation 类型条件向下转换永远成功");改用帧名字符串比较去重。
+- **`build.sh` 必须从仓库根执行**:在其他目录下 `cd` 滑掉时它会静默失败,拿旧包继续测会出假绿。
+  跑完确认末尾有 `完成:` 回显。
 
-## 如何加新行为
+## 如何加新行为(两端都要改)
 
-1. 在 `tools/gen_sprites.py` 加新帧(新状态序列),重跑生成 png + 更新 `sprites.json` 的 `sequences`/`fps`。
-2. `Behavior` 里加状态分支:参考 `startWalk()`/`startFly()`——`enter("xxx")` 切动画,`animateWindow(to:duration:done:)` 移动窗口,完成后回到 `idle` 并 `scheduleThink()`。
-3. 若需要移动方向,设 `view?.facingRight`。
-4. 想让菜单能触发,在 `AppDelegate.configureStatusItem()` 加菜单项 + `@objc` 方法,调 `petController.behavior.xxx()`。
+1. **素材**:在 `tools/gen_sprites.py` 加新帧(新状态序列),重跑生成 png,更新 `sprites.json` 的 `sequences` / `fps`。
+2. **macOS**:`Behavior` 加 `startXxx()`——参考 `startWalk()` / `startFly()`:
+   先 `beginAction()`(代际 +1)→ `enter("xxx")` 切动画 → `animateWindow(to:duration:done:)` 移动窗口 → 完成后回 `idle` 并 `scheduleThink()`。
+   要朝向就设 `view?.facingRight`。要菜单触发,在 `AppDelegate.configureStatusItem()` 加菜单项 + `@objc` 方法。
+3. **Windows**:`src/behavior.ts` 加同名函数(同样走 `beginAction` / `gen` 代际与 busy 标记);
+   菜单项在 `src-tauri/src/lib.rs` 的 `build_menu` 里加(id 会经 `menu` 事件透传到 `main.ts`,在 `listen("menu")` 里路由);
+   涉及特效就在 `src/effects.ts` 发事件、`poop.html` 里画。
+4. **纯逻辑**(时长、权重、冷却、判定)抽成纯函数:Windows 放 `.mjs` 并加进 `package.json` 的测试清单,Mac 写成 `public static` 并在 `kf-tests` 加同口径用例。
+5. **文案**:Mac 进 `Language.swift` 的中英两份字典;Windows 托盘文案在 `build_menu` 的 `t(zh, en)`,页面文案在各 html 的 `applyLang`。
 
-## 仓库
+## 发布
 
-- 开源:github.com/hizml/KingfisherPet
-
-## 发布策略(用户指令)
-
-改完认为有必要打包时**直接自动打 tag**(推 `v*` 触发 release.yml 三端打包,产物进 draft)。
-- 判定标准:用户可见的改动(功能/美术/行为修复)→ 打;纯文档/CI 调试 → 不打
-- 版本:小改 patch(+0.0.1),新功能 minor(+0.1.0)
-- CI 全绿后**停在 draft,用户确认后再发布**(仓库已公开,发布动作由用户拍板);CI 挂了先修复重打,不发坏的
-
-### 版本号纪律(用户指令:下一次版本号该更新就更新)
-
-- **tag 一旦推过就不再删除重打**:同号重打 = 同一版本号对应不同代码,
-  用户装机报障时无法对号(v1.4.27 曾被重打 8 次,教训)
-- CI 挂了/漏了改动 → **递增新 tag**(旧 draft 删掉,新版本重来);
-  删除已推 tag 仅允许在"从未被任何人下载过"的一分钟内
-- 诊断报告已带 version 戳,版本唯一性是远程排障的前提
-
-## 验证与措辞纪律
-
-见 docs/TESTING.md。要点:改完汇报必须注明验证方式(编译/场景/快照/仅推理四档),
-"仅推理"不得表述为"已修复/没问题";发版前跑 `./tools/run_tests.sh` + 手动清单。
+发版流程、版本号纪律、签名与更新链路的决策全部在 [DECISIONS.md §6–7](DECISIONS.md),这里不重复。
+发版前跑一遍 [TESTING.md](TESTING.md) 的各层;用户可见的改动逐项记入 [ACCEPTANCE.md](ACCEPTANCE.md)。
 
 ## API 使用纪律
-### 几何与配置三律(v1.4.51 设置窗三连翻车总结)
-1. **几何值钉常量**:`w.contentView!.bounds` 在窗口布局早期实测返回过 640×560(2× backing 假值),
-   从运行时对象"顺便拿"的尺寸可能和预期差一倍;布局一律用与 contentRect 一致的字面常量。
-2. **改容器尺寸必须平移子视图**:视图 frame 变高/变宽时,已布好的子视图坐标系不会跟着重映射,
-   会出现"滚到底也看不到"的控件(frame 外)。改坐标系前先想清楚旧子视图怎么办。
-3. **改配置前先找消费方**:Localizable.strings 曾被当成文案源加 key,而项目文案真源是
-   Language.swift 内置字典(t() 根本不读 strings)——改任何"数据文件"前先 grep 谁在读它,
-   没有消费方的文件改了等于没改,还会制造"已修"假象。
-(用户指令:幽灵 API 事故后立,以后不许再犯)
 
-2026-08-20 事故:Windows 端把 `currentMonitor/availableMonitors` 当 Window 方法调用
-(实际是模块级函数),`as any` 绕过类型检查 + catch 静默吞错,导致缩放系数
-自启动起永远=1,200% 缩放屏全链坐标错位,连蒙四个版本才靠诊断数据破案。
+### 禁止 `as any`(CI 机器强制,grep 到即红)
 
-1. **禁止 `as any`**(CI lint.yml 机器强制,grep 到即红)。API 不确定存在时,
-   写正确类型让 TS 检查;类型对不上 = 大概率调错了,去查装的包而不是 cast 绕过
-2. **API 以装的包为准,不以记忆/文档为准**:核实去读
-   `windows/node_modules/@tauri-apps/api/` 的实际实现(读完整个文件再下结论,
-   WebviewWindow 的方法混入在文件末尾 applyMixins,读一半会冤枉好人)
-3. **catch 不许全静默**:承载型失败(舞台窗/坐标/IPC)用 `src/log.ts` 的
-   `warnOnce` 留痕(每 key 只报第一次);热路径轮询可静默但首次异常要能被发现
-4. **修 bug 先铺可观测性**:连修两轮未果必须停下加诊断/日志拿地面真值,
-   禁止第三轮继续盲改(本轮"诊断信息"功能就是这个教训的产物)
-5. Rust 侧 cfg(windows) 代码必须过 windows target 的 cargo check
-   (本地 `cargo check --target x86_64-pc-windows-gnu`,CI lint.yml 同款)
+2026-08-20 事故:Windows 端把 `currentMonitor` / `availableMonitors` 当成 Window 的方法调用(实际是模块级函数),
+`as any` 绕过类型检查 + `catch` 静默吞错,导致缩放系数自启动起永远 = 1,200% 缩放屏全链坐标错位,连蒙四个版本才靠诊断数据破案。
 
-
-## 协同纪律(2026-09 双会话分治新增)
-5. **提交必须显式 `git add <files>`,禁用 `-a`/`-A`**:两会话共用工作区时,-A 会把对方
-   在途改动卷进自己的提交(本次三连卷入,幸为完整终态)。commit message 前缀 [mac]/[win]。
+1. API 不确定存在时,写正确类型让 TS 检查;类型对不上 = 大概率调错了,去查装的包而不是 cast 绕过。
+2. **API 以装的包为准,不以记忆 / 文档为准**:去读 `windows/node_modules/@tauri-apps/api/` 的实际实现
+   (读完整个文件再下结论:WebviewWindow 的方法混入在文件末尾的 `applyMixins`,读一半会冤枉好人)。
+3. **`catch` 不许全静默**:承载型失败(舞台窗 / 坐标 / IPC)用 `src/log.ts` 的 `warnOnce` 留痕(每个 key 只报第一次);
+   热路径轮询可静默,但首次异常要能被发现。
+4. Rust 侧 `cfg(windows)` 代码必须过 Windows target 的 `cargo check`。
