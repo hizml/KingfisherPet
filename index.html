@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#fcfbf6">
+<title>翡 · 一只在窗边摸鱼的桌面翠鸟</title>
+<meta name="description" content="翡是一只住在桌面的翠鸟。晃晃鼠标，它会蹦近一点。戳多了，它也会炸毛。给它留个窗台，收集五个第一次。适用于 Mac 和 Windows。">
+<link rel="icon" href="media/icon.png">
+<link rel="stylesheet" href="style.css">
+<script defer src="clips.js"></script><script defer src="play.js"></script>
+</head>
+<body id="home">
+<svg hidden xmlns="http://www.w3.org/2000/svg">
+ <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></symbol>
+ <symbol id="fish" viewBox="0 0 24 24"><path d="M2 12Q10 3 17 10L22 7l-1.5 5 1.5 5-5-3Q10 21 2 12Z"/><circle cx="8" cy="11.6" r=".65"/></symbol>
+ <symbol id="note" viewBox="0 0 24 24"><path d="M9 17V6l11-2v11M9 10l11-2"/><ellipse cx="6" cy="17.5" rx="3" ry="2.5"/><ellipse cx="17" cy="15.5" rx="3" ry="2.5"/></symbol>
+ <symbol id="tap" viewBox="0 0 24 24"><path d="M3 18 14 7q4-4 7-3-2 7-8 9l-10 5ZM5 8 4 5m5 1 1-3m3 14 3 2M2 12l3 1"/></symbol>
+ <symbol id="mend" viewBox="0 0 24 24"><path d="M5 8a8 8 0 1 1-.5 7M4 3v6h6"/></symbol>
+</svg>
+<header class="wrap"><a class="logo" href="#home"><img src="media/icon.png" alt="" width="43" height="43">翡<span>桌面翠鸟</span></a>
+<nav aria-label="主导航"><a href="#film">捕鱼现场</a><a href="#origin">它的来历</a><a href="#download" class="toplink">下载翡 <svg><use href="#down"/></svg></a></nav>
+</header>
+<main>
+<section class="shore">
+ <div class="inner wrap">
+  <div class="intro">
+   <p class="eyebrow"><i></i> 窗边有只小毛团</p>
+   <h1>你忙你的，<br>它在窗边摸鱼<span>。</span></h1>
+   <p class="copy">翡是一只住在桌面的翠鸟。它爱唱歌，爱打盹，<br class="wide">也爱一本正经地把鱼抓丢。</p>
+   <div class="buttons"><a class="cta" href="#download">带它回家 <svg><use href="#down"/></svg></a><a class="play" href="#film"><span>▶</span>看它翻车</a></div>
+  </div>
+  <div id="perch">
+   <img class="branch" src="media/branch.png" alt="" draggable="false">
+   <div id="crack"><img src="media/crack.png" alt=""></div>
+   <button aria-label="摸摸翡" id="bird"><canvas width="320" height="320"></canvas></button>
+   <div class="aside"><span id="response" role="status">点我打个招呼</span>
+    <svg viewBox="0 0 74 44"><path d="M69 5Q61 41 8 28m9-8L6 28l10 11"/></svg>
+   </div>
+  </div>
+ </div>
+ <div id="toys" aria-label="与翡互动">
+  <button data-action="eat"><svg><use href="#fish"/></svg>喂条鱼</button>
+  <button data-action="sing"><svg><use href="#note"/></svg>听它唱</button>
+  <button data-action="peck"><svg><use href="#tap"/></svg>啄一下</button>
+  <button data-action="repair" hidden><svg><use href="#mend"/></svg>修复</button>
+ </div>
+</section>
+<section class="two wrap" id="film">
+ <video playsinline controls preload="none" poster="media/fish.jpg" src="media/fish.mp4" aria-label="翡盯着在水里扑腾的小鱼，扑了个空，抖掉身上的水珠。全片无对白。"></video>
+ <div><p class="eyebrow"><i></i> 窗边小剧场</p>
+  <h2>“今天的鱼，<br>有点儿滑。”</h2>
+  <p>盯住，压低身子，扑！鱼还在水里甩着尾巴，翡倒是先洗了个头。</p>
+  <p>选「捕鱼翻车」可以再看一次。想看它叼鱼回来？Mac 选「去捕鱼」，Windows 选「去抓条鱼」。小鱼先在水里摆尾，翡一头扎下去，只听见轻轻一声扑通。</p>
+ </div>
+</section>
+<section class="tips wrap" aria-label="把翡带回桌面后，试试这三件事">
+ <article><img alt="" src="media/fly_fish_4.webp"><h3>攒一本成长相册</h3><p>第一次抓到鱼是哪天？翻翻相册就知道。唱歌、找虫、邻居来访和雏鸟出壳，也各有一张留念。</p></article>
+ <article><img alt="" src="media/sleep_0.webp"><h3>它也有点小脾气</h3><p>在翡身旁晃两下鼠标，它会蹦近一点。混熟了，摸一下还会蹭蹭你。连着戳太多下？它可要炸毛了。</p></article>
+ <article><img alt="" src="media/visitor_idle_1.webp"><h3>约个朋友来串门</h3><p>两台电脑连上同一个局域网，双方打开「邻居」并互相允许。选「串门」，看看绿毛小客人落地后怎么打招呼。</p></article>
+</section>
+<section class="origin" id="origin"><div class="wrap">
+ <div><p class="eyebrow"><i></i> 翡的来历</p><h2>从微信收藏里，<br>飞回了窗边。</h2></div>
+ <div><p>2018 年，同事给我发来一只小鸟。它叫「尘.exe」，是个不到 1 MB 的 Windows 小程序。</p>
+ <p>那时上班，偶尔看它蹦跶两下，心情就好一点。后来换了 Mac，没法再打开它，那个文件却一直留在微信收藏里。</p>
+ <p>于是我和 AI 一起做了翡。这一次，Mac 和 Windows 都有一扇窗可以落脚了。</p></div>
+</div></section>
+<section id="download" class="wrap">
+ <p class="eyebrow"><i></i> 翡 · 2.1.6</p><h2>留一扇窗给它。</h2>
+ <div class="systems">
+ <div><a class="cta" href="https://github.com/hizml/KingfisherPet/releases/download/v2.1.6/KingfisherPet-mac-native.zip">下载 macOS 版<svg><use href="#down"/></svg></a>
+ <h3>Apple 芯片 · macOS 13 及以上</h3><p>解压后打开 KingfisherPet.app。点菜单栏的小鸟，选「更多 → 场景」看九段小剧场，选「更多 → 成长相册」看五个第一次。右键打开快捷菜单。</p></div>
+ <div><a class="cta" href="https://github.com/hizml/KingfisherPet/releases/download/v2.1.6/KingfisherPet_2.1.6_x64-setup.exe">下载 Windows 版<svg><use href="#down"/></svg></a>
+ <h3>Windows x64 · 需要 WebView2</h3><p>运行下载的安装器，再打开翡。左键或右键点<a href="media/windows-tray.png">托盘里的小鸟</a>，选「更多 → 场景」看小剧场，点顶图看成长相册。插图面板还在准备时，系统快捷菜单里也能打开设置。</p></div>
+ </div>
+ <p class="small">全屏看视频、玩游戏时，翡会暂时隐身、静音。Windows 和 macOS 14.2 及以上版本也能识别部分正在使用麦克风的会议应用。</p>
+ <p class="small">成长相册只在本机记下日期，配图来自翡自己的插画。天气联动和局域网串门默认关闭，可在「设置」里开启。</p>
+ <p class="small">升级前请先退出旧版。新装首次启动会尝试设置开机自启，可在菜单中关闭。应用会定期检查并自动安装更新。</p>
+</section>
+</main>
+<footer class="wrap"><span>翡 &nbsp; · &nbsp; KingfisherPet</span><a href="https://github.com/hizml/KingfisherPet">GitHub</a><a href="https://github.com/hizml/KingfisherPet/releases/tag/v2.1.6">全部安装包</a><a href="#home">回到河边 ↑</a></footer>
+</body>
+</html>
