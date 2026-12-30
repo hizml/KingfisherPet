@@ -6,12 +6,23 @@
 <meta name="theme-color" content="#fcfbf6">
 <title>翡 · 一只在窗边摸鱼的桌面翠鸟</title>
 <meta name="description" content="翡是一只住在桌面的翠鸟。晃晃鼠标，它会蹦近一点。戳多了，它也会炸毛。给它留个窗台，收集五个第一次。适用于 Mac 和 Windows。">
+<link rel="canonical" href="https://hizml.github.io/KingfisherPet/">
+<meta property="og:title" content="翡 · 你忙你的，它在窗边摸鱼。">
+<meta property="og:description" content="一只会扑鱼、蹭鼠标、飞到隔壁电脑串门的桌面翠鸟。Mac 和 Windows 都能养。">
+<meta property="og:image" content="https://hizml.github.io/KingfisherPet/media/social.jpg">
+<meta property="og:image:alt" content="刚刚扑空了一条鱼的翡，嘴尖还挂着一颗水珠。">
+<meta property="og:url" content="https://hizml.github.io/KingfisherPet/">
+<meta property="og:type" content="website">
 <link rel="icon" href="media/icon.png">
-<link rel="stylesheet" href="style.css">
-<script defer src="clips.js"></script><script defer src="play.js"></script>
+<link rel="stylesheet" href="style.css?v=river4">
+<script defer src="clips.js?v=river4"></script><script defer src="play.js?v=river4"></script>
+<script defer src="river.js?v=river4"></script>
 </head>
 <body id="home">
+<a class="skip" href="#download">跳到下载</a>
 <svg hidden xmlns="http://www.w3.org/2000/svg">
+ <symbol id="mouse" viewBox="0 0 24 24"><path d="m4 3 5 17 3-6 6 6 2-2-6-6 6-3zM14 2l-1 2m7-1-2 2M2 13l2-1"/></symbol>
+ <symbol id="go" viewBox="0 0 24 24"><path d="M3 11l18-8-7 18-3-8-8-2zm8 2L21 3"/></symbol>
  <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></symbol>
  <symbol id="fish" viewBox="0 0 24 24"><path d="M2 12Q10 3 17 10L22 7l-1.5 5 1.5 5-5-3Q10 21 2 12Z"/><circle cx="8" cy="11.6" r=".65"/></symbol>
  <symbol id="note" viewBox="0 0 24 24"><path d="M9 17V6l11-2v11M9 10l11-2"/><ellipse cx="6" cy="17.5" rx="3" ry="2.5"/><ellipse cx="17" cy="15.5" rx="3" ry="2.5"/></symbol>
@@ -19,62 +30,95 @@
  <symbol id="mend" viewBox="0 0 24 24"><path d="M5 8a8 8 0 1 1-.5 7M4 3v6h6"/></symbol>
 </svg>
 <header class="wrap"><a class="logo" href="#home"><img src="media/icon.png" alt="" width="43" height="43">翡<span>桌面翠鸟</span></a>
-<nav aria-label="主导航"><a href="#film">捕鱼现场</a><a href="#origin">它的来历</a><a href="#download" class="toplink">下载翡 <svg><use href="#down"/></svg></a></nav>
+<nav aria-label="主导航"><a href="#visit">串个门</a><a href="#film">捕鱼现场</a><a href="#origin">它的来历</a><a href="#download" class="toplink">下载翡 <svg><use href="#down"/></svg></a></nav>
 </header>
 <main>
 <section class="shore">
  <div class="inner wrap">
   <div class="intro">
-   <p class="eyebrow"><i></i> 窗边有只小毛团</p>
+   <p class="eyebrow"><i></i> Mac 和 Windows 桌宠</p>
    <h1>你忙你的，<br>它在窗边摸鱼<span>。</span></h1>
-   <p class="copy">翡是一只住在桌面的翠鸟。它爱唱歌，爱打盹，<br class="wide">也爱一本正经地把鱼抓丢。</p>
-   <div class="buttons"><a class="cta" href="#download">带它回家 <svg><use href="#down"/></svg></a><a class="play" href="#film"><span>▶</span>看它翻车</a></div>
+   <p class="copy">它叫翡（fěi），是只爱抓鱼的小翠鸟。<br><span class="mouse-tip">在它旁边晃两下鼠标，看它往哪儿蹦。</span><span class="tap-tip">点点它的脑袋。连点三下试试？</span></p>
+   <div class="buttons"><a class="cta" href="#download">带它回家 <svg><use href="#down"/></svg></a><a class="play" href="media/feis-day.mp4" data-film aria-haspopup="dialog"><span>▶</span>看短片 <small>17 秒</small></a></div>
   </div>
   <div id="perch">
    <img class="branch" src="media/branch.png" alt="" draggable="false">
    <div id="crack"><img src="media/crack.png" alt=""></div>
-   <button aria-label="摸摸翡" id="bird"><canvas width="320" height="320"></canvas></button>
-   <div class="aside"><span id="response" role="status">点我打个招呼</span>
+   <button aria-label="摸摸翡" id="bird"><canvas width="516" height="516"></canvas></button>
+   <div class="aside"><span id="response" role="status">摸摸我的头</span>
     <svg viewBox="0 0 74 44"><path d="M69 5Q61 41 8 28m9-8L6 28l10 11"/></svg>
    </div>
   </div>
  </div>
- <div id="toys" aria-label="与翡互动">
+ <div role="group" id="toys" aria-label="与翡互动">
+  <button data-action="wave"><svg><use href="#mouse"/></svg>招招手</button>
   <button data-action="eat"><svg><use href="#fish"/></svg>喂条鱼</button>
   <button data-action="sing"><svg><use href="#note"/></svg>听它唱</button>
   <button data-action="peck"><svg><use href="#tap"/></svg>啄一下</button>
   <button data-action="repair" hidden><svg><use href="#mend"/></svg>修复</button>
  </div>
 </section>
-<section class="two wrap" id="film">
- <video playsinline controls preload="none" poster="media/fish.jpg" src="media/fish.mp4" aria-label="翡盯着在水里扑腾的小鱼，扑了个空，抖掉身上的水珠。全片无对白。"></video>
- <div><p class="eyebrow"><i></i> 窗边小剧场</p>
-  <h2>“今天的鱼，<br>有点儿滑。”</h2>
-  <p>盯住，压低身子，扑！鱼还在水里甩着尾巴，翡倒是先洗了个头。</p>
-  <p>选「捕鱼翻车」可以再看一次。想看它叼鱼回来？Mac 选「去捕鱼」，Windows 选「去抓条鱼」。小鱼先在水里摆尾，翡一头扎下去，只听见轻轻一声扑通。</p>
+<dialog id="premiere" aria-labelledby="film-title">
+ <div class="film-head"><h2 id="film-title">替我摸鱼</h2><button id="close-film" aria-label="关闭短片" autofocus>关闭 ×</button></div>
+ <video id="spot" playsinline controls preload="none" poster="media/feis-day.webp" src="media/feis-day.mp4" aria-label="翡扑鱼、蹭鼠标，最后主人把今日计划改成一起摸鱼。"></video>
+ <p>动画演绎。改字的是我，翡不会动你的文档。</p>
+</dialog>
+<section class="visit wrap" id="visit" aria-labelledby="visit-title">
+ <div class="visit-head">
+  <div><h2 id="visit-title">咦，我的鸟呢？</h2><p>飞去隔壁玩了。到别人家，它会换一身绿毛。</p></div>
+  <button id="depart" class="cta" disabled><svg aria-hidden="true"><use href="#go"/></svg><span>去串门</span></button>
+ </div>
+ <div class="pair" role="img" aria-label="串门回放。翡从左边的 Mac 飞走，变成一只绿色访客，在右边的 Windows 电脑上跟朋友对唱，然后飞回家。">
+  <div class="desktop mac"><div class="bar"><b aria-hidden="true"></b>Mac</div>
+   <div class="screen"><img alt="" class="bough" src="media/branch.png"><canvas id="departing" width="960" height="468"></canvas></div>
+  </div>
+  <div class="desktop pc"><div class="bar"><b aria-hidden="true"></b>Windows</div>
+   <div class="screen"><img alt="" class="bough" src="media/branch.png"><canvas id="visiting" width="960" height="468"></canvas></div>
+  </div>
+ </div>
+ <div class="caption"><p id="itinerary" role="status">点「去串门」，看它飞个来回。</p><p>画面取自 Mac 和 N5105 的串门测试。背景和飞行路线为网页演示。</p></div>
+ <details class="guide"><summary>怎么让两只鸟见个面？</summary>
+ <p>两台电脑连上同一个局域网。各自点开小鸟，在「设置」里打开「邻居」，选中对方，双方都允许后点「串门」。这个功能默认关闭，网页演示不会搜索你的网络。</p></details>
+</section>
+<section class="show" id="film" aria-label="捕鱼现场">
+ <div class="two wrap">
+  <div class="film-copy">
+   <h2>鱼呢？<br>我明明看准了。</h2>
+   <p>菜单里特意留了个「捕鱼翻车」。留意它嘴上那滴水。</p>
+   <p>要看它抓到鱼，Mac 选「去捕鱼」，Windows 选「去抓条鱼」。</p>
+   <a data-film class="more" aria-haspopup="dialog" href="media/feis-day.mp4">再看一段《替我摸鱼》 <span>17 秒</span></a>
+  </div>
+  <video id="fish-movie" playsinline controls preload="none" poster="media/fish.jpg" src="media/fish.mp4" aria-label="翡盯着水里的小鱼，扑了个空，抖掉身上的水珠。"></video>
  </div>
 </section>
-<section class="tips wrap" aria-label="把翡带回桌面后，试试这三件事">
- <article><img alt="" src="media/fly_fish_4.webp"><h3>攒一本成长相册</h3><p>第一次抓到鱼是哪天？翻翻相册就知道。唱歌、找虫、邻居来访和雏鸟出壳，也各有一张留念。</p></article>
- <article><img alt="" src="media/sleep_0.webp"><h3>它也有点小脾气</h3><p>在翡身旁晃两下鼠标，它会蹦近一点。混熟了，摸一下还会蹭蹭你。连着戳太多下？它可要炸毛了。</p></article>
- <article><img alt="" src="media/visitor_idle_1.webp"><h3>约个朋友来串门</h3><p>两台电脑连上同一个局域网，双方打开「邻居」并互相允许。选「串门」，看看绿毛小客人落地后怎么打招呼。</p></article>
+<section class="album wrap" aria-label="成长相册">
+ <div class="keepsakes" aria-hidden="true"><img src="media/fly_fish_4.webp" alt=""><img src="media/first-song.webp" alt=""><img src="media/egg_4.webp" alt=""></div>
+ <div><h2>第一条鱼，留个纪念。</h2>
+ <p>哪天学会了唱歌，哪天捉到了虫，哪天有邻居来串门？成长相册记下了这些日子，还有第一只雏鸟出壳的那天。相片都是插画，不会截你的桌面。</p></div>
 </section>
 <section class="origin" id="origin"><div class="wrap">
- <div><p class="eyebrow"><i></i> 翡的来历</p><h2>从微信收藏里，<br>飞回了窗边。</h2></div>
+ <div><p class="eyebrow"><i></i> 翡的来历</p><h2>微信收藏里，<br>还留着一只鸟。</h2></div>
  <div><p>2018 年，同事给我发来一只小鸟。它叫「尘.exe」，是个不到 1 MB 的 Windows 小程序。</p>
  <p>那时上班，偶尔看它蹦跶两下，心情就好一点。后来换了 Mac，没法再打开它，那个文件却一直留在微信收藏里。</p>
- <p>于是我和 AI 一起做了翡。这一次，Mac 和 Windows 都有一扇窗可以落脚了。</p></div>
+ <p>于是我和 AI 一起做了翡。这回 Mac 和 Windows 都能养了。</p></div>
 </div></section>
 <section id="download" class="wrap">
- <p class="eyebrow"><i></i> 翡 · 2.1.6</p><h2>留一扇窗给它。</h2>
+ <p class="eyebrow"><i></i> 翡 · 2.1.6</p><h2>把翡带回家。</h2>
  <div class="systems">
  <div><a class="cta" href="https://github.com/hizml/KingfisherPet/releases/download/v2.1.6/KingfisherPet-mac-native.zip">下载 macOS 版<svg><use href="#down"/></svg></a>
- <h3>Apple 芯片 · macOS 13 及以上</h3><p>解压后打开 KingfisherPet.app。点菜单栏的小鸟，选「更多 → 场景」看九段小剧场，选「更多 → 成长相册」看五个第一次。右键打开快捷菜单。</p></div>
+ <h3>Apple 芯片 · macOS 13 及以上</h3><p>已签名并通过 Apple 公证。解压后打开 KingfisherPet.app。点菜单栏的小鸟，在「更多」里能找到九段小剧场和成长相册。</p></div>
  <div><a class="cta" href="https://github.com/hizml/KingfisherPet/releases/download/v2.1.6/KingfisherPet_2.1.6_x64-setup.exe">下载 Windows 版<svg><use href="#down"/></svg></a>
- <h3>Windows x64 · 需要 WebView2</h3><p>运行下载的安装器，再打开翡。左键或右键点<a href="media/windows-tray.png">托盘里的小鸟</a>，选「更多 → 场景」看小剧场，点顶图看成长相册。插图面板还在准备时，系统快捷菜单里也能打开设置。</p></div>
+ <h3>Windows x64 · 需要 WebView2</h3><p>安装时可能显示「未知发布者」，可以先在下方核对文件。安装后点<a href="media/windows-tray.png">托盘里的小鸟</a>，选「更多 → 场景」看小剧场，点顶图看成长相册。</p></div>
  </div>
+ <details id="verify" class="guide"><summary>这个安装包是原版吗？</summary>
+  <p>直接选下载好的 ZIP、EXE 或 MSI，不用解压。这里会比对 2.1.6 正式版的 SHA-256。只在本机读取，不上传文件。</p>
+  <label class="verify-label">选择安装包<input type="file" id="package" accept=".zip,.exe,.msi"></label>
+  <p id="verdict" role="status"></p>
+  <p>Mac 版由 Developer ID 签名并经 Apple 公证。Windows 安装包没有 Authenticode 发布者签名。旁边的 .sig 是给自动更新程序验签用的。</p>
+  <a class="more" href="https://github.com/hizml/KingfisherPet/releases/tag/v2.1.6">到 GitHub 核对正式版文件</a>
+ </details>
  <p class="small">全屏看视频、玩游戏时，翡会暂时隐身、静音。Windows 和 macOS 14.2 及以上版本也能识别部分正在使用麦克风的会议应用。</p>
- <p class="small">成长相册只在本机记下日期，配图来自翡自己的插画。天气联动和局域网串门默认关闭，可在「设置」里开启。</p>
+ <p class="small">天气和邻居默认关闭，可在「设置」里开启。</p>
  <p class="small">升级前请先退出旧版。新装首次启动会尝试设置开机自启，可在菜单中关闭。应用会定期检查并自动安装更新。</p>
 </section>
 </main>
